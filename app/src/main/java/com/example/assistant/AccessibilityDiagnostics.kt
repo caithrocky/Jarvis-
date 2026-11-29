@@ -260,9 +260,7 @@ object AccessibilityDiagnostics {
         hasOperationalProofFlag = false
         val stillEnabled = isServiceEnabledInSettings(appContext)
         if (stillEnabled) {
-            val reason = "Service unbound while permission remains enabled in Android Settings"
-            recordMalfunction(appContext, reason, stack = null)
-            logWarn("onUnbind(): $reason")
+            logWarn("onUnbind(): waiting for Android AccessibilityManagerService rebind")
         } else {
             clearPersistedMalfunction(appContext)
             logInfo("onUnbind(): permission disabled in Settings; clean unbind")
@@ -279,7 +277,12 @@ object AccessibilityDiagnostics {
         refreshAndEvaluate(appContext, null)
     }
 
-    fun recordNonFatalError(operation: String, throwable: Throwable, context: Context? = null) {
+    fun recordNonFatalError(
+        operation: String,
+        throwable: Throwable,
+        context: Context? = null,
+        affectsAccessibilityHealth: Boolean = true
+    ) {
         val safeMsg = sanitizeFailureSummary(throwable)
         val now = System.currentTimeMillis()
         if (now - lastNonFatalErrorMs >= 400L) {
@@ -288,11 +291,11 @@ object AccessibilityDiagnostics {
         }
         if (context != null) {
             val appContext = context.applicationContext ?: context
-            if (throwable is SecurityException || throwable is IllegalStateException) {
+            if (affectsAccessibilityHealth && (throwable is SecurityException || throwable is IllegalStateException)) {
                 _lastFailureReason.value = "$operation: $safeMsg"
             }
             refreshAndEvaluate(appContext, JarvisAccessibilityService.activeInstance())
-        } else {
+        } else if (affectsAccessibilityHealth) {
             _lastFailureReason.value = "$operation: $safeMsg"
         }
     }
@@ -378,6 +381,35 @@ object AccessibilityDiagnostics {
                 recent.takeLast(12).forEach { appendLine("  $it") }
             }
         }.trim()
+    }
+
+    fun applyRemoteSnapshot(
+        stateName: String,
+        detail: String,
+        lastFailure: String?,
+        activePackage: String?,
+        recentEventsList: List<String>
+    ) {
+        val parsedState = runCatching { AccessibilityHealthState.valueOf(stateName) }
+            .getOrDefault(AccessibilityHealthState.PERMISSION_ENABLED_NOT_CONNECTED)
+        malfunctionFlag = parsedState == AccessibilityHealthState.MALFUNCTION_DETECTED
+        isConnectedFlag = parsedState.isHealthy
+        hasOperationalProofFlag = parsedState == AccessibilityHealthState.OPERATIONAL
+        _healthState.value = parsedState
+        if (detail.isNotBlank()) {
+            _statusDetail.value = detail
+        }
+        _lastFailureReason.value = lastFailure
+        if (!activePackage.isNullOrBlank()) {
+            _activePackage.value = activePackage
+        }
+        if (recentEventsList.isNotEmpty()) {
+            synchronized(lock) {
+                ringLogs.clear()
+                recentEventsList.takeLast(MAX_RECENT_LOGS).forEach { ringLogs.addLast(it) }
+                _recentEvents.value = ringLogs.toList()
+            }
+        }
     }
 
     internal fun resetForTesting() {

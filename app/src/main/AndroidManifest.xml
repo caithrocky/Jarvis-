@@ -124,18 +124,22 @@
             android:name=".voice.JarvisVoiceService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="microphone" />
+            android:foregroundServiceType="microphone"
+            android:stopWithTask="false" />
 
         <service
             android:name=".voice.JarvisFloatingOrbService"
             android:enabled="true"
-            android:exported="false" />
+            android:exported="false"
+            android:stopWithTask="false" />
 
         <service
             android:name=".assistant.JarvisAccessibilityService"
             android:exported="true"
             android:label="@string/app_name"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:process=":a11y"
+            android:stopWithTask="false">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
@@ -169,6 +173,12 @@
             android:name=".assistant.ScheduledAutomationReceiver"
             android:enabled="true"
             android:exported="false" />
+
+        <provider
+            android:name=".assistant.JarvisAccessibilityBridgeProvider"
+            android:authorities="${applicationId}.a11ybridge"
+            android:exported="false"
+            android:process=":a11y" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

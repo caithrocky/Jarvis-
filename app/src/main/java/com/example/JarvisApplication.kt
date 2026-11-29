@@ -104,6 +104,10 @@ class JarvisApplication : Application() {
     override fun onCreate() {
         AccessibilityDiagnostics.installUncaughtExceptionReporter(this)
         super.onCreate()
+        if (isAccessibilitySubprocess(resolveProcessName(this))) {
+            // Keep the :a11y process ultra-lean: skip Room, DataStore, WorkManager, Keystore, and VoiceEngine
+            return
+        }
         runCatching { JarvisNotificationHelper.ensureChannels(this) }
             .onFailure { AccessibilityDiagnostics.recordNonFatalError("ensureChannels", it, this) }
 
@@ -194,5 +198,22 @@ class JarvisApplication : Application() {
         }.onFailure { err ->
             AccessibilityDiagnostics.recordNonFatalError("registerPackageInstallWatcher", err, this)
         }
+    }
+
+    companion object {
+        fun resolveProcessName(context: Context): String {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val p = getProcessName()
+                if (!p.isNullOrBlank()) return p
+            }
+            return runCatching {
+                java.io.File("/proc/self/cmdline")
+                    .readText()
+                    .trim('\u0000', ' ', '\n', '\r')
+            }.getOrDefault(context.packageName)
+        }
+
+        fun isAccessibilitySubprocess(processName: String): Boolean =
+            processName.trim().endsWith(":a11y")
     }
 }

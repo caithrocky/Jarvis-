@@ -188,7 +188,8 @@ class JarvisVoiceService : Service() {
                 AccessibilityDiagnostics.recordNonFatalError(
                     "JarvisVoiceService.start",
                     IllegalStateException("Skipped background FGS launch on API ${Build.VERSION.SDK_INT}"),
-                    context
+                    context,
+                    affectsAccessibilityHealth = false
                 )
                 return
             }
@@ -202,7 +203,12 @@ class JarvisVoiceService : Service() {
                     context.startService(intent)
                 }
             }.onFailure { err ->
-                AccessibilityDiagnostics.recordNonFatalError("JarvisVoiceService.start", err, context)
+                AccessibilityDiagnostics.recordNonFatalError(
+                    "JarvisVoiceService.start",
+                    err,
+                    context,
+                    affectsAccessibilityHealth = false
+                )
             }
         }
 
