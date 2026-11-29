@@ -61,7 +61,7 @@ object OfflineAssistantEngine {
                 lower.contains("how are you") || lower.contains("how's it going") || lower.contains("hows it going") ->
                     "Running smoothly on your device, Sir. All system controls, learned workflows, and saved memories remain ready." to "Local Assistant"
                 lower.contains("who are you") ->
-                    "I am J.A.R.V.I.S., your personal device and screen assistant, Sir." to "Local Assistant"
+                    "I am Z.Y.R.A.X., your personal device and screen assistant, Sir." to "Local Assistant"
                 lower.contains("thank") ->
                     "Always a pleasure, Sir." to "Local Assistant"
                 lower.contains("what can you do") || lower.contains("how can you help") ->
@@ -223,6 +223,6 @@ object OfflineAssistantEngine {
 
     private val stopWords = setOf(
         "what", "when", "where", "which", "about", "remember", "memory", "memories",
-        "jarvis", "please", "could", "would", "should", "tell", "have", "that", "this", "with", "from"
+        "zyrax", "please", "could", "would", "should", "tell", "have", "that", "this", "with", "from"
     )
 }

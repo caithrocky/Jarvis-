@@ -108,7 +108,7 @@ fun JarvisChatScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("J.A.R.V.I.S VOICE", style = MaterialTheme.typography.headlineMedium, color = ElectricBlue)
+                Text("Z.Y.R.A.X VOICE", style = MaterialTheme.typography.headlineMedium, color = ElectricBlue)
                 Text(
                     text = "Oral Conversation • ${settings.selectedModelId.substringAfterLast("/")}",
                     style = MaterialTheme.typography.labelMedium,
@@ -126,7 +126,7 @@ fun JarvisChatScreen(
                     onClick = onInterruptSpeech,
                     modifier = Modifier.testTag("interrupt_speech_button")
                 ) {
-                    Icon(Icons.Filled.StopCircle, contentDescription = "Interrupt JARVIS speech", tint = AlertCrimson)
+                    Icon(Icons.Filled.StopCircle, contentDescription = "Interrupt ZYRAX speech", tint = AlertCrimson)
                 }
             }
         }
@@ -177,7 +177,7 @@ fun JarvisChatScreen(
                 item {
                     HudGlassCard {
                         Text(
-                            text = "Always listening — say \"Hey JARVIS\" or speak naturally, Sir.",
+                            text = "Always listening — say \"Hey ZYRAX\" or speak naturally, Sir.",
                             style = MaterialTheme.typography.titleMedium,
                             color = ArcCyan
                         )
@@ -203,7 +203,7 @@ fun JarvisChatScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (isUser) "YOU (VOICE)" else "J.A.R.V.I.S",
+                            text = if (isUser) "YOU (VOICE)" else "Z.Y.R.A.X",
                             style = MaterialTheme.typography.labelMedium,
                             color = if (isUser) ArcCyan else ElectricBlue
                         )
@@ -222,7 +222,7 @@ fun JarvisChatScreen(
             if (uiState.isAiProcessing && uiState.streamingReply.isNotBlank()) {
                 item {
                     HudGlassCard(borderColor = ElectricBlue) {
-                        Text("J.A.R.V.I.S (SPEAKING)", style = MaterialTheme.typography.labelMedium, color = ElectricBlue)
+                        Text("Z.Y.R.A.X (SPEAKING)", style = MaterialTheme.typography.labelMedium, color = ElectricBlue)
                         Spacer(Modifier.height(6.dp))
                         Text(uiState.streamingReply, style = MaterialTheme.typography.bodyLarge)
                     }
@@ -268,7 +268,7 @@ fun JarvisChatScreen(
                             uiState.isMicMuted -> "Microphone muted — tap to resume"
                             uiState.orbState == OrbState.LISTENING -> "Listening — speak naturally"
                             uiState.orbState == OrbState.SPEAKING -> "Speaking — tap to interrupt"
-                            settings.wakeWordEnabled -> "Always listening — say \"Hey Jarvis\""
+                            settings.wakeWordEnabled -> "Always listening — say \"Hey ZYRAX\""
                             else -> "Voice standby"
                         },
                         style = MaterialTheme.typography.bodyLarge,
@@ -276,7 +276,7 @@ fun JarvisChatScreen(
                     )
                     Icon(
                         imageVector = if (uiState.orbState == OrbState.LISTENING) Icons.Filled.GraphicEq else Icons.Filled.Mic,
-                        contentDescription = "Speak to JARVIS",
+                        contentDescription = "Speak to ZYRAX",
                         tint = if (uiState.orbState == OrbState.LISTENING) ArcCyan else Color.White
                     )
                 }
@@ -315,11 +315,11 @@ fun JarvisChatScreen(
                             val exportPayload = onExportMemoriesText()
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, "JARVIS Long-Term Memory Export")
+                                putExtra(Intent.EXTRA_SUBJECT, "ZYRAX Long-Term Memory Export")
                                 putExtra(Intent.EXTRA_TEXT, exportPayload)
                             }
                             runCatching {
-                                context.startActivity(Intent.createChooser(shareIntent, "Export JARVIS Memories"))
+                                context.startActivity(Intent.createChooser(shareIntent, "Export ZYRAX Memories"))
                             }
                         },
                         modifier = Modifier.testTag("export_memories_button")
@@ -331,7 +331,7 @@ fun JarvisChatScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Tell JARVIS \"remember that...\" anytime in conversation to store facts here.",
+                        text = "Tell ZYRAX \"remember that...\" anytime in conversation to store facts here.",
                         style = MaterialTheme.typography.bodySmall,
                         color = jc.mutedSlate
                     )

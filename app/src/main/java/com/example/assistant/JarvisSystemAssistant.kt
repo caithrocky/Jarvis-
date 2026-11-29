@@ -85,7 +85,14 @@ enum class SystemIntentKind {
     DEVICE_SETTING_CONTROL,
     MULTI_TOUCH,
     FREE_ROAM_SCROLL,
-    DELEGATE_CAPABILITY
+    DELEGATE_CAPABILITY,
+    PASTE_TEXT,
+    COPY_TEXT,
+    EDIT_TEXT_ACTION,
+    LONG_PRESS_TEXT,
+    DOUBLE_TAP_TEXT,
+    SCROLL_TO_TEXT,
+    SCROLL_REGION
 }
 
 data class ParsedSystemCommand(
@@ -292,7 +299,7 @@ object JarvisSystemAssistant {
     )
 
     private val internalSectionKeywords = setOf(
-        "home", "dashboard", "jarvis", "chat", "credentials", "vault", "plugin", "history", "activity"
+        "home", "dashboard", "zyrax", "chat", "credentials", "vault", "plugin", "history", "activity"
     )
 
     fun extractDirectUrlOrDomain(raw: String): String? {
@@ -310,7 +317,7 @@ object JarvisSystemAssistant {
     }
 
     private val compoundActionLeadRegex = Regex(
-        "^(?:please\\s+)?(?:open|launch|start|run|go\\s+to|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|search|find|look\\s+up|tap|click|press|scroll|pan|swipe|zoom|pinch|guide|read|set|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|send\\s+(?:a\\s+)?(?:text|message|dm)|study|check|verify)\\b",
+        "^(?:please\\s+)?(?:open|launch|start|run|go\\s+to|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+up|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|hold|scroll|pan|swipe|zoom|pinch|guide|read|set|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|send\\s+(?:a\\s+)?(?:text|message|dm)|study|check|verify)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -437,7 +444,8 @@ object JarvisSystemAssistant {
                 return direct.copy(secondaryArg = inheritedSocialPlatform)
             }
             if (direct.kind == SystemIntentKind.TEXT_CONTACT && !inheritedMessagingPlatform.isNullOrBlank() &&
-                direct.primaryArg == "Messages" && !segLower.contains("sms") && !segLower.contains("messages")
+                (direct.primaryArg.isBlank() || direct.primaryArg == "Messages") &&
+                !segLower.contains("sms") && !segLower.contains("messages")
             ) {
                 return direct.copy(primaryArg = inheritedMessagingPlatform)
             }
@@ -711,8 +719,9 @@ object JarvisSystemAssistant {
             lower == "swipe right" -> return ParsedSystemCommand(SystemIntentKind.SOCIAL_ACTION, "swipe_right")
         }
 
-        // 3a. Multi-Touch & Free-Roam Directional Scrolling (vertical, horizontal, diagonal, continuous)
+        // 3a. Multi-Touch & Free-Roam Directional Scrolling (region/container-aware, vertical, horizontal, diagonal)
         parseMultiTouchCommand(lower)?.let { return it }
+        parseScrollRegionCommand(lower)?.let { return it }
         parseFreeRoamScrollCommand(lower)?.let { return it }
 
         // 3b. Self-Learning, Voice Check, Daily Briefing & Visual Feedback Controls
@@ -749,6 +758,100 @@ object JarvisSystemAssistant {
         // 3d. Universal Social Media Navigation & Actions: "like", "repost", "scroll TikTok", "open comments", etc.
         parseSocialActionCommand(trimmed, lower)?.let { return it }
 
+        // 3e. Clipboard Paste / Copy / Text Field Editing (Clear, Select All, Cut)
+        val pasteMatch = Regex(
+            "^(?:please\\s+)?(?:paste(?:\\s+it|\\s+that|\\s+here|\\s+clipboard|\\s+from\\s+clipboard|\\s+text)?|replace\\s+with\\s+clipboard)(?:\\s+(?:in|into|inside|to)\\s+(?:the\\s+)?(.+?)(?:\\s+(?:box|field|bar|area|input))?)?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (pasteMatch != null) {
+            val fieldHint = pasteMatch.groupValues[1].trim()
+            val mode = if (lower.contains("replace")) "replace" else ""
+            return ParsedSystemCommand(SystemIntentKind.PASTE_TEXT, fieldHint, mode)
+        }
+
+        val copyExactMatch = Regex(
+            "^(?:please\\s+)?copy(?:\\s+(?:this|that|it|the\\s+text|text))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (copyExactMatch != null) {
+            return ParsedSystemCommand(SystemIntentKind.COPY_TEXT, "")
+        }
+        val copyTargetMatch = Regex(
+            "^(?:please\\s+)?copy\\s+(?:the\\s+)?(.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (copyTargetMatch != null) {
+            val target = copyTargetMatch.groupValues[1].trim()
+            val tLower = target.lowercase(Locale.US)
+            if (target.isNotBlank() && !tLower.startsWith("trade") && !tLower.startsWith("trading")) {
+                return ParsedSystemCommand(SystemIntentKind.COPY_TEXT, target)
+            }
+        }
+
+        val clearFieldMatch = Regex(
+            "^(?:please\\s+)?(?:clear|erase|empty)(?:\\s+(?:the\\s+)?(.+?))?(?:\\s+(?:box|field|bar|input|text))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (clearFieldMatch != null) {
+            val rawTarget = clearFieldMatch.groupValues[1].trim()
+            val rawLower = rawTarget.lowercase(Locale.US)
+            val isSystemClear = rawLower in setOf(
+                "cache", "history", "data", "cookies", "storage", "notifications", "notification", "memory", "all"
+            ) || rawLower.contains("notification") || rawLower.contains("automation") || rawLower.contains("scheduled")
+            if (!isSystemClear && (rawTarget.isBlank() || lower.contains("text") || lower.contains("box") || lower.contains("field") || lower.contains("input") || lower.contains("search") || lower.contains("message"))) {
+                return ParsedSystemCommand(SystemIntentKind.EDIT_TEXT_ACTION, "clear", rawTarget)
+            }
+        }
+        val selectAllMatch = Regex(
+            "^(?:please\\s+)?select\\s+all(?:\\s+text)?(?:\\s+(?:in|inside)\\s+(?:the\\s+)?(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (selectAllMatch != null) {
+            return ParsedSystemCommand(SystemIntentKind.EDIT_TEXT_ACTION, "select_all", selectAllMatch.groupValues[1].trim())
+        }
+        if (lower == "cut" || lower == "cut text" || lower == "cut this" || lower == "cut that") {
+            return ParsedSystemCommand(SystemIntentKind.EDIT_TEXT_ACTION, "cut", "")
+        }
+
+        // 3f. Scroll-to-find target & Long-Press / Double-Tap gestures
+        val scrollToFindMatch = Regex(
+            "^(?:please\\s+)?scroll(?:\\s+down|\\s+up)?\\s+(?:to\\s+find|and\\s+(?:tap|click|open|select)|to)\\s+(?:the\\s+)?[\"']?(.+?)[\"']?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+            ?: Regex(
+                "^(?:please\\s+)?(?:find|locate|look\\s+for)\\s+[\"']?(.+?)[\"']?\\s+on\\s+(?:this\\s+|the\\s+)?screen$",
+                RegexOption.IGNORE_CASE
+            ).find(trimmed)
+        if (scrollToFindMatch != null) {
+            val target = scrollToFindMatch.groupValues[1].trim()
+            if (target.isNotBlank() && target.lowercase(Locale.US) !in setOf("top", "the top", "bottom", "the bottom")) {
+                return ParsedSystemCommand(SystemIntentKind.SCROLL_TO_TEXT, target)
+            }
+        }
+
+        val doubleTapMatch = Regex(
+            "^(?:please\\s+)?(?:double[- ]?tap|double[- ]?click)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?(?:\\s+(?:button|icon|item))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (doubleTapMatch != null) {
+            val target = doubleTapMatch.groupValues[1].trim()
+            if (target.isNotBlank()) {
+                return ParsedSystemCommand(SystemIntentKind.DOUBLE_TAP_TEXT, target)
+            }
+        }
+
+        val longPressMatch = Regex(
+            "^(?:please\\s+)?(?:long[- ]?press|press\\s+and\\s+hold|tap\\s+and\\s+hold|hold)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?(?:\\s+(?:button|icon|row|item))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (longPressMatch != null) {
+            val target = longPressMatch.groupValues[1].trim()
+            val tLower = target.lowercase(Locale.US)
+            if (target.isNotBlank() && tLower !in setOf("on", "up", "my calls", "the phone") && !tLower.startsWith("position")) {
+                return ParsedSystemCommand(SystemIntentKind.LONG_PRESS_TEXT, target)
+            }
+        }
+
         // 4. Type / Write text inside active app
         val writeMatch = Regex(
             "^(?:please\\s+)?(?:type|write|enter|input)\\s+[\"']?(.+?)[\"']?(?:\\s+(?:in|into|inside)\\s+(?:the\\s+)?(.+?)(?:\\s+(?:box|field|app))?)?$",
@@ -762,13 +865,14 @@ object JarvisSystemAssistant {
             }
         }
 
-        // 5. Press keyboard key OR Tap / Click button / tab on screen
+        // 5. Press keyboard key OR Tap / Click button / tab on screen (including common ASR homophones: top/tab/tapp/touch/hit)
         val namedKeyMatch = Regex(
-            "^(?:please\\s+)?(?:press|hit|tap)\\s+(?:the\\s+)?(enter|return|go|search|send|next|done|space|spacebar|backspace|delete|shift)(?:\\s+key)?$",
+            "^(?:please\\s+)?(?:(?:press|hit|tap)\\s+(?:the\\s+)?(enter|return|space|spacebar|backspace|delete|shift)(?:\\s+key)?|(?:press|hit|tap)\\s+(?:the\\s+)?(go|search|send|next|done)\\s+key)$",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (namedKeyMatch != null) {
-            return ParsedSystemCommand(SystemIntentKind.PRESS_KEY, namedKeyMatch.groupValues[1].trim())
+            val matchedKey = (namedKeyMatch.groupValues[1].ifBlank { namedKeyMatch.groupValues[2] }).trim()
+            return ParsedSystemCommand(SystemIntentKind.PRESS_KEY, matchedKey)
         }
         val explicitKeyMatch = Regex(
             "^(?:please\\s+)?(?:press|hit|tap)\\s+(?:the\\s+)?[\"']?(.+?)[\"']?\\s+key$",
@@ -782,7 +886,7 @@ object JarvisSystemAssistant {
         }
 
         val switchTabMatch = Regex(
-            "^(?:please\\s+)?(?:switch\\s+to|select|open)\\s+(?:the\\s+)?[\"']?(.+?)[\"']?\\s+tab$",
+            "^(?:please\\s+)?(?:switch\\s+to|select|open|go\\s+to)\\s+(?:the\\s+)?[\"']?(.+?)[\"']?\\s+tab$",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (switchTabMatch != null) {
@@ -793,12 +897,34 @@ object JarvisSystemAssistant {
         }
 
         val tapMatch = Regex(
-            "^(?:please\\s+)?(?:tap|click|press|select)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?(?:\\s+(?:button|tab))?$",
+            "^(?:please\\s+)?(?:tap|tapp|tab|click|press|select|touch|hit|push|choose|pick)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?(?:\\s+(?:button|tab|icon|chat|row|option))?$",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (tapMatch != null) {
             val target = tapMatch.groupValues[1].trim()
             if (target.isNotBlank() && !target.equals("orb", ignoreCase = true)) {
+                return ParsedSystemCommand(SystemIntentKind.TAP_TEXT, target)
+            }
+        }
+
+        val asrTopTapMatch = Regex(
+            "^(?:please\\s+)?top\\s+(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?(?:\\s+(?:button|tab|icon|chat|row))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (asrTopTapMatch != null) {
+            val target = asrTopTapMatch.groupValues[1].trim()
+            val targetWords = target.lowercase(Locale.US).split(Regex("\\s+")).filter { it.isNotBlank() }
+            val informationalTopWords = setOf(
+                "news", "stories", "headlines", "gainers", "losers", "coins", "stocks", "crypto",
+                "tokens", "movies", "songs", "tracks", "apps", "results", "tips", "trades",
+                "traders", "best", "most", "rated", "picks", "priority", "priorities",
+                "speed", "speeds", "gear", "notch", "shelf", "bar", "page", "10", "5", "five", "three", "ten"
+            )
+            if (targetWords.size in 1..3 &&
+                !target.lowercase(Locale.US).startsWith("of ") &&
+                targetWords.none { it in informationalTopWords || it.all(Char::isDigit) } &&
+                !target.equals("orb", ignoreCase = true)
+            ) {
                 return ParsedSystemCommand(SystemIntentKind.TAP_TEXT, target)
             }
         }
@@ -904,7 +1030,7 @@ object JarvisSystemAssistant {
             val target = namedSettingsMatch.groupValues[1].trim()
             val normalizedTarget = normalizeSettingName(target)
             return when {
-                target == "jarvis" || target == "this app" -> ParsedSystemCommand(SystemIntentKind.NAVIGATE_SECTION, "settings")
+                target == "zyrax" || target == "this app" -> ParsedSystemCommand(SystemIntentKind.NAVIGATE_SECTION, "settings")
                 target in deviceSettingKeywords -> ParsedSystemCommand(SystemIntentKind.OPEN_SETTINGS, normalizedTarget)
                 else -> ParsedSystemCommand(SystemIntentKind.APP_SETTINGS, target)
             }
@@ -963,7 +1089,7 @@ object JarvisSystemAssistant {
             val amPm = alarmMatch.groupValues[3]
             if (amPm == "pm" && hour in 1..11) hour += 12
             if (amPm == "am" && hour == 12) hour = 0
-            val label = alarmMatch.groupValues[4].ifBlank { "JARVIS Alarm" }
+            val label = alarmMatch.groupValues[4].ifBlank { "ZYRAX Alarm" }
             return ParsedSystemCommand(SystemIntentKind.SET_ALARM, label, hour = hour.coerceIn(0, 23), minute = minute.coerceIn(0, 59))
         }
         if (
@@ -982,7 +1108,7 @@ object JarvisSystemAssistant {
                 unit.startsWith("m") -> amount * 60
                 else -> amount
             }.coerceAtLeast(1)
-            val label = timerMatch.groupValues[3].ifBlank { "JARVIS Timer" }
+            val label = timerMatch.groupValues[3].ifBlank { "ZYRAX Timer" }
             return ParsedSystemCommand(SystemIntentKind.SET_TIMER, label, durationSeconds = seconds)
         }
         if (Regex("\\b(?:set|start|create)\\b.*\\btimer\\b", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
@@ -1093,10 +1219,10 @@ object JarvisSystemAssistant {
         // 13. Capability Delegation ("open my trading app", "I want to trade", "open a marketing app")
         parseCapabilityDelegationCommand(lower, trimmed)?.let { return it }
 
-        // 14. Open / Launch installed app OR navigate internal JARVIS tab
-        val openMatch = Regex("^(?:please\\s+|hey\\s+jarvis[,\\s]+)?(?:open|launch|start|run)\\s+(?:the\\s+)?(.+?)(?:\\s+app)?$", RegexOption.IGNORE_CASE).find(trimmed)
+        // 14. Open / Launch installed app OR navigate internal ZYRAX tab
+        val openMatch = Regex("^(?:please\\s+|hey\\s+(?:zyrax|zyrex|zirax)[,\\s]+)?(?:open|launch|start|run)\\s+(?:the\\s+)?(.+?)(?:\\s+app)?$", RegexOption.IGNORE_CASE).find(trimmed)
         val hasTrailingActionClause = Regex(
-            "\\s+(?:and|then)\\s+(?:text|message|dm|search|find|look|sign|log|fill|scroll|like|repost|share|tap|click|type|write)\\b",
+            "\\s+(?:and|then)\\s+(?:text|message|dm|reply|search|find|look|sign|log|fill|scroll|like|repost|share|tap|tapp|tab|top|touch|choose|pick|click|type|write|paste|copy|clear|erase|cut|double\\s+tap|long\\s+press)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(lower)
         if (openMatch != null && !hasTrailingActionClause) {
@@ -1105,8 +1231,8 @@ object JarvisSystemAssistant {
             if (targetLower in internalSectionKeywords) {
                 return ParsedSystemCommand(SystemIntentKind.NAVIGATE_SECTION, targetLower)
             }
-            if (targetLower == "settings" || targetLower == "jarvis settings") {
-                return if (targetLower.contains("jarvis")) {
+            if (targetLower == "settings" || targetLower == "zyrax settings") {
+                return if (targetLower.contains("zyrax")) {
                     ParsedSystemCommand(SystemIntentKind.NAVIGATE_SECTION, "settings")
                 } else {
                     ParsedSystemCommand(SystemIntentKind.OPEN_SETTINGS, "general")
@@ -1118,7 +1244,7 @@ object JarvisSystemAssistant {
             return ParsedSystemCommand(SystemIntentKind.OPEN_APP, target)
         }
 
-        val navMatch = Regex("^(?:go\\s+to|show|switch\\s+to)\\s+(?:the\\s+)?(home|dashboard|jarvis|chat|credentials|vault|plugin|history|activity|settings)(?:\\s+screen|\\s+tab)?$", RegexOption.IGNORE_CASE).find(trimmed)
+        val navMatch = Regex("^(?:go\\s+to|show|switch\\s+to)\\s+(?:the\\s+)?(home|dashboard|zyrax|chat|credentials|vault|plugin|history|activity|settings)(?:\\s+screen|\\s+tab)?$", RegexOption.IGNORE_CASE).find(trimmed)
         if (navMatch != null) {
             return ParsedSystemCommand(SystemIntentKind.NAVIGATE_SECTION, navMatch.groupValues[1].lowercase(Locale.US))
         }
@@ -1176,6 +1302,32 @@ object JarvisSystemAssistant {
                 else -> "2"
             }
             return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "multi_finger_tap", count)
+        }
+        return null
+    }
+
+    internal fun parseScrollRegionCommand(lower: String): ParsedSystemCommand? {
+        val m = Regex(
+            "^(?:please\\s+)?(?:scroll|swipe|move|turn|spin)\\s+(?:inside\\s+|on\\s+)?(?:the\\s+)?(left(?:\\s+side|\\s+column|\\s+panel)?|right(?:\\s+side|\\s+column|\\s+panel)?|top(?:\\s+bar|\\s+row|\\s+carousel)?|bottom(?:\\s+bar|\\s+row)?|hour(?:\\s+wheel|\\s+picker)?|minute(?:\\s+wheel|\\s+picker)?|am\\s*pm|picker|wheel|carousel|list|panel|#\\d+)(?:\\s+(?:region|section|part|area|container|list))?\\s+(up|down|left|right)$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (m != null) {
+            return ParsedSystemCommand(
+                SystemIntentKind.SCROLL_REGION,
+                m.groupValues[1].trim(),
+                m.groupValues[2].lowercase(Locale.US)
+            )
+        }
+        val insideLabelMatch = Regex(
+            "^(?:please\\s+)?(?:scroll|swipe)\\s+inside\\s+(?:the\\s+)?(.+?)\\s+(up|down|left|right)$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (insideLabelMatch != null) {
+            return ParsedSystemCommand(
+                SystemIntentKind.SCROLL_REGION,
+                insideLabelMatch.groupValues[1].trim(),
+                insideLabelMatch.groupValues[2].lowercase(Locale.US)
+            )
         }
         return null
     }
@@ -1254,7 +1406,7 @@ object JarvisSystemAssistant {
         ).find(lower)
         if (closeMatch != null) {
             val rawSetting = closeMatch.groupValues[1].trim()
-            if (rawSetting == "jarvis") return null
+            if (rawSetting == "zyrax") return null
             val norm = if (rawSetting.isBlank()) "general" else normalizeSettingName(rawSetting)
             return ParsedSystemCommand(SystemIntentKind.DEVICE_SETTING_CONTROL, norm, "close")
         }
@@ -1371,13 +1523,33 @@ object JarvisSystemAssistant {
         // Pattern D: Context-inherited messaging segment (e.g., second half of "open WhatsApp and text Alex [hey]")
         if (!defaultPlatform.isNullOrBlank()) {
             val bareTextMatch = Regex(
-                "^(?:please\\s+)?(?:text|message|dm|send\\s+(?:a\\s+)?(?:message|text|dm)\\s+to)\\s+(.+)$",
+                "^(?:please\\s+)?(?:text|message|dm|chat\\s+with|send\\s+(?:a\\s+)?(?:message|text|dm)\\s+to)\\s+(.+)$",
                 RegexOption.IGNORE_CASE
             ).find(trimmed)
             if (bareTextMatch != null) {
                 val (contact, msg) = splitContactAndInlineMessage(bareTextMatch.groupValues[1].trim(), "")
                 if (contact.isNotBlank()) {
                     return ParsedSystemCommand(SystemIntentKind.TEXT_CONTACT, defaultPlatform, "$contact|$msg")
+                }
+            }
+        }
+
+        // Pattern E: Standalone bare "text Habibi" / "message Alex hey" / "dm Sarah" without naming the app
+        // primaryArg="" lets the coordinator auto-detect the foreground messaging app (or default to WhatsApp)
+        if (!trimmed.contains("@")) {
+            val standaloneContactMatch = Regex(
+                "^(?:please\\s+)?(?:text|message|dm|chat\\s+with|send\\s+(?:a\\s+)?(?:message|text|dm)\\s+to)\\s+([A-Za-z][A-Za-z0-9._'\\s-]{1,45})$",
+                RegexOption.IGNORE_CASE
+            ).find(trimmed)
+            if (standaloneContactMatch != null) {
+                val (contact, msg) = splitContactAndInlineMessage(standaloneContactMatch.groupValues[1].trim(), "")
+                val contactLower = contact.lowercase(Locale.US)
+                val nonContactWords = setOf(
+                    "me", "back", "it", "this", "that", "him", "her", "them",
+                    "someone", "anyone", "nobody", "screen", "notifications", "box", "field", "now", "please"
+                )
+                if (contact.isNotBlank() && contactLower !in nonContactWords) {
+                    return ParsedSystemCommand(SystemIntentKind.TEXT_CONTACT, "", "$contact|$msg")
                 }
             }
         }
@@ -1518,11 +1690,11 @@ object JarvisSystemAssistant {
                     val hm = parts.firstOrNull().orEmpty().split(":")
                     val h = hm.getOrNull(0)?.toIntOrNull()?.coerceIn(0, 23) ?: 7
                     val m = hm.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 59) ?: 0
-                    commands.add(ParsedSystemCommand(SystemIntentKind.SET_ALARM, parts.getOrElse(1) { "JARVIS Alarm" }, hour = h, minute = m))
+                    commands.add(ParsedSystemCommand(SystemIntentKind.SET_ALARM, parts.getOrElse(1) { "ZYRAX Alarm" }, hour = h, minute = m))
                 }
                 "SET_TIMER" -> {
                     val secs = parts.firstOrNull()?.toIntOrNull()?.coerceAtLeast(1) ?: 60
-                    commands.add(ParsedSystemCommand(SystemIntentKind.SET_TIMER, parts.getOrElse(1) { "JARVIS Timer" }, durationSeconds = secs))
+                    commands.add(ParsedSystemCommand(SystemIntentKind.SET_TIMER, parts.getOrElse(1) { "ZYRAX Timer" }, durationSeconds = secs))
                 }
                 "WEB_SEARCH" -> parts.firstOrNull()?.takeIf { it.isNotBlank() }?.let {
                     commands.add(ParsedSystemCommand(SystemIntentKind.WEB_SEARCH, it))
@@ -1649,6 +1821,31 @@ object JarvisSystemAssistant {
                     val cap = parts.getOrNull(0)?.lowercase(Locale.US)?.ifBlank { "general" } ?: "general"
                     val goal = parts.getOrElse(1) { cap }
                     commands.add(ParsedSystemCommand(SystemIntentKind.DELEGATE_CAPABILITY, cap, goal))
+                }
+                "PASTE" -> {
+                    commands.add(ParsedSystemCommand(SystemIntentKind.PASTE_TEXT, parts.getOrNull(0).orEmpty(), parts.getOrElse(1) { "" }))
+                }
+                "COPY" -> {
+                    commands.add(ParsedSystemCommand(SystemIntentKind.COPY_TEXT, parts.getOrNull(0).orEmpty()))
+                }
+                "EDIT_TEXT" -> {
+                    val op = parts.getOrNull(0)?.lowercase(Locale.US)?.ifBlank { "clear" } ?: "clear"
+                    val field = parts.getOrElse(1) { "" }
+                    commands.add(ParsedSystemCommand(SystemIntentKind.EDIT_TEXT_ACTION, op, field))
+                }
+                "LONG_PRESS" -> parts.firstOrNull()?.takeIf { it.isNotBlank() }?.let { target ->
+                    commands.add(ParsedSystemCommand(SystemIntentKind.LONG_PRESS_TEXT, target))
+                }
+                "DOUBLE_TAP" -> parts.firstOrNull()?.takeIf { it.isNotBlank() }?.let { target ->
+                    commands.add(ParsedSystemCommand(SystemIntentKind.DOUBLE_TAP_TEXT, target))
+                }
+                "SCROLL_TO" -> parts.firstOrNull()?.takeIf { it.isNotBlank() }?.let { target ->
+                    commands.add(ParsedSystemCommand(SystemIntentKind.SCROLL_TO_TEXT, target))
+                }
+                "SCROLL_REGION" -> {
+                    val target = parts.getOrNull(0)?.trim().orEmpty().ifBlank { "center" }
+                    val dir = parts.getOrNull(1)?.lowercase(Locale.US)?.trim().orEmpty().ifBlank { "down" }
+                    commands.add(ParsedSystemCommand(SystemIntentKind.SCROLL_REGION, target, dir))
                 }
             }
         }
@@ -1777,7 +1974,7 @@ object JarvisSystemAssistant {
                 val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
                     putExtra(AlarmClock.EXTRA_HOUR, h)
                     putExtra(AlarmClock.EXTRA_MINUTES, m)
-                    putExtra(AlarmClock.EXTRA_MESSAGE, command.primaryArg.ifBlank { "JARVIS Alarm" })
+                    putExtra(AlarmClock.EXTRA_MESSAGE, command.primaryArg.ifBlank { "ZYRAX Alarm" })
                     putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                 }
                 launchIntent(
@@ -1792,7 +1989,7 @@ object JarvisSystemAssistant {
                 val secs = command.durationSeconds ?: 60
                 val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
                     putExtra(AlarmClock.EXTRA_LENGTH, secs)
-                    putExtra(AlarmClock.EXTRA_MESSAGE, command.primaryArg.ifBlank { "JARVIS Timer" })
+                    putExtra(AlarmClock.EXTRA_MESSAGE, command.primaryArg.ifBlank { "ZYRAX Timer" })
                     putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                 }
                 launchIntent(
@@ -1882,8 +2079,16 @@ object JarvisSystemAssistant {
                         actionLabel = "Screen Helper Needed"
                     )
                 } else {
-                    val outcome = svc.clickNodeByText(command.primaryArg)
-                    SystemExecutionResult(true, outcome.message, "Screen Tap", outcome.success)
+                    val tapOutcome = svc.clickNodeByText(command.primaryArg)
+                    val finalOutcome = if (!tapOutcome.success &&
+                        command.primaryArg.trim().lowercase(Locale.US) in setOf("send", "search", "next", "done", "go", "submit")
+                    ) {
+                        val keyFallback = svc.pressKeyboardKey(command.primaryArg)
+                        if (keyFallback.success) keyFallback else tapOutcome
+                    } else {
+                        tapOutcome
+                    }
+                    SystemExecutionResult(true, finalOutcome.message, "Screen Tap", finalOutcome.success)
                 }
             }
             SystemIntentKind.PRESS_KEY -> {
@@ -2053,6 +2258,72 @@ object JarvisSystemAssistant {
                     SystemExecutionResult(true, outcome.message, "Free-Roam Scroll", outcome.success)
                 }
             }
+            SystemIntentKind.PASTE_TEXT -> {
+                val svc = JarvisAccessibilityService.activeInstance()
+                if (svc == null) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can paste from your clipboard.", "Screen Helper Needed")
+                } else {
+                    val outcome = svc.pasteClipboardText(
+                        fieldHint = command.primaryArg,
+                        replaceExisting = command.secondaryArg == "replace"
+                    )
+                    SystemExecutionResult(true, outcome.message, "Paste Clipboard", outcome.success)
+                }
+            }
+            SystemIntentKind.COPY_TEXT -> {
+                val svc = JarvisAccessibilityService.activeInstance()
+                if (svc == null) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can copy text from screen.", "Screen Helper Needed")
+                } else {
+                    val outcome = svc.copyTextFromScreen(command.primaryArg)
+                    SystemExecutionResult(true, outcome.message, "Copy Text", outcome.success)
+                }
+            }
+            SystemIntentKind.EDIT_TEXT_ACTION -> {
+                val svc = JarvisAccessibilityService.activeInstance()
+                if (svc == null) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can edit text boxes.", "Screen Helper Needed")
+                } else {
+                    val outcome = svc.performTextEditing(command.primaryArg, command.secondaryArg)
+                    SystemExecutionResult(true, outcome.message, "Edit Text", outcome.success)
+                }
+            }
+            SystemIntentKind.LONG_PRESS_TEXT -> {
+                val svc = JarvisAccessibilityService.activeInstance()
+                if (svc == null) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can long-press items.", "Screen Helper Needed")
+                } else {
+                    val outcome = svc.longPressNodeByText(command.primaryArg)
+                    SystemExecutionResult(true, outcome.message, "Long Press", outcome.success)
+                }
+            }
+            SystemIntentKind.DOUBLE_TAP_TEXT -> {
+                val svc = JarvisAccessibilityService.activeInstance()
+                if (svc == null) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can double-tap items.", "Screen Helper Needed")
+                } else {
+                    val outcome = svc.doubleTapNodeByText(command.primaryArg)
+                    SystemExecutionResult(true, outcome.message, "Double Tap", outcome.success)
+                }
+            }
+            SystemIntentKind.SCROLL_TO_TEXT -> {
+                val svc = JarvisAccessibilityService.activeInstance()
+                if (svc == null) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can scroll to items on screen.", "Screen Helper Needed")
+                } else {
+                    val outcome = svc.clickNodeByText(command.primaryArg)
+                    SystemExecutionResult(true, outcome.message, "Scroll & Find", outcome.success)
+                }
+            }
+            SystemIntentKind.SCROLL_REGION -> {
+                val svc = JarvisAccessibilityService.activeInstance()
+                if (svc == null) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can scroll specific panels and pickers.", "Screen Helper Needed")
+                } else {
+                    val outcome = svc.scrollRegionOrContainer(command.primaryArg, command.secondaryArg)
+                    SystemExecutionResult(true, outcome.message, "Region Scroll", outcome.success)
+                }
+            }
             else -> SystemExecutionResult(handled = false, replyText = "", actionLabel = "")
         }
     }
@@ -2124,7 +2395,7 @@ object JarvisSystemAssistant {
             }
             return SystemExecutionResult(
                 handled = true,
-                replyText = "Turn on JARVIS Screen Helper in Home or Android Accessibility Settings so I can detect and fill login fields directly on screen, Sir.",
+                replyText = "Turn on ZYRAX Screen Helper in Home or Android Accessibility Settings so I can detect and fill login fields directly on screen, Sir.",
                 actionLabel = "Screen Helper Needed"
             )
         }
@@ -2137,7 +2408,7 @@ object JarvisSystemAssistant {
             val msg = if (savedList.isNotEmpty()) {
                 "Which website should I sign you in to, Sir? Your saved logins: $savedNames. Tell me the site name, or open the sign-in page and tap Fill Login on my floating orb."
             } else {
-                "Navigate to a website's sign-in page in Chrome (and make sure your login is saved under JARVIS's Credentials tab), then tap Fill Login on my floating orb or tell me which website to open, Sir."
+                "Navigate to a website's sign-in page in Chrome (and make sure your login is saved under ZYRAX's Credentials tab), then tap Fill Login on my floating orb or tell me which website to open, Sir."
             }
             return SystemExecutionResult(
                 handled = true,

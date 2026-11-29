@@ -65,45 +65,46 @@ class AssistantModeBehaviorTest {
         assertTrue(AssistantModePolicy.isSwitchToMiniOrbPhrase("switch to mini orb"))
         assertTrue(AssistantModePolicy.isSwitchToMiniOrbPhrase("open mini orb"))
         assertTrue(AssistantModePolicy.isSwitchToMiniOrbPhrase("activate floating mode"))
-        assertTrue(AssistantModePolicy.isSwitchToMiniOrbPhrase("minimize jarvis"))
-        assertFalse(AssistantModePolicy.isSwitchToMiniOrbPhrase("hey jarvis what time is it"))
+        assertTrue(AssistantModePolicy.isSwitchToMiniOrbPhrase("minimize zyrax"))
+        assertFalse(AssistantModePolicy.isSwitchToMiniOrbPhrase("hey zyrax what time is it"))
 
         assertTrue(AssistantModePolicy.isOpenFullAppPhrase("open full app"))
         assertTrue(AssistantModePolicy.isOpenFullAppPhrase("switch to full app"))
-        assertTrue(AssistantModePolicy.isOpenFullAppPhrase("maximize jarvis"))
+        assertTrue(AssistantModePolicy.isOpenFullAppPhrase("maximize zyrax"))
         assertFalse(AssistantModePolicy.isOpenFullAppPhrase("open spotify"))
     }
 
     @Test
     fun `contextual wake detector separates direct summons from casual mentions and barge-in`() {
-        val hey = ContextualWakeDetector.evaluate("Hey Jarvis")
+        val hey = ContextualWakeDetector.evaluate("Hey Zyrax")
         assertEquals(WakeIntent.DIRECT_WAKE, hey.intent)
         assertEquals("", hey.remainder)
 
-        val okCmd = ContextualWakeDetector.evaluate("Okay Jarvis, what time is it")
+        val okCmd = ContextualWakeDetector.evaluate("Okay Zyrax, what time is it")
         assertEquals(WakeIntent.DIRECT_WAKE, okCmd.intent)
         assertEquals("what time is it", okCmd.remainder)
 
-        val leadCmd = ContextualWakeDetector.evaluate("Jarvis, open Instagram")
+        val leadCmd = ContextualWakeDetector.evaluate("Zyrax, open Instagram")
         assertEquals(WakeIntent.DIRECT_WAKE, leadCmd.intent)
         assertEquals("open Instagram", leadCmd.remainder)
 
-        val suffixCmd = ContextualWakeDetector.evaluate("Open Instagram, Jarvis")
+        val suffixCmd = ContextualWakeDetector.evaluate("Open Instagram, Zyrax")
         assertEquals(WakeIntent.DIRECT_WAKE, suffixCmd.intent)
         assertEquals("Open Instagram", suffixCmd.remainder)
 
-        val casual = ContextualWakeDetector.evaluate("I think Jarvis we need to find a better way to do this")
+        val casual = ContextualWakeDetector.evaluate("I think Zyrax we need to find a better way to do this")
         assertEquals(WakeIntent.CASUAL_MENTION, casual.intent)
 
-        val phoneticWake = ContextualWakeDetector.evaluate("Hey Jervis")
+        val phoneticWake = ContextualWakeDetector.evaluate("Hey Zyrex")
         assertEquals(WakeIntent.DIRECT_WAKE, phoneticWake.intent)
         assertEquals("", phoneticWake.remainder)
 
-        val phoneticCmd = ContextualWakeDetector.evaluate("Okay Jarvy, open Spotify")
+        val phoneticCmd = ContextualWakeDetector.evaluate("Okay Zirax, open Spotify")
         assertEquals(WakeIntent.DIRECT_WAKE, phoneticCmd.intent)
         assertEquals("open Spotify", phoneticCmd.remainder)
 
-        // Do not false-wake on unrelated personal names like Jerry
+        // Legacy name and unrelated personal names must not trigger wake
+        assertEquals(WakeIntent.NONE, ContextualWakeDetector.evaluate("Hey Jarvis").intent)
         assertEquals(WakeIntent.NONE, ContextualWakeDetector.evaluate("Hey Jerry, pass the salt").intent)
 
         assertTrue(ContextualWakeDetector.isBargeInCommand("Wait"))

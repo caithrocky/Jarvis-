@@ -55,7 +55,7 @@ class JarvisVoiceService : Service() {
 
         val notification = JarvisNotificationHelper.buildVoiceForegroundNotification(
             this,
-            "Say \"Hey JARVIS\" anytime — active even on sleep"
+            "Say \"Hey ZYRAX\" anytime — active even on sleep"
         )
         val foregroundStarted = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -142,8 +142,8 @@ class JarvisVoiceService : Service() {
         super.onTaskRemoved(rootIntent)
         val app = application as? JarvisApplication ?: return
         if (!app.voiceEngine.hasMicPermission() || app.voiceEngine.isMuted.value) return
-        // Android 14+ forbids background/alarm starts of microphone FGS without WHILE_IN_USE; skip to avoid crash loops
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        // Android 12+ (API 31+) restricts background/alarm FGS starts; skip to prevent crash loops
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
 
         val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         val restartIntent = Intent(applicationContext, BootRecoveryReceiver::class.java).apply {
@@ -174,7 +174,24 @@ class JarvisVoiceService : Service() {
         const val ACTION_START = "com.example.voice.ACTION_START"
         const val ACTION_STOP = "com.example.voice.ACTION_STOP"
 
+        private fun isProcessForegroundEligible(): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+            val info = android.app.ActivityManager.RunningAppProcessInfo()
+            return runCatching {
+                android.app.ActivityManager.getMyMemoryState(info)
+                info.importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+            }.getOrDefault(false)
+        }
+
         fun start(context: Context) {
+            if (!isProcessForegroundEligible()) {
+                AccessibilityDiagnostics.recordNonFatalError(
+                    "JarvisVoiceService.start",
+                    IllegalStateException("Skipped background FGS launch on API ${Build.VERSION.SDK_INT}"),
+                    context
+                )
+                return
+            }
             val intent = Intent(context, JarvisVoiceService::class.java).apply {
                 action = ACTION_START
             }
@@ -184,6 +201,8 @@ class JarvisVoiceService : Service() {
                 } else {
                     context.startService(intent)
                 }
+            }.onFailure { err ->
+                AccessibilityDiagnostics.recordNonFatalError("JarvisVoiceService.start", err, context)
             }
         }
 

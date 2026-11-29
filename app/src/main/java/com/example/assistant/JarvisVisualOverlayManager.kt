@@ -39,7 +39,10 @@ class JarvisVisualOverlayManager(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
     private var hudView: FeedbackCanvasView? = null
+    @Volatile
     private var isAttached = false
+    @Volatile
+    private var isDetached = false
 
     @Volatile
     var showTapEnabled: Boolean = true
@@ -51,8 +54,9 @@ class JarvisVisualOverlayManager(private val context: Context) {
     private var clearRunnable: Runnable? = null
 
     fun showTapRipple(x: Float, y: Float, label: String = "") {
-        if (!showTapEnabled) return
+        if (!showTapEnabled || isDetached) return
         mainHandler.post {
+            if (isDetached) return@post
             val view = ensureAttachedView() ?: return@post
             view.triggerTap(x, y, label)
             scheduleAutoClear(1100L)
@@ -60,8 +64,9 @@ class JarvisVisualOverlayManager(private val context: Context) {
     }
 
     fun showMultiTouchRipples(points: List<Pair<Float, Float>>, label: String = "") {
-        if (!showTapEnabled || points.isEmpty()) return
+        if (!showTapEnabled || isDetached || points.isEmpty()) return
         mainHandler.post {
+            if (isDetached) return@post
             val view = ensureAttachedView() ?: return@post
             view.triggerMultiTouch(points, label)
             scheduleAutoClear(1200L)
@@ -69,8 +74,9 @@ class JarvisVisualOverlayManager(private val context: Context) {
     }
 
     fun showHighlightBoxes(targets: List<HighlightTarget>, durationMs: Long = 3500L) {
-        if (!showHighlightEnabled || targets.isEmpty()) return
+        if (!showHighlightEnabled || isDetached || targets.isEmpty()) return
         mainHandler.post {
+            if (isDetached) return@post
             val view = ensureAttachedView() ?: return@post
             view.setHighlights(targets)
             scheduleAutoClear(durationMs)
@@ -78,8 +84,9 @@ class JarvisVisualOverlayManager(private val context: Context) {
     }
 
     fun showScrollChevron(direction: ScrollOverlayDirection) {
-        if (!showScrollEnabled) return
+        if (!showScrollEnabled || isDetached) return
         mainHandler.post {
+            if (isDetached) return@post
             val view = ensureAttachedView() ?: return@post
             view.triggerScroll(direction)
             scheduleAutoClear(1000L)
@@ -95,16 +102,26 @@ class JarvisVisualOverlayManager(private val context: Context) {
     }
 
     fun detach() {
-        mainHandler.post {
-            clearRunnable?.let { mainHandler.removeCallbacks(it) }
+        isDetached = true
+        val cleanup = {
+            mainHandler.removeCallbacksAndMessages(null)
             clearRunnable = null
-            hudView?.stopAnimations()
-            if (isAttached && hudView != null) {
-                runCatching { windowManager?.removeView(hudView) }
-                    .onFailure { AccessibilityDiagnostics.recordNonFatalError("VisualOverlay.removeView", it) }
+            val view = hudView
+            view?.stopAnimations()
+            if (isAttached && view != null) {
+                runCatching { windowManager?.removeViewImmediate(view) }
+                    .onFailure {
+                        runCatching { windowManager?.removeView(view) }
+                            .onFailure { err -> AccessibilityDiagnostics.recordNonFatalError("VisualOverlay.removeView", err) }
+                    }
             }
             isAttached = false
             hudView = null
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup()
+        } else {
+            mainHandler.post(cleanup)
         }
     }
 
@@ -118,6 +135,7 @@ class JarvisVisualOverlayManager(private val context: Context) {
     }
 
     private fun ensureAttachedView(): FeedbackCanvasView? {
+        if (isDetached) return null
         if (isAttached && hudView != null) return hudView
 
         val overlayType = when {

@@ -30,12 +30,12 @@ data class WakeEvalResult(
 
 /**
  * Context-aware wake phrase detector.
- * Distinguishes direct commands/summons ("Hey Jarvis", "Jarvis, open Instagram", "Okay Jarvis")
- * from casual mid-sentence third-person mentions ("I think Jarvis we need to find a better way").
+ * Distinguishes direct commands/summons ("Hey Zyrax", "Zyrax, open Instagram", "Okay Zyrax")
+ * from casual mid-sentence third-person mentions ("I think Zyrax we need to find a better way").
  */
 object ContextualWakeDetector {
 
-    private val wakeNamePattern = "(?:jarvis|jervis|jarves|jarvy)"
+    private val wakeNamePattern = "(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax)"
 
     private val directGreetingRegex = Regex(
         "^(?:.*\\b)?(hey|ok|okay|hi|hello|yo)\\s+$wakeNamePattern\\b[:,.!?\\s]*(.*)$",
@@ -53,18 +53,18 @@ object ContextualWakeDetector {
     )
 
     private val casualThirdPersonLeads = listOf(
-        "i think jarvis",
-        "we think jarvis",
-        "i guess jarvis",
-        "maybe jarvis",
-        "like jarvis",
-        "about jarvis",
-        "told jarvis",
-        "ask jarvis if",
-        "what jarvis",
-        "why jarvis",
-        "when jarvis",
-        "because jarvis"
+        "i think zyrax",
+        "we think zyrax",
+        "i guess zyrax",
+        "maybe zyrax",
+        "like zyrax",
+        "about zyrax",
+        "told zyrax",
+        "ask zyrax if",
+        "what zyrax",
+        "why zyrax",
+        "when zyrax",
+        "because zyrax"
     )
 
     private val bargeInPhrases = setOf(
@@ -88,15 +88,15 @@ object ContextualWakeDetector {
             return WakeEvalResult(WakeIntent.DIRECT_WAKE, remainder)
         }
 
-        // Explicit greeting summon ("Hey Jarvis...", "Okay Jarvis...", "Hi Jarvis...")
+        // Explicit greeting summon ("Hey Zyrax...", "Okay Zyrax...", "Hi Zyrax...")
         directGreetingRegex.find(trimmed)?.let { m ->
             val remainder = m.groupValues[2].trim()
             return WakeEvalResult(WakeIntent.DIRECT_WAKE, remainder)
         }
 
-        // Standalone "Jarvis"
+        // Standalone "Zyrax"
         val strippedName = lower.replace(Regex("[.!?,:]"), "").trim()
-        if (strippedName in setOf("jarvis", "jervis", "jarves", "jarvy")) {
+        if (strippedName in setOf("zyrax", "zyrex", "zirax", "zayrax", "zyrox", "cyrax", "xirax", "zairax")) {
             return WakeEvalResult(WakeIntent.DIRECT_WAKE, "")
         }
 
@@ -105,7 +105,7 @@ object ContextualWakeDetector {
             return WakeEvalResult(WakeIntent.CASUAL_MENTION, trimmed)
         }
 
-        // Direct address starting with "Jarvis, ..." or "Jarvis <imperative>"
+        // Direct address starting with "Zyrax, ..." or "Zyrax <imperative>"
         leadNameDirectRegex.find(trimmed)?.let { m ->
             val remainder = m.groupValues[1].trim()
             val remLower = remainder.lowercase(Locale.US)
@@ -123,7 +123,7 @@ object ContextualWakeDetector {
             }
         }
 
-        // Polite suffix summon: "Open Instagram, Jarvis"
+        // Polite suffix summon: "Open Instagram, Zyrax"
         trailingDirectRegex.find(trimmed)?.let { m ->
             val prefix = m.groupValues[1].trim()
             if (prefix.isNotBlank() && !casualThirdPersonLeads.any { lower.contains(it) }) {
@@ -131,7 +131,7 @@ object ContextualWakeDetector {
             }
         }
 
-        // Any remaining embedded "jarvis" outside direct greetings defaults to casual mention in standby
+        // Any remaining embedded "zyrax" outside direct greetings defaults to casual mention in standby
         return WakeEvalResult(WakeIntent.CASUAL_MENTION, trimmed)
     }
 
@@ -140,9 +140,9 @@ object ContextualWakeDetector {
             .replace(Regex("[.!?,]+$"), "")
             .trim()
         return clean in bargeInPhrases ||
-            clean.startsWith("wait jarvis") ||
-            clean.startsWith("stop jarvis") ||
-            clean.startsWith("hold on jarvis") ||
+            clean.startsWith("wait zyrax") ||
+            clean.startsWith("stop zyrax") ||
+            clean.startsWith("hold on zyrax") ||
             clean == "cancel"
     }
 }
@@ -160,7 +160,7 @@ object JarvisChimePlayer {
 /**
  * Adaptive Voice Activity & Hardware-AEC Barge-In Detector.
  * Uses VOICE_COMMUNICATION + hardware AcousticEchoCanceler when available so
- * owner speech interrupts JARVIS cleanly without speaker feedback self-triggering.
+ * owner speech interrupts ZYRAX cleanly without speaker feedback self-triggering.
  */
 class VoiceActivityDetector {
 

@@ -92,7 +92,7 @@ fun CredentialsVaultScreen(
             Column {
                 Text("PRIVATE CREDENTIALS & PLUGIN", style = MaterialTheme.typography.headlineMedium, color = ElectricBlue)
                 Text(
-                    "Encrypted on your phone with Android Keystore. JARVIS uses this locally to sign you in/up and guide verification steps.",
+                    "Encrypted on your phone with Android Keystore. ZYRAX uses this locally to sign you in/up and guide verification steps.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = jc.mutedSlate
                 )
@@ -276,7 +276,7 @@ fun CredentialsVaultScreen(
                 Text("MY PERSONAL INFO (FOR SIGN-UPS)", style = MaterialTheme.typography.titleMedium, color = ArcCyan)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Stored encrypted on your phone only. JARVIS uses this to auto-fill registration forms when permitted and pauses before ID photos, CAPTCHAs, or final submission.",
+                    "Stored encrypted on your phone only. ZYRAX uses this to auto-fill registration forms when permitted and pauses before ID photos, CAPTCHAs, or final submission.",
                     style = MaterialTheme.typography.bodySmall,
                     color = jc.mutedSlate
                 )
@@ -325,7 +325,7 @@ fun CredentialsVaultScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Allow Assisted Form Fill", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Lets JARVIS populate forms cleanly and guide ID/OTP steps",
+                            "Lets ZYRAX populate forms cleanly and guide ID/OTP steps",
                             style = MaterialTheme.typography.bodySmall,
                             color = jc.mutedSlate
                         )

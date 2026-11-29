@@ -1,6 +1,6 @@
 {
-  "name": "JARVIS AI",
-  "description": "Futuristic AI financial intelligence assistant, market analyzer, and voice-activated trading companion.",
+  "name": "ZYRAX",
+  "description": "Futuristic AI assistant, autonomous device controller, and voice-activated personal companion.",
   "requestFramePermissions": [
     "RECORD_AUDIO",
     "POST_NOTIFICATIONS"

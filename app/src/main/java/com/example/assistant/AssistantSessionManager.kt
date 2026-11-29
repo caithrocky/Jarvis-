@@ -47,7 +47,7 @@ object AssistantModePolicy {
         return t.contains("open mini orb") ||
             t.contains("switch to mini orb") ||
             t.contains("activate floating mode") ||
-            t.contains("minimize jarvis") ||
+            t.contains("minimize zyrax") ||
             t.contains("go to floating mode") ||
             t.contains("show your floating assistant") ||
             t.contains("move to the mini orb") ||
@@ -63,7 +63,7 @@ object AssistantModePolicy {
         return t.contains("open full app") ||
             t.contains("open the full app") ||
             t.contains("switch to full app") ||
-            t.contains("maximize jarvis") ||
+            t.contains("maximize zyrax") ||
             t.contains("go back to full app") ||
             t.contains("expand full app")
     }

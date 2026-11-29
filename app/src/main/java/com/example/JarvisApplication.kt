@@ -104,19 +104,20 @@ class JarvisApplication : Application() {
     override fun onCreate() {
         AccessibilityDiagnostics.installUncaughtExceptionReporter(this)
         super.onCreate()
-        JarvisNotificationHelper.ensureChannels(this)
+        runCatching { JarvisNotificationHelper.ensureChannels(this) }
+            .onFailure { AccessibilityDiagnostics.recordNonFatalError("ensureChannels", it, this) }
 
         httpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .build()
 
         database = JarvisDatabase.getInstance(this)
         localRepository = JarvisLocalRepository(database)
         preferencesRepository = JarvisPreferencesRepository(this)
         credentialStore = SecureCredentialStore(this)
-        SecretsConfig.attachRuntimeStore(credentialStore)
+        runCatching { SecretsConfig.attachRuntimeStore(credentialStore) }
         webClient = WebKnowledgeClient(httpClient)
         appDiscoveryEngine = AppDiscoveryEngine(httpClient, webClient)
         newsEngine = NewsAndResearchEngine(webClient)
@@ -141,13 +142,14 @@ class JarvisApplication : Application() {
             offlineModelManager = offlineModelManager,
             localLfmEngine = localLfmEngine
         )
-        commandCoordinator.attachVoiceEngineCallbacks()
+        runCatching { commandCoordinator.attachVoiceEngineCallbacks() }
+            .onFailure { AccessibilityDiagnostics.recordNonFatalError("attachVoiceCallbacks", it, this) }
 
         registerPackageInstallWatcher()
 
-        runCatching { DeviceLearningEngine.scheduleDailyStudy(this) }
-            .onFailure { AccessibilityDiagnostics.recordNonFatalError("scheduleDailyStudy", it, this) }
         appScope.launch {
+            runCatching { DeviceLearningEngine.scheduleDailyStudy(this@JarvisApplication) }
+                .onFailure { AccessibilityDiagnostics.recordNonFatalError("scheduleDailyStudy", it, this@JarvisApplication) }
             runCatching { deviceLearningEngine.studyIfDailyDue() }
                 .onFailure { AccessibilityDiagnostics.recordNonFatalError("studyIfDailyDue", it, this@JarvisApplication) }
         }

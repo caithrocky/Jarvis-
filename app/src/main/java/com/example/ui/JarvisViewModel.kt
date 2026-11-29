@@ -51,7 +51,7 @@ import kotlinx.coroutines.launch
 
 enum class JarvisSection(val route: String, val label: String) {
     HOME("home", "Home"),
-    JARVIS("jarvis", "JARVIS"),
+    JARVIS("zyrax", "ZYRAX"),
     VAULT("vault", "Credentials"),
     HISTORY("history", "Activity"),
     SETTINGS("settings", "Settings")
@@ -280,7 +280,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             coordinator.navigationEvents.collect { navTarget ->
                 val section = when (navTarget) {
                     "home", "dashboard" -> JarvisSection.HOME
-                    "jarvis", "chat" -> JarvisSection.JARVIS
+                    "zyrax", "chat" -> JarvisSection.JARVIS
                     "vault", "credentials", "plugin" -> JarvisSection.VAULT
                     "history", "activity" -> JarvisSection.HISTORY
                     "settings" -> JarvisSection.SETTINGS
@@ -438,7 +438,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onAssistTriggered() {
         navigateTo(JarvisSection.JARVIS)
-        _uiState.update { it.copy(snackbarMessage = "JARVIS System Assistant ready, Sir.") }
+        _uiState.update { it.copy(snackbarMessage = "ZYRAX System Assistant ready, Sir.") }
     }
 
     fun clearSnackbar() {
@@ -453,7 +453,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 manualUpdateCheckTrigger = it.manualUpdateCheckTrigger + 1,
-                snackbarMessage = "Checking GitHub for the latest JARVIS release..."
+                snackbarMessage = "Checking GitHub for the latest ZYRAX release..."
             )
         }
     }
@@ -487,7 +487,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (!hasMicPermission) {
             _uiState.update {
-                it.copy(snackbarMessage = "Grant Microphone permission so JARVIS can listen automatically.")
+                it.copy(snackbarMessage = "Grant Microphone permission so ZYRAX can listen automatically.")
             }
             return
         }
@@ -499,11 +499,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             prefsRepo.setWakeWordEnabled(enabled)
             if (enabled) {
                 JarvisVoiceService.start(app)
-                localRepo.logAiActivity("VOICE_SERVICE", "Always-on Hey JARVIS listener enabled")
+                localRepo.logAiActivity("VOICE_SERVICE", "Always-on Hey ZYRAX listener enabled")
             } else {
                 JarvisVoiceService.stop(app)
                 voiceEngine.stopAllListening()
-                localRepo.logAiActivity("VOICE_SERVICE", "Always-on Hey JARVIS listener stopped")
+                localRepo.logAiActivity("VOICE_SERVICE", "Always-on Hey ZYRAX listener stopped")
             }
         }
     }
@@ -554,9 +554,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun buildMemoriesExportText(): String {
         val list = memories.value
-        if (list.isEmpty()) return "J.A.R.V.I.S Memory Vault is currently empty."
+        if (list.isEmpty()) return "Z.Y.R.A.X Memory Vault is currently empty."
         return buildString {
-            appendLine("J.A.R.V.I.S Long-Term Memory Export")
+            appendLine("Z.Y.R.A.X Long-Term Memory Export")
             appendLine("====================================")
             list.forEachIndexed { idx, fact ->
                 appendLine("${idx + 1}. [${fact.category}] ${fact.summary}")
@@ -758,7 +758,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun abortAutonomousTasks() {
         coordinator.abortAllPendingActions()
-        _uiState.update { it.copy(snackbarMessage = "All active JARVIS screen actions aborted, Sir.") }
+        _uiState.update { it.copy(snackbarMessage = "All active ZYRAX screen actions aborted, Sir.") }
     }
 
     fun cycleHudHeadline() {
@@ -918,7 +918,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun previewJarvisVoice() {
         if (voiceEngine.isMediaVolumeZero()) {
-            _uiState.update { it.copy(snackbarMessage = "Your device media volume is at 0 — turn volume up to hear JARVIS.") }
+            _uiState.update { it.copy(snackbarMessage = "Your device media volume is at 0 — turn volume up to hear ZYRAX.") }
         }
         voiceEngine.speak(
             "Yes Sir, my voice systems are online and ready to help whenever you call.",

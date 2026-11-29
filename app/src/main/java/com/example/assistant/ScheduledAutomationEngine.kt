@@ -241,8 +241,8 @@ object ScheduledAutomationEngine {
     private fun cleanupTaskPhrase(raw: String): String {
         var text = raw.trim()
         val prefixes = listOf(
-            "jarvis ",
-            "hey jarvis ",
+            "zyrax ",
+            "hey zyrax ",
             "please ",
             "schedule an automation to ",
             "schedule automation to ",

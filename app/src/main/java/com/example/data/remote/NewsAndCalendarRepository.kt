@@ -83,7 +83,7 @@ class NewsAndCalendarRepository(private val httpClient: OkHttpClient) {
             runCatching {
                 val req = Request.Builder()
                     .url(source.url)
-                    .header("User-Agent", "JARVIS-Financial-Companion/1.0")
+                    .header("User-Agent", "ZYRAX-Financial-Companion/1.0")
                     .get()
                     .build()
                 httpClient.newCall(req).execute().use { resp ->

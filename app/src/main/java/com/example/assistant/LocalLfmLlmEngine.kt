@@ -62,7 +62,7 @@ class LocalLfmLlmEngine(
     ): JarvisAiResult = withContext(Dispatchers.IO) {
         val modelPath = modelManager.getLfmModelPathIfReady()
             ?: return@withContext JarvisAiResult.ConfigurationRequired(
-                "LFM2.5 1.2B offline model isn't downloaded yet. Open JARVIS Settings → Offline AI Engine to download it."
+                "LFM2.5 1.2B offline model isn't downloaded yet. Open ZYRAX Settings → Offline AI Engine to download it."
             )
 
         if (!isArm64Supported()) {
@@ -137,7 +137,7 @@ class LocalLfmLlmEngine(
             memories: List<MemoryFactEntity>,
             snapshot: NvidiaNimClient.LiveContextSnapshot
         ): String = buildString {
-            appendLine("You are JARVIS, an offline on-device AI assistant running Liquid LFM2.5-1.2B on Sir's phone.")
+            appendLine("You are ZYRAX, an offline on-device AI assistant running Liquid LFM2.5-1.2B on Sir's phone.")
             appendLine("Address the user naturally as Sir. Reply cleanly and concisely in spoken English without markdown or asterisks.")
             appendLine("Infer implied user intent naturally (for example \"lock it\" -> DEVICE_POWER|sleep, \"close wifi settings\" -> DEVICE_SETTING|wifi|close). If an Android device or UI action is required, append matching tags at the very end:")
             appendLine("[ACTION:OPEN_APP|AppName], [ACTION:DELEGATE_CAPABILITY|alarm/timer/trading/marketing/entertainment/messaging|goal], [ACTION:DEVICE_SETTING|setting|open/close/on/off/toggle], [ACTION:TAP_TEXT|label], [ACTION:CLICK_INDEX|n], [ACTION:TYPE_TEXT|text|field], [ACTION:FREE_SCROLL|up/down/left/right/top/bottom/stop|single/continuous], [ACTION:MULTI_TOUCH|pinch_out/pinch_in/multi_finger_tap], [ACTION:VISUAL_FEEDBACK|tap/highlight/scroll|on/off], [ACTION:GLOBAL_NAV|back/home/notifications], [ACTION:DEVICE_POWER|sleep/shutdown/restart], [ACTION:UNLOCK_DEVICE], [ACTION:SET_ALARM|HH:MM|Label], [ACTION:SET_TIMER|seconds|Label], [ACTION:SCHEDULE_TASK|HH:MM or 15m|true/false|Title|Command], [ACTION:MEDIA_CONTROL|play_pause/next/previous], [ACTION:READ_SCREEN].")
@@ -172,7 +172,7 @@ class LocalLfmLlmEngine(
             return buildString {
                 appendLine("Recent conversation:")
                 recent.takeLast(4).forEach { msg ->
-                    val speaker = if (msg.role == "user") "Sir" else "JARVIS"
+                    val speaker = if (msg.role == "user") "Sir" else "ZYRAX"
                     appendLine("$speaker: ${msg.content.trim().take(220)}")
                 }
                 append("Sir: ")
@@ -185,7 +185,7 @@ class LocalLfmLlmEngine(
                 .replace(Regex("<\\|im_end\\|>|<\\|endoftext\\|>|<\\|end\\|>"), "")
                 .replace(Regex("(?s)<think>.*?</think>"), "")
                 .replace(Regex("(?s)<think>.*$"), "")
-                .replace(Regex("^(?:JARVIS|Assistant)\\s*:\\s*", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("^(?:ZYRAX|Assistant)\\s*:\\s*", RegexOption.IGNORE_CASE), "")
                 .trim()
         }
     }

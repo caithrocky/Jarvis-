@@ -366,7 +366,7 @@ enum class VoicePersonality(
     val rate: Float,
     val nimVoiceName: String
 ) {
-    JARVIS_CLASSIC("Leo • Classic JARVIS", 0.88f, 1.02f, "Magpie-Multilingual.EN-US.Leo"),
+    JARVIS_CLASSIC("Leo • Classic ZYRAX", 0.88f, 1.02f, "Magpie-Multilingual.EN-US.Leo"),
     LEO_CALM("Leo • Composed (Calm)", 0.86f, 0.98f, "Magpie-Multilingual.EN-US.Leo.Calm"),
     ANALYST_CRISP("Jason • Sharp Brief", 0.94f, 1.10f, "Magpie-Multilingual.EN-US.Jason"),
     JASON_CALM("Jason • Calm Strategist", 0.92f, 1.00f, "Magpie-Multilingual.EN-US.Jason.Calm"),

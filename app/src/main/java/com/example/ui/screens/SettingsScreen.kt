@@ -233,7 +233,7 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Built-In Plugin & Boot Auto-Recovery: Keeps \"Hey JARVIS\" and Mini Orb auto-launch active even when JARVIS is closed from Recents or after a reboot.",
+                    text = "Built-In Plugin & Boot Auto-Recovery: Keeps \"Hey ZYRAX\" and Mini Orb auto-launch active even when ZYRAX is closed from Recents or after a reboot.",
                     style = MaterialTheme.typography.bodySmall,
                     color = jc.mutedSlate
                 )
@@ -280,7 +280,7 @@ fun SettingsScreen(
                 SettingToggleRow(
                     title = "Floating Mini-Orb on Wake",
                     subtitle = if (uiState.hasOverlayPermission) {
-                        "Auto-opens glowing companion Mini Orb when Full App is closed and you say \"Hey JARVIS\""
+                        "Auto-opens glowing companion Mini Orb when Full App is closed and you say \"Hey ZYRAX\""
                     } else {
                         "Grant 'Display over other apps' permission to float over screens"
                     },
@@ -341,7 +341,7 @@ fun SettingsScreen(
                         .fillMaxWidth()
                         .testTag("default_assistant_settings_btn")
                 ) {
-                    Text("Set JARVIS as Default Digital Assistant")
+                    Text("Set ZYRAX as Default Digital Assistant")
                 }
             }
         }
@@ -548,7 +548,7 @@ fun SettingsScreen(
                 Text("VOICE & ALWAYS-ON ACTIVATION", style = MaterialTheme.typography.titleMedium, color = ArcCyan)
                 Spacer(Modifier.height(8.dp))
                 SettingToggleRow(
-                    title = "Always-On \"Hey JARVIS\" Listener",
+                    title = "Always-On \"Hey ZYRAX\" Listener",
                     subtitle = "Runs foreground microphone service with sleep wake-lock even when screen is off",
                     checked = settings.wakeWordEnabled,
                     onCheckedChange = { want ->
@@ -557,7 +557,7 @@ fun SettingsScreen(
                 )
                 SettingToggleRow(
                     title = "Keep Screen Awake While Active",
-                    subtitle = "Prevents phone auto-sleep while JARVIS is active unless you say \"Make the device sleep\"",
+                    subtitle = "Prevents phone auto-sleep while ZYRAX is active unless you say \"Make the device sleep\"",
                     checked = settings.keepScreenAwakeWhileActive,
                     onCheckedChange = onToggleKeepScreenAwake,
                     testTag = "toggle_keep_screen_awake"
@@ -593,7 +593,7 @@ fun SettingsScreen(
                         .fillMaxWidth()
                         .testTag("preview_jarvis_voice_btn")
                 ) {
-                    Text("Preview JARVIS Voice (\"Sir\")")
+                    Text("Preview ZYRAX Voice (\"Sir\")")
                 }
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(
@@ -714,7 +714,7 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "When your phone is asleep, say \"Open the device\" or \"Unlock my phone\". JARVIS wakes the screen, asks for your Safe Word, and if confirmed draws your saved pattern.",
+                    text = "When your phone is asleep, say \"Open the device\" or \"Unlock my phone\". ZYRAX wakes the screen, asks for your Safe Word, and if confirmed draws your saved pattern.",
                     style = MaterialTheme.typography.bodySmall,
                     color = jc.mutedSlate
                 )
@@ -872,7 +872,7 @@ fun SettingsScreen(
                 )
                 SettingToggleRow(
                     title = "Highlight Screen Targets",
-                    subtitle = "Draw glowing borders & #1/#2/#3 badges around targets JARVIS picks",
+                    subtitle = "Draw glowing borders & #1/#2/#3 badges around targets ZYRAX picks",
                     checked = settings.showHighlightIndicator,
                     onCheckedChange = onToggleShowHighlightIndicator,
                     testTag = "toggle_show_highlights"
@@ -958,53 +958,16 @@ fun SettingsScreen(
             }
         }
 
-        // API Connection Status (NVIDIA NIM)
-        item {
-            Text("API CONNECTION STATUS", style = MaterialTheme.typography.titleMedium, color = ArcCyan)
-        }
-        items(uiState.apiStatuses, key = { it.id }) { api ->
-            HudGlassCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(api.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    StatusBadge(
-                        text = when {
-                            api.reachable == true -> "CONNECTED"
-                            api.configured && api.reachable == false -> "CHECK ERROR"
-                            api.configured -> "CONFIGURED"
-                            else -> "MISSING KEY"
-                        },
-                        color = when {
-                            api.reachable == true || (api.configured && api.reachable != false) -> ProfitEmerald
-                            else -> WarningAmber
-                        }
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
-                Text(api.statusText, style = MaterialTheme.typography.labelMedium, color = ArcCyan)
-                Spacer(Modifier.height(4.dp))
-                Text(api.obtainGuide, style = MaterialTheme.typography.bodyMedium, color = jc.mutedSlate)
-                Text(
-                    text = "Secrets: ${api.secretKeys.joinToString(", ")}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ElectricBlue
-                )
-            }
-        }
-
         item { Spacer(Modifier.height(16.dp)) }
     }
 
     if (showScreenDisclosure) {
         AlertDialog(
             onDismissRequest = { showScreenDisclosure = false },
-            title = { Text("Enable JARVIS Screen Helper?") },
+            title = { Text("Enable ZYRAX Screen Helper?") },
             text = {
                 Text(
-                    "Enabling Accessibility lets JARVIS read visible screen items, analyze open websites or apps, fill saved credentials when permitted, guide ID/OTP steps, tap buttons, scroll, and perform Back/Home navigation."
+                    "Enabling Accessibility lets ZYRAX read visible screen items, analyze open websites or apps, fill saved credentials when permitted, guide ID/OTP steps, tap buttons, scroll, and perform Back/Home navigation."
                 )
             },
             confirmButton = {

@@ -86,13 +86,13 @@ object JarvisHudIntelligence {
             )
         }
 
-        // 4. Right after a question/task or while speaking: display what the AI decided / what was asked
-        if (isSpeaking || !aiChosenHeadline.isNullOrBlank()) {
+        // 4. Right while actively speaking: display what JARVIS is responding to
+        if (isSpeaking) {
             val chosen = aiChosenHeadline?.takeIf { it.isNotBlank() }
                 ?: summarizePromptAsHeadline(lastUserPrompt)
             if (chosen.isNotBlank()) {
                 return HudSpotlightState(
-                    kicker = if (isSpeaking) "JARVIS RESPONDING" else "ACTIVE MISSION FOCUS",
+                    kicker = "ZYRAX RESPONDING",
                     headline = formatDisplayHeadline(chosen),
                     subtitle = lastUserPrompt.take(54)
                 )
@@ -360,7 +360,7 @@ object JarvisHudIntelligence {
      */
     fun summarizePromptAsHeadline(rawPrompt: String): String {
         val clean = rawPrompt.trim()
-            .replace(Regex("^(hey\\s+)?jarvis[,\\s]*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^(hey\\s+)?(zyrax|zyrex|zirax)[,\\s]*", RegexOption.IGNORE_CASE), "")
             .trim()
         if (clean.isBlank()) return ""
         val lower = clean.lowercase(Locale.US)

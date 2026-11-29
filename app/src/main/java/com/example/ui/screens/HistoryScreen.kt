@@ -55,7 +55,7 @@ fun HistoryScreen(
     ) {
         item {
             Column {
-                Text("JARVIS & PLUGIN ACTIVITY", style = MaterialTheme.typography.headlineMedium, color = ElectricBlue)
+                Text("ZYRAX & PLUGIN ACTIVITY", style = MaterialTheme.typography.headlineMedium, color = ElectricBlue)
                 Text(
                     "Recent Chrome navigation, web lookups, screen guidance & voice actions",
                     style = MaterialTheme.typography.bodyMedium,
@@ -83,7 +83,7 @@ fun HistoryScreen(
             item {
                 HudGlassCard {
                     Text(
-                        text = "No JARVIS activity yet. Ask JARVIS to open a website in Chrome, look something up online, or guide you through a screen.",
+                        text = "No ZYRAX activity yet. Ask ZYRAX to open a website in Chrome, look something up online, or guide you through a screen.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = jc.mutedSlate
                     )

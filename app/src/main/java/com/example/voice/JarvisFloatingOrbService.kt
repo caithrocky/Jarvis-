@@ -121,7 +121,8 @@ class JarvisFloatingOrbService : Service() {
         serviceScope.cancel()
         orbView?.stopAnim()
         rootContainer?.let { view ->
-            runCatching { windowManager?.removeView(view) }
+            runCatching { windowManager?.removeViewImmediate(view) }
+                .onFailure { runCatching { windowManager?.removeView(view) } }
         }
         rootContainer = null
         super.onDestroy()
@@ -169,7 +170,7 @@ class JarvisFloatingOrbService : Service() {
         val orb = DimensionalCompanionOrbView(this).apply {
             layoutParams = LinearLayout.LayoutParams(orbW, orbH)
             alpha = 0.98f
-            contentDescription = "JARVIS Floating Companion Orb"
+            contentDescription = "ZYRAX Floating Companion Orb"
         }
 
         // Drag + oral tap gesture handler
@@ -237,7 +238,7 @@ class JarvisFloatingOrbService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val titleTv = TextView(this).apply {
-            text = "J.A.R.V.I.S • Companion"
+            text = "Z.Y.R.A.X • Companion"
             setTextColor(Color.rgb(96, 214, 255))
             textSize = 13f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -247,7 +248,8 @@ class JarvisFloatingOrbService : Service() {
             val launch = Intent(this@JarvisFloatingOrbService, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
-            startActivity(launch)
+            runCatching { startActivity(launch) }
+                .onFailure { AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.openApp", it, this@JarvisFloatingOrbService) }
             app.commandCoordinator.manualOrbPinned = false
             setExpanded(false)
             stopSelf()
@@ -506,17 +508,17 @@ class JarvisFloatingOrbService : Service() {
                 )
 
                 titleTv.text = when (visualState) {
-                    MiniOrbVisualState.MUTED -> "J.A.R.V.I.S • Muted"
-                    MiniOrbVisualState.WAKE_DETECTED -> "J.A.R.V.I.S • Awake"
-                    MiniOrbVisualState.LISTENING -> "J.A.R.V.I.S • Listening"
-                    MiniOrbVisualState.UNDERSTANDING -> "J.A.R.V.I.S • Understanding"
-                    MiniOrbVisualState.SPEAKING -> "J.A.R.V.I.S • Speaking"
-                    MiniOrbVisualState.EXECUTING -> "J.A.R.V.I.S • Executing"
-                    MiniOrbVisualState.SUCCESS -> "J.A.R.V.I.S • Complete"
-                    MiniOrbVisualState.ERROR -> "J.A.R.V.I.S • Warning"
+                    MiniOrbVisualState.MUTED -> "Z.Y.R.A.X • Muted"
+                    MiniOrbVisualState.WAKE_DETECTED -> "Z.Y.R.A.X • Awake"
+                    MiniOrbVisualState.LISTENING -> "Z.Y.R.A.X • Listening"
+                    MiniOrbVisualState.UNDERSTANDING -> "Z.Y.R.A.X • Understanding"
+                    MiniOrbVisualState.SPEAKING -> "Z.Y.R.A.X • Speaking"
+                    MiniOrbVisualState.EXECUTING -> "Z.Y.R.A.X • Executing"
+                    MiniOrbVisualState.SUCCESS -> "Z.Y.R.A.X • Complete"
+                    MiniOrbVisualState.ERROR -> "Z.Y.R.A.X • Warning"
                     MiniOrbVisualState.STANDBY -> {
                         val focus = app.commandCoordinator.aiHudHeadline.value
-                        if (!focus.isNullOrBlank()) "J.A.R.V.I.S • ${focus.take(26)}" else "J.A.R.V.I.S • Standby"
+                        if (!focus.isNullOrBlank()) "Z.Y.R.A.X • ${focus.take(26)}" else "Z.Y.R.A.X • Standby"
                     }
                 }
 

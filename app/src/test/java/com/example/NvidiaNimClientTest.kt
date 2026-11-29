@@ -76,7 +76,7 @@ class NvidiaNimClientTest {
         )
         val history = listOf(
             ConversationMessageEntity(role = "assistant", content = "Leading orphan reply", modelUsed = "m", isVoice = false),
-            ConversationMessageEntity(role = "user", content = "Hi JARVIS", modelUsed = "m", isVoice = false),
+            ConversationMessageEntity(role = "user", content = "Hi ZYRAX", modelUsed = "m", isVoice = false),
             ConversationMessageEntity(role = "assistant", content = "Good morning.", modelUsed = "m", isVoice = false),
             ConversationMessageEntity(role = "user", content = "What about Gold?", modelUsed = "m", isVoice = false)
         )
@@ -88,16 +88,56 @@ class NvidiaNimClientTest {
             snapshot = snapshot
         )
 
-        // Expected strict sequence: system, user("Hi JARVIS"), assistant("Good morning."), user("What about Gold?")
+        // Expected strict sequence: system, user("Hi ZYRAX"), assistant("Good morning."), user("What about Gold?")
         assertEquals(4, messages.length())
         assertEquals("system", messages.getJSONObject(0).getString("role"))
+        assertTrue(messages.getJSONObject(0).getString("content").contains("ZYRAX"))
         assertTrue(messages.getJSONObject(0).getString("content").contains("\"Sir\""))
         assertEquals("user", messages.getJSONObject(1).getString("role"))
-        assertEquals("Hi JARVIS", messages.getJSONObject(1).getString("content"))
+        assertEquals("Hi ZYRAX", messages.getJSONObject(1).getString("content"))
         assertEquals("assistant", messages.getJSONObject(2).getString("role"))
         assertEquals("Good morning.", messages.getJSONObject(2).getString("content"))
         assertEquals("user", messages.getJSONObject(3).getString("role"))
         assertEquals("What about Gold?", messages.getJSONObject(3).getString("content"))
+    }
+
+    @Test
+    fun `compactPrompt shrinks autonomous step context while keeping UI map and persona`() {
+        val snapshot = NvidiaNimClient.LiveContextSnapshot(
+            activeScreenSummary = "WhatsApp Chats",
+            indexedScreenMap = "[0] Search\n[3] Habibi (clickable)",
+            deviceKnowledgeSummary = "WhatsApp(com.whatsapp) - Messaging",
+            operatingMode = TradingOperatingMode.OBSERVATION
+        )
+        val history = listOf(
+            ConversationMessageEntity(role = "user", content = "Open WhatsApp", modelUsed = "m", isVoice = false),
+            ConversationMessageEntity(role = "assistant", content = "Opening WhatsApp, Sir.", modelUsed = "m", isVoice = false),
+            ConversationMessageEntity(role = "user", content = "text habibi", modelUsed = "m", isVoice = false)
+        )
+
+        val compactMsgs = client.buildMessagesArray(
+            userPrompt = "text habibi",
+            history = history,
+            memories = emptyList(),
+            snapshot = snapshot,
+            compactPrompt = true
+        )
+        val fullMsgs = client.buildMessagesArray(
+            userPrompt = "text habibi",
+            history = history,
+            memories = emptyList(),
+            snapshot = snapshot,
+            compactPrompt = false
+        )
+
+        val compactSystem = compactMsgs.getJSONObject(0).getString("content")
+        val fullSystem = fullMsgs.getJSONObject(0).getString("content")
+
+        assertTrue(compactSystem.contains("\"Sir\""))
+        assertTrue(compactSystem.contains("Habibi"))
+        assertTrue(compactSystem.contains("[ACTION:PASTE"))
+        assertTrue(compactSystem.length < fullSystem.length)
+        assertEquals(2, compactMsgs.length())
     }
 
     @Test

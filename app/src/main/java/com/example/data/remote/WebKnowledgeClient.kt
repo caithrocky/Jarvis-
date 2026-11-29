@@ -1,6 +1,8 @@
 package com.example.data.remote
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -56,119 +58,135 @@ class WebKnowledgeClient(private val httpClient: OkHttpClient) {
             return@withContext WebSearchResult(query = "", items = emptyList())
         }
 
-        val snippets = mutableListOf<WebSearchSnippet>()
-        var officialUrl: String? = null
+        val encoded = URLEncoder.encode(query, "UTF-8")
 
-        // 1. DuckDuckGo Instant Answer API (fast structured summaries & official sites)
-        runCatching {
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            val req = Request.Builder()
-                .url("https://api.duckduckgo.com/?q=$encoded&format=json&no_html=1&skip_disambig=1")
-                .header("User-Agent", USER_AGENT)
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string().orEmpty()
-                    val json = JSONObject(body)
-                    val abstractText = json.optString("AbstractText").trim()
-                    val abstractUrl = sanitizePublicHttpUrl(json.optString("AbstractURL"))
-                    val heading = json.optString("Heading").trim().ifBlank { query }
-                    if (abstractText.isNotBlank() && abstractUrl != null) {
-                        snippets.add(WebSearchSnippet(heading, abstractText, abstractUrl))
-                    }
+        val (ddgInstantOutcome, ddgHtmlOutcome, wikiOutcome) = coroutineScope {
+            val instantDeferred = async {
+                val out = mutableListOf<WebSearchSnippet>()
+                var detectedOfficial: String? = null
+                runCatching {
+                    val req = Request.Builder()
+                        .url("https://api.duckduckgo.com/?q=$encoded&format=json&no_html=1&skip_disambig=1")
+                        .header("User-Agent", USER_AGENT)
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val json = JSONObject(resp.body?.string().orEmpty())
+                            val abstractText = json.optString("AbstractText").trim()
+                            val abstractUrl = sanitizePublicHttpUrl(json.optString("AbstractURL"))
+                            val heading = json.optString("Heading").trim().ifBlank { query }
+                            if (abstractText.isNotBlank() && abstractUrl != null) {
+                                out.add(WebSearchSnippet(heading, abstractText, abstractUrl))
+                            }
 
-                    val results = json.optJSONArray("Results")
-                    if (results != null) {
-                        for (i in 0 until minOf(results.length(), 3)) {
-                            val obj = results.optJSONObject(i) ?: continue
-                            val firstUrl = sanitizePublicHttpUrl(obj.optString("FirstURL"))
-                            val text = stripHtml(obj.optString("Text"))
-                            if (firstUrl != null) {
-                                if (officialUrl == null) officialUrl = firstUrl
-                                if (text.isNotBlank()) {
-                                    snippets.add(WebSearchSnippet(text.take(60), text, firstUrl))
+                            val results = json.optJSONArray("Results")
+                            if (results != null) {
+                                for (i in 0 until minOf(results.length(), 3)) {
+                                    val obj = results.optJSONObject(i) ?: continue
+                                    val firstUrl = sanitizePublicHttpUrl(obj.optString("FirstURL"))
+                                    val text = stripHtml(obj.optString("Text"))
+                                    if (firstUrl != null) {
+                                        if (detectedOfficial == null) detectedOfficial = firstUrl
+                                        if (text.isNotBlank()) {
+                                            out.add(WebSearchSnippet(text.take(60), text, firstUrl))
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
 
-                    val related = json.optJSONArray("RelatedTopics")
-                    if (related != null) {
-                        for (i in 0 until minOf(related.length(), 4)) {
-                            val topic = related.optJSONObject(i) ?: continue
-                            val topicText = stripHtml(topic.optString("Text"))
-                            val topicUrl = sanitizePublicHttpUrl(topic.optString("FirstURL"))
-                            if (topicText.isNotBlank() && topicUrl != null) {
-                                snippets.add(WebSearchSnippet(topicText.substringBefore(" - ").take(64), topicText, topicUrl))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. DuckDuckGo HTML Search fallback for current events, websites, live topics
-        if (snippets.size < 3 || officialUrl == null) {
-            runCatching {
-                val encoded = URLEncoder.encode(query, "UTF-8")
-                val req = Request.Builder()
-                    .url("https://html.duckduckgo.com/html/?q=$encoded")
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val html = resp.body?.string().orEmpty()
-                        val parsed = parseDuckDuckGoHtml(html)
-                        for (item in parsed) {
-                            if (officialUrl == null && isLikelyHomepage(item.url, query)) {
-                                officialUrl = item.url
-                            }
-                            if (snippets.none { it.url == item.url }) {
-                                snippets.add(item)
-                            }
-                            if (snippets.size >= 6) break
-                        }
-                        if (officialUrl == null) {
-                            officialUrl = parsed.firstOrNull()?.url
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Wikipedia Search API for encyclopedic & platform facts
-        if (snippets.size < 2) {
-            runCatching {
-                val encoded = URLEncoder.encode(query, "UTF-8")
-                val req = Request.Builder()
-                    .url("https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=$encoded&srlimit=3&utf8=&format=json")
-                    .header("User-Agent", USER_AGENT)
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val json = JSONObject(resp.body?.string().orEmpty())
-                        val searchArr = json.optJSONObject("query")?.optJSONArray("search")
-                        if (searchArr != null) {
-                            for (i in 0 until searchArr.length()) {
-                                val item = searchArr.optJSONObject(i) ?: continue
-                                val title = item.optString("title").trim()
-                                val snippet = stripHtml(item.optString("snippet"))
-                                if (title.isNotBlank() && snippet.isNotBlank()) {
-                                    val wikiUrl = "https://en.wikipedia.org/wiki/${URLEncoder.encode(title.replace(" ", "_"), "UTF-8")}"
-                                    snippets.add(WebSearchSnippet(title, snippet, wikiUrl))
+                            val related = json.optJSONArray("RelatedTopics")
+                            if (related != null) {
+                                for (i in 0 until minOf(related.length(), 4)) {
+                                    val topic = related.optJSONObject(i) ?: continue
+                                    val topicText = stripHtml(topic.optString("Text"))
+                                    val topicUrl = sanitizePublicHttpUrl(topic.optString("FirstURL"))
+                                    if (topicText.isNotBlank() && topicUrl != null) {
+                                        out.add(WebSearchSnippet(topicText.substringBefore(" - ").take(64), topicText, topicUrl))
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                out to detectedOfficial
+            }
+
+            val htmlDeferred = async {
+                val out = mutableListOf<WebSearchSnippet>()
+                var detectedOfficial: String? = null
+                runCatching {
+                    val req = Request.Builder()
+                        .url("https://html.duckduckgo.com/html/?q=$encoded")
+                        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val html = resp.body?.string().orEmpty()
+                            val parsed = parseDuckDuckGoHtml(html)
+                            for (item in parsed) {
+                                if (detectedOfficial == null && isLikelyHomepage(item.url, query)) {
+                                    detectedOfficial = item.url
+                                }
+                                out.add(item)
+                                if (out.size >= 6) break
+                            }
+                            if (detectedOfficial == null) {
+                                detectedOfficial = parsed.firstOrNull()?.url
+                            }
+                        }
+                    }
+                }
+                out to detectedOfficial
+            }
+
+            val wikiDeferred = async {
+                val out = mutableListOf<WebSearchSnippet>()
+                runCatching {
+                    val req = Request.Builder()
+                        .url("https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=$encoded&srlimit=3&utf8=&format=json")
+                        .header("User-Agent", USER_AGENT)
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val json = JSONObject(resp.body?.string().orEmpty())
+                            val searchArr = json.optJSONObject("query")?.optJSONArray("search")
+                            if (searchArr != null) {
+                                for (i in 0 until searchArr.length()) {
+                                    val item = searchArr.optJSONObject(i) ?: continue
+                                    val title = item.optString("title").trim()
+                                    val snippet = stripHtml(item.optString("snippet"))
+                                    if (title.isNotBlank() && snippet.isNotBlank()) {
+                                        val wikiUrl = "https://en.wikipedia.org/wiki/${URLEncoder.encode(title.replace(" ", "_"), "UTF-8")}"
+                                        out.add(WebSearchSnippet(title, snippet, wikiUrl))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
+
+            Triple(instantDeferred.await(), htmlDeferred.await(), wikiDeferred.await())
+        }
+
+        val combinedSnippets = mutableListOf<WebSearchSnippet>()
+        combinedSnippets.addAll(ddgInstantOutcome.first)
+        ddgHtmlOutcome.first.forEach { item ->
+            if (combinedSnippets.none { it.url == item.url }) combinedSnippets.add(item)
+        }
+        if (combinedSnippets.size < 4) {
+            wikiOutcome.forEach { item ->
+                if (combinedSnippets.none { it.url == item.url }) combinedSnippets.add(item)
             }
         }
+        val officialUrl = ddgInstantOutcome.second ?: ddgHtmlOutcome.second
 
         WebSearchResult(
             query = query,
-            items = snippets.distinctBy { it.url }.take(6),
+            items = combinedSnippets.distinctBy { it.url }.take(6),
             officialUrl = officialUrl,
-            sourceNote = if (snippets.isNotEmpty()) "Live Web Search" else "No results returned"
+            sourceNote = if (combinedSnippets.isNotEmpty()) "Live Web Search" else "No results returned"
         )
     }
 
@@ -250,7 +268,7 @@ class WebKnowledgeClient(private val httpClient: OkHttpClient) {
     }
 
     companion object {
-        private const val USER_AGENT = "JARVIS-AI-Assistant/1.0 (Android)"
+        private const val USER_AGENT = "ZYRAX-AI-Assistant/1.0 (Android)"
 
         fun sanitizePublicHttpUrl(raw: String?): String? {
             if (raw.isNullOrBlank()) return null

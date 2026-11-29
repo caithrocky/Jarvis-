@@ -384,7 +384,7 @@ fun JarvisOrb(
         if (showStateLabel) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "J.A.R.V.I.S // ${state.label}",
+                text = "Z.Y.R.A.X // ${state.label}",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = primaryColor

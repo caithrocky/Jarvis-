@@ -347,7 +347,7 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                         JarvisSection.VAULT -> "Credentials Vault"
                                         JarvisSection.HISTORY -> "Activity History"
                                         JarvisSection.SETTINGS -> "Settings"
-                                        JarvisSection.HOME -> "JARVIS"
+                                        JarvisSection.HOME -> "ZYRAX"
                                     },
                                     showSettingsButton = uiState.selectedSection != JarvisSection.SETTINGS,
                                     onBack = { viewModel.navigateTo(JarvisSection.HOME) },
@@ -449,10 +449,10 @@ fun JarvisApp(viewModel: JarvisViewModel) {
         if (showScreenHelperDisclosure) {
             AlertDialog(
                 onDismissRequest = { showScreenHelperDisclosure = false },
-                title = { Text("Enable JARVIS Screen Helper?") },
+                title = { Text("Enable ZYRAX Screen Helper?") },
                 text = {
                     Text(
-                        "Turning on JARVIS in Android Accessibility Settings lets JARVIS read visible screen elements, analyze open websites or apps, fill your encrypted credentials on command, guide ID photo or OTP steps, and navigate Back/Home/Settings. Passwords remain on your device and are never logged."
+                        "Turning on ZYRAX in Android Accessibility Settings lets ZYRAX read visible screen elements, analyze open websites or apps, fill your encrypted credentials on command, guide ID photo or OTP steps, and navigate Back/Home/Settings. Passwords remain on your device and are never logged."
                     )
                 },
                 confirmButton = {
@@ -519,7 +519,7 @@ private fun SecondaryScreenTopBar(
             ) {
                 Icon(
                     imageVector = Icons.Filled.Menu,
-                    contentDescription = "Open JARVIS features drawer",
+                    contentDescription = "Open ZYRAX features drawer",
                     tint = ArcCyan
                 )
             }
@@ -586,7 +586,7 @@ private fun JarvisFeaturesDrawer(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "J.A.R.V.I.S",
+                            text = "Z.Y.R.A.X",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                             color = ArcCyan
@@ -693,7 +693,7 @@ private fun JarvisFeaturesDrawer(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Hands-Free \"Hey JARVIS\"", style = MaterialTheme.typography.bodyMedium, color = Color.White)
+                    Text("Hands-Free \"Hey ZYRAX\"", style = MaterialTheme.typography.bodyMedium, color = Color.White)
                     Text(
                         text = if (settings.wakeWordEnabled) "Listens continuously & summons orb when closed" else "Off",
                         style = MaterialTheme.typography.bodySmall,

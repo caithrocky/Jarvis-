@@ -36,8 +36,164 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.text.Normalizer
 import java.util.Locale
 import kotlin.coroutines.resume
+
+internal object ScreenNodeMatcher {
+    private val diacriticsRegex = Regex("\\p{InCombiningDiacriticalMarks}+")
+    private val nonAlnumRegex = Regex("[^a-z0-9\\s+@._'-]")
+    private val leadingAsrVerbs = listOf(
+        "please ", "can you ", "could you ", "zyrax ", "zyrex ",
+        "top on ", "top ", "tap on ", "tapp on ", "tapp ", "tap ", "tab ",
+        "touch ", "hit ", "push ", "click on ", "click ", "press on ", "press ",
+        "select ", "choose ", "pick ", "open up ", "open ", "go to ", "switch to ",
+        "the "
+    )
+    private val trailingNoise = listOf(" button", " tab", " key", " chat", " icon", " row", " option")
+    private val fillerTokens = setOf("the", "a", "an", "on", "to", "in", "at", "of", "for", "my", "this", "that", "please")
+    private val pureNoiseRegex = Regex(
+        "^(?:\\d{1,2}:\\d{2}(?:\\s?[ap]m)?|\\d+\\+?|✓+|read|unread|yesterday|today|typing\\.{0,3}|no dp)$",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun normalizeForMatch(raw: String): String {
+        if (raw.isBlank()) return ""
+        val decomposed = Normalizer.normalize(raw, Normalizer.Form.NFD)
+        val noDiacritics = diacriticsRegex.replace(decomposed, "")
+        return noDiacritics
+            .lowercase(Locale.US)
+            .replace(nonAlnumRegex, " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    fun isPureBadgeOrTimestampNoise(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return true
+        return pureNoiseRegex.matches(trimmed)
+    }
+
+    fun expandQueryVariants(rawQuery: String): List<String> {
+        val norm = normalizeForMatch(rawQuery)
+        if (norm.isBlank()) return emptyList()
+        val variants = linkedSetOf(norm)
+
+        var stripped = norm
+        var changed = true
+        while (changed) {
+            changed = false
+            for (prefix in leadingAsrVerbs) {
+                if (stripped.startsWith(prefix) && stripped.length > prefix.length) {
+                    stripped = stripped.removePrefix(prefix).trim()
+                    changed = true
+                    break
+                }
+            }
+        }
+        for (suffix in trailingNoise) {
+            if (stripped.endsWith(suffix) && stripped.length > suffix.length + 1) {
+                stripped = stripped.removeSuffix(suffix).trim()
+            }
+            if (norm.endsWith(suffix) && norm.length > suffix.length + 1) {
+                variants.add(norm.removeSuffix(suffix).trim())
+            }
+        }
+        if (stripped.isNotBlank()) variants.add(stripped)
+        return variants.toList()
+    }
+
+    /**
+     * Scores how well [candidateLabel] matches [rawQuery]. Lower is better; [Int.MAX_VALUE] means no match.
+     */
+    fun scoreTextMatch(
+        candidateLabel: String,
+        rawQuery: String,
+        allowFuzzyEditDistance: Boolean = true
+    ): Int {
+        val candNorm = normalizeForMatch(candidateLabel)
+        if (candNorm.isBlank()) return Int.MAX_VALUE
+        val candTokens = candNorm.split(' ').filter { it.isNotBlank() }
+
+        var best = Int.MAX_VALUE
+        for ((vIdx, qNorm) in expandQueryVariants(rawQuery).withIndex()) {
+            val variantPenalty = if (vIdx == 0) 0 else 1
+            val isPureNumericQuery = qNorm.all(Char::isDigit)
+            val s = if (isPureNumericQuery) {
+                when {
+                    candNorm == qNorm -> 0
+                    candTokens.contains(qNorm) -> 3
+                    else -> Int.MAX_VALUE
+                }
+            } else {
+                when {
+                    candNorm == qNorm -> 0
+                    candNorm.startsWith("$qNorm ") || candNorm.startsWith(qNorm) -> 2
+                    Regex("\\b${Regex.escape(qNorm)}\\b").containsMatchIn(candNorm) -> 3
+                    qNorm.length >= 4 && candNorm.contains(qNorm) -> 4
+                    else -> {
+                        val qTokens = qNorm.split(' ').filter { it.isNotBlank() && it !in fillerTokens }
+                        val effectiveQTokens = qTokens.ifEmpty { qNorm.split(' ').filter { it.isNotBlank() } }
+                        if (effectiveQTokens.isEmpty()) {
+                            Int.MAX_VALUE
+                        } else {
+                            val matchedCount = effectiveQTokens.count { qt ->
+                                val qtIsNumeric = qt.all(Char::isDigit)
+                                candTokens.any { ct ->
+                                    if (qtIsNumeric) {
+                                        ct == qt
+                                    } else {
+                                        ct == qt ||
+                                            (qt.length >= 4 && (ct.startsWith(qt) || ct.contains(qt))) ||
+                                            (allowFuzzyEditDistance && ct.length >= 5 && qt.length >= 5 && isEditDistanceAtMostOne(ct, qt))
+                                    }
+                                }
+                            }
+                            when {
+                                matchedCount == effectiveQTokens.size && effectiveQTokens.isNotEmpty() -> 5
+                                effectiveQTokens.size >= 2 && matchedCount * 100 / effectiveQTokens.size >= 60 -> 8
+                                allowFuzzyEditDistance &&
+                                    effectiveQTokens.size == 1 &&
+                                    effectiveQTokens.first().length >= 5 &&
+                                    !effectiveQTokens.first().all(Char::isDigit) &&
+                                    candTokens.any { ct -> ct.length >= 5 && isEditDistanceAtMostOne(ct, effectiveQTokens.first()) } -> 10
+                                else -> Int.MAX_VALUE
+                            }
+                        }
+                    }
+                }
+            }
+            if (s != Int.MAX_VALUE) {
+                best = minOf(best, s + variantPenalty)
+            }
+        }
+        return best
+    }
+
+    private fun isEditDistanceAtMostOne(a: String, b: String): Boolean {
+        if (kotlin.math.abs(a.length - b.length) > 1) return false
+        var i = 0
+        var j = 0
+        var edits = 0
+        while (i < a.length && j < b.length) {
+            if (a[i] == b[j]) {
+                i++
+                j++
+            } else {
+                edits++
+                if (edits > 1) return false
+                if (a.length > b.length) i++
+                else if (b.length > a.length) j++
+                else {
+                    i++
+                    j++
+                }
+            }
+        }
+        if (i < a.length || j < b.length) edits++
+        return edits <= 1
+    }
+}
 
 data class ScreenActionResult(
     val success: Boolean,
@@ -59,7 +215,13 @@ data class IndexedUiNode(
     val bounds: Rect,
     val isClickable: Boolean,
     val isEditable: Boolean,
-    val isScrollable: Boolean
+    val isScrollable: Boolean,
+    val isCheckable: Boolean = false,
+    val isChecked: Boolean = false,
+    val isSelected: Boolean = false,
+    val containerId: Int = -1,
+    val scrollAxis: String = "",
+    val zone: String = ""
 )
 
 data class ContactCandidateMatch(
@@ -475,10 +637,26 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun detectForegroundMessagingPlatform(): String? {
+        val fg = activeForegroundPackage().orEmpty().lowercase(Locale.US)
+        return when {
+            fg.contains("whatsapp") -> "WhatsApp"
+            fg.contains("instagram") -> "Instagram"
+            fg.contains("snapchat") -> "Snapchat"
+            fg.contains("telegram") -> "Telegram"
+            fg.contains("orca") || fg.contains("messenger") -> "Messenger"
+            fg.contains("discord") -> "Discord"
+            fg.contains("securesms") || fg.contains("signal") -> "Signal"
+            fg.contains("messaging") || fg.contains("mms") -> "Messages"
+            else -> null
+        }
+    }
+
     /**
-     * Reads a numbered UI element map with exact coordinates for autonomous reasoning and target highlighting.
+     * Reads a layout-aware numbered UI element map with bounds, container hierarchy, scroll orientation,
+     * and selection states so autonomous reasoning distinguishes taps, region/wheel scrolls, and full-screen scrolls.
      */
-    fun readRichScreenMap(maxNodes: Int = 36): Pair<String, List<IndexedUiNode>> {
+    fun readRichScreenMap(maxNodes: Int = 96): Pair<String, List<IndexedUiNode>> {
         return runSafeOp("readRichScreenMap", default = "Screen read unavailable." to emptyList()) {
             val root = activeAppRootWindow()
                 ?: return@runSafeOp "No active screen window." to emptyList()
@@ -489,60 +667,172 @@ class JarvisAccessibilityService : AccessibilityService() {
                 }.getOrDefault(it)
             } ?: "Current App"
 
-            val nodes = mutableListOf<IndexedUiNode>()
+            val dm = resources.displayMetrics
+            val screenW = dm.widthPixels.coerceAtLeast(1)
+            val screenH = dm.heightPixels.coerceAtLeast(1)
+
+            data class RawNodeEntry(
+                val label: String,
+                val role: String,
+                val resourceId: String,
+                val bounds: Rect,
+                val isClickable: Boolean,
+                val isEditable: Boolean,
+                val isScrollable: Boolean,
+                val isCheckable: Boolean,
+                val isChecked: Boolean,
+                val isSelected: Boolean,
+                val scrollAxis: String,
+                val zone: String,
+                val isInteractivePriority: Boolean
+            )
+
+            val interactiveEntries = mutableListOf<RawNodeEntry>()
+            val passiveEntries = mutableListOf<RawNodeEntry>()
             val seenKeys = mutableSetOf<String>()
 
             traverseNodes(root) { node ->
-                if (nodes.size >= maxNodes || !safeIsVisible(node)) return@traverseNodes
+                if (interactiveEntries.size + passiveEntries.size >= maxNodes * 2 || !safeIsVisible(node)) return@traverseNodes
                 val clickable = safeIsClickable(node)
                 val editable = safeIsEditable(node)
                 val scrollable = safeIsScrollable(node)
+                val checkable = safeIsCheckable(node)
+                val checked = safeIsChecked(node)
+                val selected = safeIsSelected(node)
+                val cls = safeClassName(node).lowercase(Locale.US)
                 val rawText = if (safeIsPassword(node)) "" else safeText(node)
                 val desc = safeContentDesc(node)
-                val interesting = clickable || editable || scrollable || rawText.isNotBlank() || desc.isNotBlank()
+                val hint = safeHintText(node)
+                val resId = safeResName(node)
+                val isPicker = cls.contains("picker") || cls.contains("wheel")
+                val interesting = clickable || editable || scrollable || checkable || isPicker || rawText.isNotBlank() || desc.isNotBlank()
                 if (!interesting) return@traverseNodes
 
                 val rect = safeBounds(node)
                 if (rect.width() <= 6 || rect.height() <= 6) return@traverseNodes
 
-                val hint = safeHintText(node)
-                val resId = safeResName(node)
                 val label = rawText.ifBlank { desc }.ifBlank { hint }.ifBlank { resId.replace('_', ' ') }.trim()
-                if (label.isBlank() && !editable && !clickable) return@traverseNodes
+                if (label.isBlank() && !editable && !clickable && !scrollable && !isPicker) return@traverseNodes
+                if (!editable && !clickable && !scrollable && !isPicker && ScreenNodeMatcher.isPureBadgeOrTimestampNoise(label)) {
+                    return@traverseNodes
+                }
 
-                val dedupKey = "${label.lowercase(Locale.US)}|${rect.centerX() / 24}|${rect.centerY() / 24}|$editable"
+                val dedupKey = "${label.lowercase(Locale.US)}|${rect.centerX() / 24}|${rect.centerY() / 24}|$editable|$scrollable"
                 if (!seenKeys.add(dedupKey)) return@traverseNodes
+
+                val scrollAxis = if (scrollable || isPicker) {
+                    val wideShort = rect.width() > rect.height() * 1.35f && rect.height() < (screenH * 0.28f)
+                    if (cls.contains("horizontal") || cls.contains("viewpager") || wideShort || cls.contains("tablayout")) {
+                        "h"
+                    } else {
+                        "v"
+                    }
+                } else ""
+
+                val cxFrac = rect.centerX().toFloat() / screenW
+                val cyFrac = rect.centerY().toFloat() / screenH
+                val vZone = when {
+                    cyFrac < 0.20f -> "top"
+                    cyFrac > 0.80f -> "bottom"
+                    else -> ""
+                }
+                val hZone = when {
+                    cxFrac < 0.36f -> "left"
+                    cxFrac > 0.64f -> "right"
+                    else -> ""
+                }
+                val zone = listOf(vZone, hZone).filter { it.isNotBlank() }.joinToString("-").ifBlank { "center" }
 
                 val role = when {
                     editable -> "input"
+                    isPicker -> "picker"
+                    checkable -> "toggle"
                     clickable -> "button"
-                    scrollable -> "list"
+                    scrollable -> "scroll-$scrollAxis"
                     else -> "text"
                 }
-                nodes.add(
-                    IndexedUiNode(
-                        index = nodes.size + 1,
-                        label = label.ifBlank { role },
-                        role = role,
-                        resourceId = resId,
-                        bounds = rect,
-                        isClickable = clickable,
-                        isEditable = editable,
-                        isScrollable = scrollable
-                    )
+
+                val priority = editable || clickable || scrollable || checkable || isPicker
+                val entry = RawNodeEntry(
+                    label = label.ifBlank { role },
+                    role = role,
+                    resourceId = resId,
+                    bounds = rect,
+                    isClickable = clickable,
+                    isEditable = editable,
+                    isScrollable = scrollable || isPicker,
+                    isCheckable = checkable,
+                    isChecked = checked,
+                    isSelected = selected,
+                    scrollAxis = scrollAxis,
+                    zone = zone,
+                    isInteractivePriority = priority
+                )
+                if (priority) {
+                    interactiveEntries.add(entry)
+                } else {
+                    passiveEntries.add(entry)
+                }
+            }
+
+            // Preserve all interactive & scrollable containers first, then add passive text context up to maxNodes
+            val selectedEntries = (interactiveEntries + passiveEntries).take(maxNodes)
+
+            // Assign each node to its tightest geometrically enclosing scrollable container index (1-based)
+            val scrollableIndices = selectedEntries.mapIndexedNotNull { idx, entry ->
+                if (entry.isScrollable) (idx + 1) to entry.bounds else null
+            }
+
+            val nodes = selectedEntries.mapIndexed { idx, entry ->
+                val nodeIndex = idx + 1
+                var bestContainer = -1
+                var bestArea = Long.MAX_VALUE
+                val r = entry.bounds
+                val cx = r.centerX()
+                val cy = r.centerY()
+                for ((cIdx, cRect) in scrollableIndices) {
+                    if (cIdx == nodeIndex) continue
+                    if (cRect.contains(cx, cy) && cRect.width() >= r.width() && cRect.height() >= r.height()) {
+                        val area = cRect.width().toLong() * cRect.height().toLong()
+                        if (area < bestArea) {
+                            bestArea = area
+                            bestContainer = cIdx
+                        }
+                    }
+                }
+                IndexedUiNode(
+                    index = nodeIndex,
+                    label = entry.label,
+                    role = entry.role,
+                    resourceId = entry.resourceId,
+                    bounds = entry.bounds,
+                    isClickable = entry.isClickable,
+                    isEditable = entry.isEditable,
+                    isScrollable = entry.isScrollable,
+                    isCheckable = entry.isCheckable,
+                    isChecked = entry.isChecked,
+                    isSelected = entry.isSelected,
+                    containerId = bestContainer,
+                    scrollAxis = entry.scrollAxis,
+                    zone = entry.zone
                 )
             }
 
             lastIndexedNodes = nodes
             val formatted = buildString {
-                appendLine("Active App: $appLabel ($pkg)")
+                appendLine("Active App: $appLabel ($pkg) screen=${screenW}x${screenH}")
                 nodes.forEach { n ->
                     val flags = buildList {
                         if (n.isEditable) add("editable")
                         if (n.isClickable) add("clickable")
-                        if (n.isScrollable) add("scrollable")
+                        if (n.isCheckable) add(if (n.isChecked) "checked=on" else "checked=off")
+                        if (n.isSelected) add("selected")
+                        if (n.isScrollable) add("scrollable-${n.scrollAxis.ifBlank { "v" }}")
+                        if (n.containerId > 0) add("in=#${n.containerId}")
+                        if (n.zone.isNotBlank()) add(n.zone)
                     }.joinToString(",")
-                    appendLine("[#${n.index}] ${n.role}: \"${n.label.take(48)}\" ($flags) id=${n.resourceId}")
+                    val b = n.bounds
+                    appendLine("[#${n.index}] ${n.role}: \"${n.label.take(64)}\" ($flags) @[${b.left},${b.top},${b.right},${b.bottom}] id=${n.resourceId}")
                 }
             }
             formatted to nodes
@@ -797,62 +1087,59 @@ class JarvisAccessibilityService : AccessibilityService() {
      */
     fun findContactCandidates(contactQuery: String): List<ContactCandidateMatch> {
         return runSafeOp("findContactCandidates", default = emptyList()) {
-            val root = activeAppRootWindow() ?: return@runSafeOp emptyList()
-            val queryLower = contactQuery.trim().lowercase(Locale.US)
-            val tokens = queryLower.split(Regex("\\s+")).filter { it.length >= 2 }
-            if (tokens.isEmpty()) return@runSafeOp emptyList()
+            val roots = allInteractiveRoots(includeInputMethod = false, includeSystem = false)
+            if (roots.isEmpty()) return@runSafeOp emptyList()
+            val normQuery = ScreenNodeMatcher.normalizeForMatch(contactQuery)
+            if (normQuery.length < 2) return@runSafeOp emptyList()
 
             val scoredMatches = mutableListOf<Pair<Int, ContactCandidateMatch>>()
             val seenRows = mutableSetOf<Int>()
             val dm = resources.displayMetrics
-            val topHeaderCutoff = (dm.heightPixels * 0.12f).toInt()
+            val topHeaderCutoff = (dm.heightPixels * 0.14f).toInt()
+            val ignoredLabels = setOf(
+                "search", "new chat", "chats", "contacts", "updates", "communities", "calls",
+                "ask meta ai", "ask meta ai or search"
+            )
 
-            traverseNodes(root) { node ->
-                if (!safeIsVisible(node) || safeIsEditable(node)) return@traverseNodes
-                val rawText = safeText(node)
-                val desc = safeContentDesc(node)
-                val candidateLabel = rawText.ifBlank { desc }
-                if (candidateLabel.isBlank() || candidateLabel.length > 70) return@traverseNodes
+            for (root in roots) {
+                traverseNodes(root) { node ->
+                    if (!safeIsVisible(node) || safeIsEditable(node)) return@traverseNodes
+                    val rawText = safeText(node)
+                    val desc = safeContentDesc(node)
+                    val candidateLabel = rawText.ifBlank { desc }
+                    if (candidateLabel.isBlank() || candidateLabel.length > 90) return@traverseNodes
 
-                val lower = candidateLabel.lowercase(Locale.US)
-                val focused = runCatching { node.isFocused }.getOrDefault(false)
-                if (lower == "search" ||
-                    lower == "new chat" ||
-                    lower == "chats" ||
-                    lower == "contacts" ||
-                    lower.contains("ask meta ai") ||
-                    (lower == queryLower && focused)
-                ) {
-                    return@traverseNodes
-                }
+                    val candNorm = ScreenNodeMatcher.normalizeForMatch(candidateLabel)
+                    val focused = runCatching { node.isFocused }.getOrDefault(false)
+                    if (candNorm.isBlank() ||
+                        candNorm in ignoredLabels ||
+                        candNorm.contains("ask meta ai") ||
+                        (candNorm == normQuery && focused)
+                    ) {
+                        return@traverseNodes
+                    }
 
-                val exact = lower == queryLower
-                val starts = lower.startsWith(queryLower)
-                val allTokens = tokens.all { lower.contains(it) } || lower.contains(queryLower)
-                if (!allTokens) return@traverseNodes
+                    val matchScore = ScreenNodeMatcher.scoreTextMatch(candidateLabel, contactQuery)
+                    if (matchScore == Int.MAX_VALUE) return@traverseNodes
 
-                val rect = safeBounds(node)
-                if (rect.top < topHeaderCutoff && isInsideSearchArea(node)) return@traverseNodes
-                if (rect.width() <= 10 || rect.height() <= 10) return@traverseNodes
+                    val rect = safeBounds(node)
+                    if (rect.top < topHeaderCutoff && isInsideSearchArea(node)) return@traverseNodes
+                    if (rect.width() <= 10 || rect.height() <= 10) return@traverseNodes
 
-                val clickableRow = findClickableAncestorBounds(node, maxDepth = 7)
-                    ?: if (safeIsClickable(node)) rect else return@traverseNodes
-                val rowBucket = clickableRow.centerY() / 44
-                if (!seenRows.add(rowBucket)) return@traverseNodes
+                    val clickableRow = findClickableAncestorBounds(node, maxDepth = 8)
+                        ?: if (safeIsClickable(node)) rect else return@traverseNodes
+                    val rowBucket = clickableRow.centerY() / 42
+                    if (!seenRows.add(rowBucket)) return@traverseNodes
 
-                val score = when {
-                    exact -> 0
-                    starts -> 1
-                    else -> 2
-                }
-                scoredMatches.add(
-                    score to ContactCandidateMatch(
-                        index = 0,
-                        displayName = candidateLabel,
-                        subText = "",
-                        bounds = clickableRow
+                    scoredMatches.add(
+                        matchScore to ContactCandidateMatch(
+                            index = 0,
+                            displayName = candidateLabel,
+                            subText = "",
+                            bounds = clickableRow
+                        )
                     )
-                )
+                }
             }
 
             scoredMatches
@@ -1200,7 +1487,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             if (safePackageName(root) == packageName) {
                 return@runSafeAction ScreenActionResult(
                     false,
-                    "Open the website or app login page first, Sir, so I don't fill JARVIS's own screen."
+                    "Open the website or app login page first, Sir, so I don't fill ZYRAX's own screen."
                 )
             }
 
@@ -1326,91 +1613,391 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
 
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            clipboard?.setPrimaryClip(ClipData.newPlainText("JARVIS Input", text))
+            clipboard?.setPrimaryClip(ClipData.newPlainText("ZYRAX Input", text))
             safePerformAction(targetNode, AccessibilityNodeInfo.ACTION_PASTE)
         }
     }
 
+    private fun readClipboardPlainText(): String {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+        return runCatching {
+            val clip = cm.primaryClip ?: return@runCatching ""
+            if (clip.itemCount <= 0) return@runCatching ""
+            clip.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        }.getOrDefault("")
+    }
+
+    private fun resolveTargetEditableNode(fieldHint: String = ""): AccessibilityNodeInfo? {
+        val roots = allInteractiveRoots(includeInputMethod = false, includeSystem = false)
+        val editables = mutableListOf<AccessibilityNodeInfo>()
+        var focusedInput: AccessibilityNodeInfo? = null
+        for (root in roots) {
+            if (focusedInput == null) {
+                focusedInput = runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+                    .getOrNull()?.takeIf { safeIsEditable(it) && safeIsVisible(it) }
+            }
+            traverseNodes(root) { node ->
+                if (safeIsEditable(node) && safeIsVisible(node)) {
+                    editables.add(node)
+                }
+            }
+        }
+        val hintLower = fieldHint.trim().lowercase(Locale.US)
+        return when {
+            hintLower.isNotBlank() -> {
+                editables.firstOrNull { nodeMatchesHint(it, hintLower) }
+                    ?: focusedInput
+                    ?: editables.firstOrNull { !isBrowserAddressBar(it) }
+                    ?: editables.firstOrNull()
+            }
+            else -> {
+                focusedInput
+                    ?: editables.firstOrNull { runCatching { it.isFocused }.getOrDefault(false) }
+                    ?: editables.firstOrNull { !isBrowserAddressBar(it) && nodeSignature(it).let { s -> s.contains("message") || s.contains("chat") || s.contains("reply") || s.contains("search") } }
+                    ?: editables.firstOrNull { !isBrowserAddressBar(it) }
+                    ?: editables.firstOrNull()
+            }
+        }
+    }
+
+    fun pasteClipboardText(fieldHint: String = "", replaceExisting: Boolean = false): ScreenActionResult {
+        return runSafeAction("pasteClipboardText") {
+            val clipText = readClipboardPlainText()
+            if (clipText.isBlank()) {
+                return@runSafeAction ScreenActionResult(false, "Your clipboard is empty right now, Sir.")
+            }
+            val targetNode = resolveTargetEditableNode(fieldHint)
+            if (targetNode == null) {
+                if (fieldHint.contains("search", ignoreCase = true)) {
+                    return@runSafeAction findAndTapSearchAndType(clipText)
+                }
+                return@runSafeAction ScreenActionResult(
+                    false,
+                    "No text input box is open on this screen yet, Sir. Tap a field first or say what to paste into."
+                )
+            }
+
+            val rect = safeBounds(targetNode)
+            runCatching {
+                overlayManager?.showHighlightBoxes(listOf(HighlightTarget(rect, label = "Paste")), 1800L)
+                overlayManager?.showTapRipple(rect.centerX().toFloat(), rect.centerY().toFloat(), "Paste")
+            }
+
+            safePerformAction(targetNode, AccessibilityNodeInfo.ACTION_FOCUS)
+            safePerformAction(targetNode, AccessibilityNodeInfo.ACTION_CLICK)
+
+            val ok = if (replaceExisting) {
+                writeTextIntoNode(targetNode, clipText)
+            } else {
+                val existing = if (safeIsPassword(targetNode)) "" else safeText(targetNode)
+                if (existing.isNotEmpty()) {
+                    val selArgs = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, existing.length)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existing.length)
+                    }
+                    safePerformAction(targetNode, AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                }
+                safePerformAction(targetNode, AccessibilityNodeInfo.ACTION_PASTE) ||
+                    writeTextIntoNode(targetNode, clipText)
+            }
+
+            if (ok) {
+                ScreenActionResult(true, "Pasted from your clipboard, Sir.", rect)
+            } else {
+                ScreenActionResult(false, "I focused the box, Sir, but Android restricted pasting directly into it.", rect)
+            }
+        }
+    }
+
+    fun copyTextFromScreen(targetHint: String = ""): ScreenActionResult {
+        return runSafeAction("copyTextFromScreen") {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return@runSafeAction ScreenActionResult(false, "Clipboard service is unavailable, Sir.")
+
+            val cleanHint = targetHint.trim()
+            if (cleanHint.isBlank()) {
+                val editable = resolveTargetEditableNode("")
+                if (editable != null && !safeIsPassword(editable)) {
+                    val txt = safeText(editable)
+                    if (txt.isNotBlank()) {
+                        if (!safePerformAction(editable, AccessibilityNodeInfo.ACTION_COPY)) {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("ZYRAX Copy", txt))
+                        }
+                        val rect = safeBounds(editable)
+                        runCatching { overlayManager?.showHighlightBoxes(listOf(HighlightTarget(rect, label = "Copied")), 1600L) }
+                        return@runSafeAction ScreenActionResult(true, "Copied \"${txt.take(48)}\" to clipboard, Sir.", rect)
+                    }
+                }
+            }
+
+            val roots = allInteractiveRoots(includeInputMethod = false, includeSystem = true)
+            if (cleanHint.isNotBlank() && !cleanHint.equals("this", ignoreCase = true) && !cleanHint.equals("text", ignoreCase = true)) {
+                var bestNode: AccessibilityNodeInfo? = null
+                var bestScore = Int.MAX_VALUE
+                var bestText = ""
+                for (root in roots) {
+                    traverseNodes(root) { node ->
+                        if (!safeIsVisible(node) || safeIsPassword(node)) return@traverseNodes
+                        val rawText = safeText(node).ifBlank { safeContentDesc(node) }
+                        if (rawText.isBlank()) return@traverseNodes
+                        val score = ScreenNodeMatcher.scoreTextMatch(rawText, cleanHint)
+                        if (score < bestScore) {
+                            bestScore = score
+                            bestNode = node
+                            bestText = rawText
+                        }
+                    }
+                }
+                if (bestNode != null && bestText.isNotBlank()) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("ZYRAX Copy", bestText))
+                    val rect = safeBounds(bestNode!!)
+                    runCatching { overlayManager?.showHighlightBoxes(listOf(HighlightTarget(rect, label = "Copied")), 1600L) }
+                    return@runSafeAction ScreenActionResult(true, "Copied \"${bestText.take(48)}\" to clipboard, Sir.", rect)
+                }
+            }
+
+            // Fallback: copy first substantial visible non-noise text on screen
+            for (root in roots) {
+                var fallbackNode: AccessibilityNodeInfo? = null
+                var fallbackText = ""
+                traverseNodes(root) { node ->
+                    if (fallbackNode != null || !safeIsVisible(node) || safeIsPassword(node)) return@traverseNodes
+                    val t = safeText(node).trim()
+                    if (t.length >= 6 && !ScreenNodeMatcher.isPureBadgeOrTimestampNoise(t)) {
+                        fallbackNode = node
+                        fallbackText = t
+                    }
+                }
+                if (fallbackNode != null && fallbackText.isNotBlank()) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("ZYRAX Copy", fallbackText))
+                    val rect = safeBounds(fallbackNode!!)
+                    runCatching { overlayManager?.showHighlightBoxes(listOf(HighlightTarget(rect, label = "Copied")), 1600L) }
+                    return@runSafeAction ScreenActionResult(true, "Copied \"${fallbackText.take(48)}\" to clipboard, Sir.", rect)
+                }
+            }
+            ScreenActionResult(false, "I couldn't find copyable text matching \"${cleanHint.ifBlank { "that" }}\", Sir.")
+        }
+    }
+
+    fun performTextEditing(operation: String, fieldHint: String = ""): ScreenActionResult {
+        return runSafeAction("performTextEditing") {
+            val targetNode = resolveTargetEditableNode(fieldHint)
+                ?: return@runSafeAction ScreenActionResult(false, "No editable text box is open on screen right now, Sir.")
+            val rect = safeBounds(targetNode)
+            val opLower = operation.lowercase(Locale.US).trim()
+            val currentText = if (safeIsPassword(targetNode)) "" else safeText(targetNode)
+
+            safePerformAction(targetNode, AccessibilityNodeInfo.ACTION_FOCUS)
+            safePerformAction(targetNode, AccessibilityNodeInfo.ACTION_CLICK)
+
+            return@runSafeAction when (opLower) {
+                "select_all", "select all" -> {
+                    val args = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, currentText.length)
+                    }
+                    val ok = safePerformAction(targetNode, AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+                    ScreenActionResult(ok, if (ok) "Selected all text in the box, Sir." else "Could not select text in this box, Sir.", rect)
+                }
+                "cut" -> {
+                    if (currentText.isNotBlank() && !safeIsPassword(targetNode)) {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("ZYRAX Cut", currentText))
+                    }
+                    val clearArgs = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                    }
+                    val ok = safePerformAction(targetNode, AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+                    ScreenActionResult(ok, if (ok) "Cut text to clipboard, Sir." else "Could not cut text in this box, Sir.", rect)
+                }
+                else -> {
+                    val clearArgs = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                    }
+                    val ok = safePerformAction(targetNode, AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+                    ScreenActionResult(ok, if (ok) "Cleared the text box, Sir." else "Could not clear this text box, Sir.", rect)
+                }
+            }
+        }
+    }
+
+    fun hasVisibleMatchingNode(targetText: String): Boolean {
+        return runSafeOp("hasVisibleMatchingNode", default = false) {
+            findBestMatchingNode(targetText, includeKeyboard = false) != null
+        }
+    }
+
+    private fun hasScrollableContainer(): Boolean {
+        val root = activeAppRootWindow() ?: return false
+        var found = false
+        traverseNodes(root) { node ->
+            if (!found && safeIsScrollable(node) && safeIsVisible(node)) {
+                found = true
+            }
+        }
+        return found
+    }
+
+    private fun findBestMatchingNode(
+        targetText: String,
+        includeKeyboard: Boolean = true
+    ): Pair<AccessibilityNodeInfo, String>? {
+        val roots = allInteractiveRoots(includeInputMethod = includeKeyboard, includeSystem = true)
+        if (roots.isEmpty()) return null
+        val clean = targetText.trim()
+        if (clean.isBlank()) return null
+        val qLower = clean.lowercase(Locale.US)
+        val allowResNameMatch = qLower in setOf(
+            "search", "add", "plus", "fab", "close", "back", "more", "menu", "settings",
+            "send", "delete", "edit", "share", "save", "done", "ok", "alarm", "clock",
+            "timer", "next", "previous", "play", "pause", "favorite", "like", "bookmark"
+        )
+
+        data class ScoredCandidate(val score: Int, val node: AccessibilityNodeInfo, val displayLabel: String)
+        val scored = mutableListOf<ScoredCandidate>()
+
+        for (root in roots) {
+            traverseNodes(root) { node ->
+                if (!safeIsVisible(node)) return@traverseNodes
+                val rawText = if (safeIsPassword(node)) "" else safeText(node)
+                val desc = safeContentDesc(node)
+                val hint = safeHintText(node)
+                val resName = if (allowResNameMatch) safeResName(node).replace('_', ' ').trim() else ""
+
+                val visibleFields = listOf(rawText, desc, hint)
+                var bestMatchScore = Int.MAX_VALUE
+                var matchedField = rawText.ifBlank { desc }.ifBlank { clean }
+                for (f in visibleFields) {
+                    if (f.isBlank()) continue
+                    val s = ScreenNodeMatcher.scoreTextMatch(f, clean, allowFuzzyEditDistance = true)
+                    if (s < bestMatchScore) {
+                        bestMatchScore = s
+                        matchedField = f
+                    }
+                }
+                if (allowResNameMatch && resName.isNotBlank()) {
+                    val sRes = ScreenNodeMatcher.scoreTextMatch(resName, clean, allowFuzzyEditDistance = false)
+                    if (sRes != Int.MAX_VALUE && sRes + 8 < bestMatchScore) {
+                        bestMatchScore = sRes + 8
+                        matchedField = rawText.ifBlank { desc }.ifBlank { resName }
+                    }
+                }
+                if (bestMatchScore != Int.MAX_VALUE) {
+                    val hasClickable = safeIsClickable(node) || findClickableAncestorBounds(node, maxDepth = 6) != null
+                    val clickPenalty = if (hasClickable) 0 else 12
+                    val totalScore = bestMatchScore + clickPenalty
+                    // Confidence floor: reject weak non-clickable fuzzy hits rather than tapping a random element
+                    if (totalScore <= 11) {
+                        scored.add(ScoredCandidate(totalScore, node, matchedField))
+                    }
+                }
+            }
+        }
+        val best = scored.minByOrNull { it.score } ?: return null
+        return best.node to best.displayLabel
+    }
+
     fun clickNodeByText(targetText: String): ScreenActionResult {
         return runSafeAction("clickNodeByText") {
-            val roots = allInteractiveRoots(includeInputMethod = true, includeSystem = true)
-            if (roots.isEmpty()) {
-                return@runSafeAction ScreenActionResult(false, "I cannot read the active screen right now, Sir.")
-            }
             val clean = targetText.trim()
             if (clean.isBlank()) return@runSafeAction ScreenActionResult(false, "Tell me which button, tab, or key to tap, Sir.")
 
-            val strippedVariant = clean
-                .replace(Regex("\\s+(?:button|tab|key)$", RegexOption.IGNORE_CASE), "")
-                .trim()
-            val queries = listOf(clean, strippedVariant).filter { it.isNotBlank() }.distinct()
+            val match = findBestMatchingNode(clean, includeKeyboard = true)
+                ?: return@runSafeAction ScreenActionResult(false, "I could not find \"$clean\" on this screen, Sir.")
 
-            data class ScoredCandidate(val score: Int, val node: AccessibilityNodeInfo)
-            val scored = mutableListOf<ScoredCandidate>()
+            tapMatchedNode(match.first, match.second)
+        }
+    }
 
-            for (root in roots) {
-                traverseNodes(root) { node ->
-                    if (!safeIsVisible(node)) return@traverseNodes
-                    val rawText = if (safeIsPassword(node)) "" else safeText(node)
-                    val desc = safeContentDesc(node)
-                    val hint = safeHintText(node)
-                    val resName = safeResName(node).replace('_', ' ').trim()
+    suspend fun clickNodeByTextSmart(targetText: String, allowAutoScroll: Boolean = true): ScreenActionResult {
+        val immediate = clickNodeByText(targetText)
+        if (immediate.success || !allowAutoScroll) return immediate
 
-                    val fields = listOf(rawText, desc, hint, resName).filter { it.isNotBlank() }
-                    if (fields.isEmpty()) return@traverseNodes
+        if (!hasScrollableContainer()) return immediate
 
-                    var bestMatchScore = Int.MAX_VALUE
-                    for (q in queries) {
-                        val ql = q.lowercase(Locale.US)
-                        for ((idx, f) in fields.withIndex()) {
-                            val fl = f.lowercase(Locale.US)
-                            val basePenalty = if (idx == 3) 4 else 0
-                            val s = when {
-                                fl == ql -> 0 + basePenalty
-                                fl.startsWith(ql) -> 1 + basePenalty
-                                Regex("\\b${Regex.escape(ql)}\\b").containsMatchIn(fl) -> 2 + basePenalty
-                                fl.contains(ql) -> 3 + basePenalty
-                                else -> Int.MAX_VALUE
-                            }
-                            if (s < bestMatchScore) bestMatchScore = s
-                        }
+        // Scroll forward cleanly to check items just below the current fold
+        val scroll1 = scrollScreen(forward = true)
+        if (scroll1.success) {
+            delay(340L)
+            val after1 = clickNodeByText(targetText)
+            if (after1.success) return after1
+        }
+        return immediate
+    }
+
+    suspend fun scrollAndFindText(targetText: String, maxScrolls: Int = 3): ScreenActionResult {
+        val clean = targetText.trim()
+        if (clean.isBlank()) return ScreenActionResult(false, "Tell me what to scroll to on this screen, Sir.")
+        val immediate = clickNodeByText(clean)
+        if (immediate.success) return immediate
+
+        if (!hasScrollableContainer()) {
+            return ScreenActionResult(false, "I couldn't find \"$clean\" and this screen doesn't scroll further, Sir.")
+        }
+        repeat(maxScrolls.coerceIn(1, 5)) {
+            val scrolled = scrollScreen(forward = true)
+            if (!scrolled.success) return@repeat
+            delay(360L)
+            val found = clickNodeByText(clean)
+            if (found.success) return found
+        }
+        return ScreenActionResult(false, "I scrolled down looking for \"$clean\" but couldn't spot it yet, Sir.")
+    }
+
+    fun longPressNodeByText(targetText: String): ScreenActionResult {
+        return runSafeAction("longPressNodeByText") {
+            val clean = targetText.trim()
+            if (clean.isBlank()) return@runSafeAction ScreenActionResult(false, "Tell me what item to press and hold, Sir.")
+            val match = findBestMatchingNode(clean, includeKeyboard = false)
+                ?: return@runSafeAction ScreenActionResult(false, "I couldn't find \"$clean\" on this screen, Sir.")
+            val rect = findClickableAncestorBounds(match.first, maxDepth = 5) ?: safeBounds(match.first)
+            if (rect.width() <= 4 || rect.height() <= 4) {
+                return@runSafeAction ScreenActionResult(false, "Bounds for \"$clean\" are unavailable, Sir.")
+            }
+            longPressBoundsCenter(rect, match.second)
+        }
+    }
+
+    fun doubleTapNodeByText(targetText: String): ScreenActionResult {
+        return runSafeAction("doubleTapNodeByText") {
+            val clean = targetText.trim()
+            if (clean.isBlank()) return@runSafeAction ScreenActionResult(false, "Tell me what item to double-tap, Sir.")
+            val match = findBestMatchingNode(clean, includeKeyboard = false)
+                ?: return@runSafeAction ScreenActionResult(false, "I couldn't find \"$clean\" on this screen, Sir.")
+            val rect = findClickableAncestorBounds(match.first, maxDepth = 5) ?: safeBounds(match.first)
+            if (rect.width() <= 4 || rect.height() <= 4) {
+                return@runSafeAction ScreenActionResult(false, "Bounds for \"$clean\" are unavailable, Sir.")
+            }
+            doubleTapBoundsCenter(rect, match.second)
+        }
+    }
+
+    private fun tapMatchedNode(candidate: AccessibilityNodeInfo, displayLabel: String): ScreenActionResult {
+        val cleanLabel = displayLabel.take(36).ifBlank { "item" }
+        var current: AccessibilityNodeInfo? = candidate
+        var depth = 0
+        while (current != null && depth < 6) {
+            if (safeIsClickable(current)) {
+                val rect = safeBounds(current)
+                if (rect.width() > 4 && rect.height() > 4) {
+                    runCatching {
+                        overlayManager?.showHighlightBoxes(listOf(HighlightTarget(rect, label = cleanLabel)), 1500L)
+                        overlayManager?.showTapRipple(rect.centerX().toFloat(), rect.centerY().toFloat(), cleanLabel)
                     }
-                    if (bestMatchScore != Int.MAX_VALUE) {
-                        val hasClickable = safeIsClickable(node) || findClickableAncestorBounds(node, maxDepth = 5) != null
-                        val clickPenalty = if (hasClickable) 0 else 10
-                        scored.add(ScoredCandidate(bestMatchScore + clickPenalty, node))
+                    if (safePerformAction(current, AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return ScreenActionResult(true, "Tapped \"$cleanLabel\", Sir.", rect)
                     }
+                    return tapBoundsCenter(rect, cleanLabel)
                 }
             }
-
-            val ordered = scored.sortedBy { it.score }
-            for (entry in ordered) {
-                val candidate = entry.node
-                var current: AccessibilityNodeInfo? = candidate
-                var depth = 0
-                while (current != null && depth < 5) {
-                    if (safeIsClickable(current)) {
-                        val rect = safeBounds(current)
-                        if (rect.width() > 4 && rect.height() > 4) {
-                            runCatching {
-                                overlayManager?.showHighlightBoxes(listOf(HighlightTarget(rect, label = clean)), 1500L)
-                                overlayManager?.showTapRipple(rect.centerX().toFloat(), rect.centerY().toFloat(), clean)
-                            }
-                            if (safePerformAction(current, AccessibilityNodeInfo.ACTION_CLICK)) {
-                                return@runSafeAction ScreenActionResult(true, "Tapped \"$clean\", Sir.", rect)
-                            }
-                            return@runSafeAction tapBoundsCenter(rect, clean)
-                        }
-                    }
-                    current = safeParent(current)
-                    depth++
-                }
-                val bounds = safeBounds(candidate)
-                if (bounds.width() > 6 && bounds.height() > 6) {
-                    return@runSafeAction tapBoundsCenter(bounds, clean)
-                }
-            }
-            ScreenActionResult(false, "I could not find \"$clean\" on this screen, Sir.")
+            current = safeParent(current)
+            depth++
+        }
+        val bounds = safeBounds(candidate)
+        return if (bounds.width() > 6 && bounds.height() > 6) {
+            tapBoundsCenter(bounds, cleanLabel)
+        } else {
+            ScreenActionResult(false, "I found \"$cleanLabel\", but it had no tappable bounds, Sir.")
         }
     }
 
@@ -1661,6 +2248,197 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
             val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(140L, 1200L))
             safeDispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), "free_roam_$dir")
+        }
+    }
+
+    /**
+     * Scrolls strictly inside a targeted container node (#index), label-enclosed scrollable,
+     * wheel/picker (e.g., hour/minute/am/pm), or screen region (left/right/top/bottom/center)
+     * rather than swiping the whole screen indiscriminately.
+     */
+    fun scrollRegionOrContainer(
+        targetSpec: String,
+        direction: String,
+        distanceFraction: Float = 0.36f
+    ): ScreenActionResult {
+        return runSafeAction("scrollRegionOrContainer") {
+            val dm = resources.displayMetrics
+            val screenW = dm.widthPixels.toFloat().coerceAtLeast(100f)
+            val screenH = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val spec = targetSpec.trim()
+            val specLower = spec.lowercase(Locale.US)
+            val dir = direction.lowercase(Locale.US).trim().replace('-', '_').replace(' ', '_')
+
+            // 1. Refresh rich map if needed when addressing #index
+            if (lastIndexedNodes.isEmpty()) {
+                readRichScreenMap(maxNodes = 96)
+            }
+
+            var chosenRect: Rect? = null
+            var chosenLabel = spec.ifBlank { "region" }
+            var enclosingScrollNode: AccessibilityNodeInfo? = null
+
+            // Match explicit #index (preferring scrollable node if node itself is scrollable, or its enclosing container)
+            val idxNum = spec.removePrefix("#").toIntOrNull()
+            if (idxNum != null) {
+                val indexed = lastIndexedNodes.firstOrNull { it.index == idxNum }
+                if (indexed != null) {
+                    val container = if (!indexed.isScrollable && indexed.containerId > 0) {
+                        lastIndexedNodes.firstOrNull { it.index == indexed.containerId } ?: indexed
+                    } else indexed
+                    chosenRect = container.bounds
+                    chosenLabel = "#${container.index} ${container.label}".trim()
+                }
+            }
+
+            // Match scrollable container or node-inside-scrollable in active accessibility tree
+            val root = activeAppRootWindow()
+            if (chosenRect == null && root != null) {
+                val scrollables = mutableListOf<Triple<AccessibilityNodeInfo, Rect, String>>()
+                traverseNodes(root) { node ->
+                    if (!safeIsVisible(node)) return@traverseNodes
+                    val cls = safeClassName(node).lowercase(Locale.US)
+                    val isPicker = cls.contains("picker") || cls.contains("wheel")
+                    if (safeIsScrollable(node) || isPicker) {
+                        val r = safeBounds(node)
+                        if (r.width() > 24 && r.height() > 24) {
+                            val lbl = "${safeText(node)} ${safeContentDesc(node)} ${safeHintText(node)} ${safeResName(node).replace('_', ' ')}".trim()
+                            scrollables.add(Triple(node, r, lbl))
+                        }
+                    }
+                }
+
+                // Region heuristics on available scrollables: "hour", "minute", "left", "right", "top", "bottom"
+                val regionMatch = when {
+                    specLower.contains("hour") -> scrollables.filter {
+                        it.third.lowercase(Locale.US).contains("hour") || it.second.centerX() < screenW * 0.45f
+                    }.minByOrNull { it.second.centerX() }
+                    specLower.contains("minute") || specLower.contains("min") -> scrollables.filter {
+                        it.third.lowercase(Locale.US).contains("minute") || it.second.centerX().toFloat() in (screenW * 0.30f)..(screenW * 0.78f)
+                    }.minByOrNull { kotlin.math.abs(it.second.centerX() - screenW * 0.55f) }
+                    specLower == "am" || specLower == "pm" || specLower.contains("ampm") -> scrollables.filter {
+                        it.third.lowercase(Locale.US).let { l -> l.contains("am") || l.contains("pm") || l.contains("period") } ||
+                            it.second.centerX() > screenW * 0.60f
+                    }.maxByOrNull { it.second.centerX() }
+                    specLower.contains("left") -> scrollables.minByOrNull { it.second.centerX() }
+                    specLower.contains("right") -> scrollables.maxByOrNull { it.second.centerX() }
+                    specLower.contains("top") || specLower.contains("upper") || specLower.contains("carousel") || specLower.contains("tab") ->
+                        scrollables.minByOrNull { it.second.centerY() }
+                    specLower.contains("bottom") || specLower.contains("lower") ->
+                        scrollables.maxByOrNull { it.second.centerY() }
+                    specLower.isNotBlank() && specLower !in setOf("center", "middle", "picker", "wheel") -> {
+                        scrollables.minByOrNull { (_, _, lbl) ->
+                            ScreenNodeMatcher.scoreTextMatch(lbl, spec, allowFuzzyEditDistance = false)
+                        }?.takeIf { (_, _, lbl) ->
+                            ScreenNodeMatcher.scoreTextMatch(lbl, spec, allowFuzzyEditDistance = false) != Int.MAX_VALUE
+                        }
+                    }
+                    else -> null
+                }
+
+                if (regionMatch != null) {
+                    enclosingScrollNode = regionMatch.first
+                    chosenRect = regionMatch.second
+                    chosenLabel = regionMatch.third.ifBlank { spec }
+                } else if (specLower.isNotBlank()) {
+                    // Find a node matching label and climb up to its scrollable parent
+                    val matched = findBestMatchingNode(spec, includeKeyboard = false)
+                    if (matched != null) {
+                        var cur: AccessibilityNodeInfo? = matched.first
+                        var depth = 0
+                        while (cur != null && depth < 8) {
+                            val c = cur
+                            if (safeIsScrollable(c)) {
+                                val r = safeBounds(c)
+                                if (r.width() > 24 && r.height() > 24) {
+                                    enclosingScrollNode = c
+                                    chosenRect = r
+                                    chosenLabel = matched.second
+                                    break
+                                }
+                            }
+                            cur = safeParent(c)
+                            depth++
+                        }
+                    }
+                }
+            }
+
+            // Geometric screen fallback slice if no explicit scrollable container reported bounds
+            val targetRect = chosenRect ?: when {
+                specLower.contains("hour") || specLower.contains("left") ->
+                    Rect((screenW * 0.14f).toInt(), (screenH * 0.25f).toInt(), (screenW * 0.44f).toInt(), (screenH * 0.78f).toInt())
+                specLower.contains("minute") ->
+                    Rect((screenW * 0.40f).toInt(), (screenH * 0.25f).toInt(), (screenW * 0.66f).toInt(), (screenH * 0.78f).toInt())
+                specLower.contains("right") ->
+                    Rect((screenW * 0.56f).toInt(), (screenH * 0.25f).toInt(), (screenW * 0.86f).toInt(), (screenH * 0.78f).toInt())
+                specLower.contains("top") || specLower.contains("upper") ->
+                    Rect((screenW * 0.14f).toInt(), (screenH * 0.14f).toInt(), (screenW * 0.86f).toInt(), (screenH * 0.44f).toInt())
+                specLower.contains("bottom") || specLower.contains("lower") ->
+                    Rect((screenW * 0.14f).toInt(), (screenH * 0.56f).toInt(), (screenW * 0.86f).toInt(), (screenH * 0.86f).toInt())
+                else ->
+                    Rect((screenW * 0.16f).toInt(), (screenH * 0.24f).toInt(), (screenW * 0.84f).toInt(), (screenH * 0.78f).toInt())
+            }
+
+            // Try semantic container scroll first when direction is purely vertical and caller asked for a container action
+            val containerNode = enclosingScrollNode
+            if (containerNode != null && (dir == "up" || dir == "down")) {
+                val action = if (dir == "down") {
+                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                } else {
+                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                }
+                if (safePerformAction(containerNode, action)) {
+                    runCatching {
+                        overlayManager?.showHighlightBoxes(listOf(HighlightTarget(targetRect, label = "Scroll $dir")), 900L)
+                    }
+                    return@runSafeAction ScreenActionResult(true, "Scrolled $chosenLabel $dir, Sir.", targetRect)
+                }
+            }
+
+            // Clamp swipe strictly inside targetRect and away from Android system edge-back zones
+            val safeLeft = targetRect.left.toFloat().coerceIn(screenW * 0.10f, screenW * 0.88f)
+            val safeRight = targetRect.right.toFloat().coerceIn(safeLeft + 24f, screenW * 0.90f)
+            val safeTop = targetRect.top.toFloat().coerceIn(screenH * 0.10f, screenH * 0.88f)
+            val safeBottom = targetRect.bottom.toFloat().coerceIn(safeTop + 24f, screenH * 0.90f)
+
+            val cx = (safeLeft + safeRight) / 2f
+            val cy = (safeTop + safeBottom) / 2f
+            val rw = (safeRight - safeLeft).coerceAtLeast(32f)
+            val rh = (safeBottom - safeTop).coerceAtLeast(32f)
+            val frac = distanceFraction.coerceIn(0.20f, 0.75f)
+            val halfSpanX = (rw * 0.38f * (frac / 0.36f)).coerceAtMost(rw * 0.40f)
+            val halfSpanY = (rh * 0.34f * (frac / 0.36f)).coerceAtMost(rh * 0.38f)
+
+            val (dxNorm, dyNorm, overlayDir) = when (dir) {
+                "down" -> Triple(0f, -1f, ScrollOverlayDirection.DOWN)
+                "up" -> Triple(0f, 1f, ScrollOverlayDirection.UP)
+                "right" -> Triple(-1f, 0f, ScrollOverlayDirection.RIGHT)
+                "left" -> Triple(1f, 0f, ScrollOverlayDirection.LEFT)
+                else -> Triple(0f, -1f, ScrollOverlayDirection.DOWN)
+            }
+
+            val startX = (cx - dxNorm * halfSpanX).coerceIn(safeLeft + 4f, safeRight - 4f)
+            val endX = (cx + dxNorm * halfSpanX).coerceIn(safeLeft + 4f, safeRight - 4f)
+            val startY = (cy - dyNorm * halfSpanY).coerceIn(safeTop + 4f, safeBottom - 4f)
+            val endY = (cy + dyNorm * halfSpanY).coerceIn(safeTop + 4f, safeBottom - 4f)
+
+            runCatching {
+                overlayManager?.showHighlightBoxes(listOf(HighlightTarget(targetRect, label = chosenLabel)), 900L)
+                overlayManager?.showScrollChevron(overlayDir)
+            }
+
+            val path = Path().apply {
+                moveTo(startX, startY)
+                lineTo(endX, endY)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 260L)
+            val ok = safeDispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), "scroll_region_$dir")
+            ScreenActionResult(
+                ok,
+                if (ok) "Scrolled $chosenLabel $dir, Sir." else "Could not scroll $chosenLabel $dir on this screen, Sir.",
+                targetRect
+            )
         }
     }
 
@@ -2367,6 +3145,18 @@ class JarvisAccessibilityService : AccessibilityService() {
     private fun safeIsScrollable(node: AccessibilityNodeInfo): Boolean =
         runCatching { node.isScrollable }.getOrDefault(false)
 
+    private fun safeIsCheckable(node: AccessibilityNodeInfo): Boolean =
+        runCatching { node.isCheckable }.getOrDefault(false)
+
+    private fun safeIsChecked(node: AccessibilityNodeInfo): Boolean =
+        runCatching { node.isChecked }.getOrDefault(false)
+
+    private fun safeIsSelected(node: AccessibilityNodeInfo): Boolean =
+        runCatching { node.isSelected }.getOrDefault(false)
+
+    private fun safeClassName(node: AccessibilityNodeInfo): String =
+        runCatching { node.className?.toString().orEmpty() }.getOrDefault("")
+
     private fun safeIsVisible(node: AccessibilityNodeInfo): Boolean =
         runCatching { node.isVisibleToUser }.getOrDefault(false)
 
@@ -2435,9 +3225,9 @@ class JarvisAccessibilityService : AccessibilityService() {
     private fun absDiff(a: Int, b: Int): Int = if (a >= b) a - b else b - a
 
     companion object {
-        private const val MAX_TRAVERSAL_DEPTH = 30
-        private const val MAX_TRAVERSAL_NODES = 450
-        private const val MAX_CHILDREN_PER_NODE = 64
+        private const val MAX_TRAVERSAL_DEPTH = 40
+        private const val MAX_TRAVERSAL_NODES = 1200
+        private const val MAX_CHILDREN_PER_NODE = 96
 
         @Volatile
         private var instance: JarvisAccessibilityService? = null

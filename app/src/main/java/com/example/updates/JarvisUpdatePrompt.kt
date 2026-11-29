@@ -51,7 +51,7 @@ private const val CHECK_INTERVAL_MS = 15L * 60L * 1000L
 private const val RELEASE_URL = "https://api.github.com/repos/caithrocky/Jarvis-/releases/latest"
 private const val APK_ASSET = "Jarvis.apk"
 private const val SHA_ASSET = "Jarvis.apk.sha256"
-private const val USER_AGENT = "JARVIS-Android-Updater"
+private const val USER_AGENT = "ZYRAX-Android-Updater"
 
 private data class JarvisUpdate(
     val versionName: String,
@@ -117,7 +117,7 @@ fun JarvisUpdatePrompt(
     if (available != null && !dismissed) {
         AlertDialog(
             onDismissRequest = { if (!busy) dismissForNow() },
-            title = { Text("JARVIS update available") },
+            title = { Text("ZYRAX update available") },
             text = {
                 Column {
                     Text("Version ${available.versionName} is ready (you have $installedVersion).")
@@ -177,7 +177,7 @@ fun JarvisUpdatePrompt(
                                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                                 !context.packageManager.canRequestPackageInstalls()
                             ) {
-                                message = "Allow JARVIS to install updates, then return here and tap Install update."
+                                message = "Allow ZYRAX to install updates, then return here and tap Install update."
                                 val settingsIntent = Intent(
                                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                     Uri.parse("package:${context.packageName}")
@@ -380,6 +380,6 @@ private fun verifyApk(context: Context, apk: File) {
         "Could not read the signing certificates."
     }
     check(archiveCerts.any { it in installedCerts }) {
-        "This update is signed with a different key than the installed JARVIS, so Android would refuse it. Uninstall JARVIS once and install the release APK; after that, updates work in place."
+        "This update is signed with a different key than the installed ZYRAX, so Android would refuse it. Uninstall ZYRAX once and install the release APK; after that, updates work in place."
     }
 }

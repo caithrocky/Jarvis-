@@ -62,7 +62,7 @@ object JarvisNotificationHelper {
 
         return NotificationCompat.Builder(context, VOICE_CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("JARVIS Voice Active")
+            .setContentTitle("ZYRAX Voice Active")
             .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

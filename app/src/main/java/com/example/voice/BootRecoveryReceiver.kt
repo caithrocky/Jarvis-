@@ -54,8 +54,8 @@ class BootRecoveryReceiver : BroadcastReceiver() {
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
 
-                // Android 14+ (API 34+) prohibits starting a microphone foreground service from BOOT_COMPLETED
-                if (wakeEnabled && hasMic && Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // Android 12+ (API 31+) restricts starting foreground services from background receivers/BOOT_COMPLETED
+                if (wakeEnabled && hasMic && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                     runCatching { JarvisVoiceService.start(context.applicationContext) }
                         .onFailure { AccessibilityDiagnostics.recordNonFatalError("BootRecovery.startVoice", it) }
                 }

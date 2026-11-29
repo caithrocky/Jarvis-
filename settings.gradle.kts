@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "JARVIS AI"
+rootProject.name = "ZYRAX"
 
 include(":app")

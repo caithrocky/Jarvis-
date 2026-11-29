@@ -33,9 +33,12 @@ import com.example.domain.model.VoicePersonality
 import com.example.security.SecretsConfig
 import com.example.security.SecureCredentialStore
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -152,7 +155,7 @@ class JarvisVoiceEngine(
     private val _bluetoothConnected = MutableStateFlow(false)
     val bluetoothConnected: StateFlow<Boolean> = _bluetoothConnected.asStateFlow()
 
-    private val _statusDetail = MutableStateFlow("Always listening for \"Hey JARVIS\"")
+    private val _statusDetail = MutableStateFlow("Always listening for \"Hey ZYRAX\"")
     val statusDetail: StateFlow<String> = _statusDetail.asStateFlow()
 
     @Volatile
@@ -247,7 +250,7 @@ class JarvisVoiceEngine(
                 speechRecognizer = null
             }
         } else {
-            _statusDetail.value = if (alwaysOnEnabled) "Always listening for \"Hey JARVIS\"" else "Voice standby"
+            _statusDetail.value = if (alwaysOnEnabled) "Always listening for \"Hey ZYRAX\"" else "Voice standby"
             if (alwaysOnEnabled && hasMicPermission()) {
                 startAlwaysOnWakeWordLoop()
             }
@@ -318,9 +321,9 @@ class JarvisVoiceEngine(
         sessionChimePlayed = false
         _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
         _statusDetail.value = if (shouldUseVoskOfflineStt()) {
-            "Offline Voice (Vosk) • Listening for \"Hey JARVIS\""
+            "Offline Voice (Vosk) • Listening for \"Hey ZYRAX\""
         } else {
-            "Always listening for \"Hey JARVIS\""
+            "Always listening for \"Hey ZYRAX\""
         }
         startAlwaysOnWatchdog()
         if (!alreadyWarm) {
@@ -362,7 +365,7 @@ class JarvisVoiceEngine(
             _statusDetail.value = if (expectFollowUp) {
                 "Listening for follow-up, Sir..."
             } else {
-                "Always listening for \"Hey JARVIS\""
+                "Always listening for \"Hey ZYRAX\""
             }
             startContinuousStandbyMonitor()
         } else {
@@ -381,7 +384,7 @@ class JarvisVoiceEngine(
             ?: return@withContext Result.failure(IllegalStateException("Secure credential vault unavailable"))
 
         val phrases = listOf(
-            "Hey JARVIS, recognize my voice under any condition.",
+            "Hey ZYRAX, recognize my voice under any condition.",
             "Open my screen controls and check today's schedule, Sir.",
             "Confirm owner identity lock and adapt smoothly to my voice."
         )
@@ -593,33 +596,40 @@ class JarvisVoiceEngine(
 
         activeNeuralJob = engineScope.launch {
             var followUpAfterStream = false
-            for (chunk in ch) {
-                if (!isActive || speechGeneration.get() != token) break
-                if (chunk.isFinal) {
-                    followUpAfterStream = chunk.followUpListen
-                    break
-                }
-                val cleanSentence = sanitizeSpeechInput(chunk.text)
-                if (cleanSentence.isBlank()) continue
+            try {
+                withTimeoutOrNull(45_000L) {
+                    for (chunk in ch) {
+                        if (!isActive || speechGeneration.get() != token) break
+                        if (chunk.isFinal) {
+                            followUpAfterStream = chunk.followUpListen
+                            break
+                        }
+                        val cleanSentence = sanitizeSpeechInput(chunk.text)
+                        if (cleanSentence.isBlank()) continue
 
-                if (magpieTtsClient != null && SecretsConfig.hasNvidiaNim && isNetworkConnected()) {
-                    val synth = synthesizeWithMagpieRetry(cleanSentence, token)
-                    if (!isActive || speechGeneration.get() != token) break
-                    if (synth != null && synth.pcmBytes.isNotEmpty()) {
-                        playPcmAudio(synth, token, followUpListen = false, completePipelineOnEnd = false)
-                    } else {
-                        _statusDetail.value = "Magpie voice unreachable — response shown on screen"
-                    }
-                } else {
-                    _statusDetail.value = if (!isNetworkConnected()) {
-                        "Offline mode — response shown on screen"
-                    } else {
-                        "NVIDIA NIM key needed for Magpie voice"
+                        if (magpieTtsClient != null && SecretsConfig.hasNvidiaNim && isNetworkConnected()) {
+                            val synth = synthesizeWithMagpieRetry(cleanSentence, token)
+                            if (!isActive || speechGeneration.get() != token) break
+                            if (synth != null && synth.pcmBytes.isNotEmpty()) {
+                                playPcmAudio(synth, token, followUpListen = false, completePipelineOnEnd = false)
+                            } else {
+                                _statusDetail.value = "Magpie voice unreachable — response shown on screen"
+                            }
+                        } else {
+                            _statusDetail.value = if (!isNetworkConnected()) {
+                                "Offline mode — response shown on screen"
+                            } else {
+                                "NVIDIA NIM key needed for Magpie voice"
+                            }
+                        }
                     }
                 }
-            }
-            if (speechGeneration.get() == token) {
-                onSpeechCompleted(followUpAfterStream)
+            } finally {
+                withContext(NonCancellable) {
+                    if (speechGeneration.get() == token) {
+                        onSpeechCompleted(followUpAfterStream)
+                    }
+                }
             }
         }
         return token
@@ -662,7 +672,7 @@ class JarvisVoiceEngine(
         }
 
         if (magpieTtsClient == null || !SecretsConfig.hasNvidiaNim) {
-            _statusDetail.value = "NVIDIA NIM API key needed for JARVIS voice"
+            _statusDetail.value = "NVIDIA NIM API key needed for ZYRAX voice"
             onSpeechCompleted(followUpListen)
             return
         }
@@ -678,34 +688,63 @@ class JarvisVoiceEngine(
 
         val chunks = splitIntoSpeechSentences(clean)
         activeNeuralJob = engineScope.launch {
-            for (part in chunks) {
-                if (!isActive || speechGeneration.get() != token) return@launch
-                val audio = synthesizeWithMagpieRetry(part, token)
-                if (!isActive || speechGeneration.get() != token) return@launch
-
-                if (audio != null && audio.pcmBytes.isNotEmpty()) {
-                    playPcmAudio(audio, token, followUpListen = false, completePipelineOnEnd = false)
-                } else {
-                    _statusDetail.value = "Magpie voice unreachable — response shown on screen"
-                    break
-                }
+            var prefetched: Deferred<SynthesizedAudio?>? = engineScope.async(Dispatchers.IO) {
+                synthesizeWithMagpieRetry(chunks.first(), token)
             }
-            if (speechGeneration.get() == token) {
-                onSpeechCompleted(followUpListen)
+            try {
+                withTimeoutOrNull(45_000L) {
+                    for (idx in chunks.indices) {
+                        if (!isActive || speechGeneration.get() != token) {
+                            prefetched?.cancel()
+                            break
+                        }
+                        val audio = prefetched?.await()
+                        if (!isActive || speechGeneration.get() != token) break
+
+                        // Prefetch next chunk in background while AudioTrack plays current chunk
+                        prefetched = if (idx + 1 < chunks.size) {
+                            val nextSentence = chunks[idx + 1]
+                            engineScope.async(Dispatchers.IO) {
+                                synthesizeWithMagpieRetry(nextSentence, token)
+                            }
+                        } else {
+                            null
+                        }
+
+                        if (audio != null && audio.pcmBytes.isNotEmpty()) {
+                            playPcmAudio(audio, token, followUpListen = false, completePipelineOnEnd = false)
+                        } else {
+                            prefetched?.cancel()
+                            _statusDetail.value = "Magpie voice unreachable — response shown on screen"
+                            break
+                        }
+                    }
+                }
+            } finally {
+                prefetched?.cancel()
+                withContext(NonCancellable) {
+                    if (speechGeneration.get() == token) {
+                        onSpeechCompleted(followUpListen)
+                    }
+                }
             }
         }
     }
 
     private suspend fun synthesizeWithMagpieRetry(sentence: String, token: Int): SynthesizedAudio? {
         val client = magpieTtsClient ?: return null
-        val first = withTimeoutOrNull(12_000L) {
+        val startMs = System.currentTimeMillis()
+        val first = withTimeoutOrNull(6_000L) {
             client.synthesize(sentence, currentPersonality).getOrNull()
         }
         if (first != null && first.pcmBytes.isNotEmpty()) return first
         if (speechGeneration.get() != token) return null
-        delay(200L)
+        val elapsed = System.currentTimeMillis() - startMs
+        // Skip duplicate retry if the network already stalled past 2.2s so JARVIS stays snappy
+        if (elapsed >= 2_200L) return null
+        delay(120L)
         if (speechGeneration.get() != token) return null
-        return withTimeoutOrNull(12_000L) {
+        return withTimeoutOrNull(5_500L) {
             client.synthesize(sentence, currentPersonality).getOrNull()
         }
     }
@@ -898,10 +937,11 @@ class JarvisVoiceEngine(
                 _statusDetail.value = if (followUpListen) {
                     "Listening for follow-up, Sir..."
                 } else {
-                    "Always listening for \"Hey JARVIS\""
+                    "Always listening for \"Hey ZYRAX\""
                 }
                 startContinuousStandbyMonitor()
             } else {
+                continuousSession = false
                 _phase.value = VoicePipelinePhase.STOPPED
                 _statusDetail.value = "Voice standby"
             }
@@ -927,7 +967,7 @@ class JarvisVoiceEngine(
                 }
                 _statusDetail.value = when {
                     _isMuted.value -> "Microphone muted"
-                    alwaysOnEnabled -> "Always listening for \"Hey JARVIS\""
+                    alwaysOnEnabled -> "Always listening for \"Hey ZYRAX\""
                     else -> "Ready"
                 }
                 if (alwaysOnEnabled && !_isMuted.value) {
@@ -967,11 +1007,12 @@ class JarvisVoiceEngine(
         }
     }
 
-    private fun ensureSpeechRecognizer(): SpeechRecognizer {
+    private fun ensureSpeechRecognizer(): SpeechRecognizer? {
         val existing = speechRecognizer
         if (existing != null) return existing
-        return createBestSpeechRecognizer().apply {
-            setRecognitionListener(object : RecognitionListener {
+        return runCatching {
+            createBestSpeechRecognizer().apply {
+                setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     isRecognizerListening = true
                     if (currentRecognizerIsPipe) pipeSessionReceivedCallbacks = true
@@ -1069,7 +1110,7 @@ class JarvisVoiceEngine(
                         }
                         // Return to continuous silent AudioRecord standby instead of looping SpeechRecognizer during silence
                         _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
-                        _statusDetail.value = "Always listening for \"Hey JARVIS\""
+                        _statusDetail.value = "Always listening for \"Hey ZYRAX\""
                         startContinuousStandbyMonitor()
                     } else if (!alwaysOnEnabled) {
                         followUpDirectTryActive = false
@@ -1112,9 +1153,10 @@ class JarvisVoiceEngine(
                     }
                 }
 
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-        }.also { speechRecognizer = it }
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+            }.also { speechRecognizer = it }
+        }.getOrNull()
     }
 
     private fun closeActivePipeReadFd() {
@@ -1255,8 +1297,8 @@ class JarvisVoiceEngine(
                         val silenceGap = now - pipeLastVoiceMs
                         val shouldFinishUtterance = !writtenOk ||
                             !isPipeSessionActive ||
-                            (elapsed >= 550L && silenceGap >= 1300L) ||
-                            elapsed >= 11_000L
+                            (elapsed >= 450L && silenceGap >= 900L) ||
+                            elapsed >= 10_000L
 
                         if (shouldFinishUtterance) {
                             runCatching { activePipe.flush() }
@@ -1280,7 +1322,7 @@ class JarvisVoiceEngine(
                         if (!voskStandbyPrepared) {
                             voskStandbyPrepared = voskOfflineStt.prepareSession(voskDir)
                             if (voskStandbyPrepared && _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY) {
-                                _statusDetail.value = "Offline Voice (Vosk) • Listening for \"Hey JARVIS\""
+                                _statusDetail.value = "Offline Voice (Vosk) • Listening for \"Hey ZYRAX\""
                             }
                         }
                         if (voskStandbyPrepared) {
@@ -1300,7 +1342,7 @@ class JarvisVoiceEngine(
                                 }
                             }
                             var finalUtterance = if (step.didFinalize) step.finalizedText else ""
-                            if (finalUtterance.isBlank() && voskSawSpeech && (nowMs - voskLastSpeechMs > 1350L)) {
+                            if (finalUtterance.isBlank() && voskSawSpeech && (nowMs - voskLastSpeechMs > 950L)) {
                                 finalUtterance = voskOfflineStt.flushFinalResult()
                                 voskSawSpeech = false
                             }
@@ -1329,7 +1371,7 @@ class JarvisVoiceEngine(
                         voskSawSpeech = false
                         voskOfflineStt.resetSession()
                         if (_phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY) {
-                            _statusDetail.value = "Always listening for \"Hey JARVIS\""
+                            _statusDetail.value = "Always listening for \"Hey ZYRAX\""
                         }
                     }
 
@@ -1412,8 +1454,8 @@ class JarvisVoiceEngine(
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
             if (readFd != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
@@ -1441,6 +1483,15 @@ class JarvisVoiceEngine(
         lastSessionPartialTranscript = ""
 
         val recognizer = ensureSpeechRecognizer()
+        if (recognizer == null) {
+            isRecognizerListening = false
+            currentRecognizerIsPipe = false
+            isPipeSessionActive = false
+            closeActivePipeReadFd()
+            pipeAudioSupported = false
+            stopContinuousStandbyMonitor()
+            return
+        }
         val intent = buildRecognizerIntent(readFd)
         isRecognizerListening = true
         lastRecognizerActivityMs = System.currentTimeMillis()
@@ -1515,6 +1566,20 @@ class JarvisVoiceEngine(
         }
 
         val recognizer = ensureSpeechRecognizer()
+        if (recognizer == null) {
+            isRecognizerListening = false
+            val voskFallbackDir = offlineModelManager?.getVoskModelDirIfReady()
+            if (voskFallbackDir != null) {
+                startVoskDirectCommandSession(voskFallbackDir)
+            } else if (alwaysOnEnabled && !_isMuted.value) {
+                _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
+                startContinuousStandbyMonitor()
+            } else {
+                _statusDetail.value = "Speech recognizer unavailable on device"
+                _phase.value = VoicePipelinePhase.STOPPED
+            }
+            return
+        }
         val intent = buildRecognizerIntent(readFd = null)
         isRecognizerListening = true
         lastRecognizerActivityMs = System.currentTimeMillis()
@@ -1604,7 +1669,7 @@ class JarvisVoiceEngine(
                         capturedText = step.finalizedText
                         break
                     }
-                    if (sawSpeech && now - lastSpeechMs > 1500L) {
+                    if (sawSpeech && now - lastSpeechMs > 1000L) {
                         capturedText = voskOfflineStt.flushFinalResult()
                         break
                     }
@@ -1662,7 +1727,7 @@ class JarvisVoiceEngine(
         if (text.isBlank()) {
             if (alwaysOnEnabled) {
                 _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
-                _statusDetail.value = "Always listening for \"Hey JARVIS\""
+                _statusDetail.value = "Always listening for \"Hey ZYRAX\""
                 startContinuousStandbyMonitor()
             } else {
                 continuousSession = false
@@ -1797,9 +1862,9 @@ class JarvisVoiceEngine(
                     stuckActivePhase -> {
                         _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
                         _statusDetail.value = if (shouldUseVoskOfflineStt()) {
-                            "Offline Voice (Vosk) • Listening for \"Hey JARVIS\""
+                            "Offline Voice (Vosk) • Listening for \"Hey ZYRAX\""
                         } else {
-                            "Always listening for \"Hey JARVIS\""
+                            "Always listening for \"Hey ZYRAX\""
                         }
                         startContinuousStandbyMonitor()
                     }
