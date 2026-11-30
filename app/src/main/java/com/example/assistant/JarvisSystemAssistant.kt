@@ -323,9 +323,35 @@ object JarvisSystemAssistant {
     }
 
     private val compoundActionLeadRegex = Regex(
-        "^(?:please\\s+)?(?:open|launch|start|run|go\\s+to|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+up|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|three[- ]?finger|four[- ]?finger|edge\\s+swipe|draw|scroll|pan|swipe|zoom|pinch|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|send\\s+(?:a\\s+)?(?:text|message|dm)|study|check|verify)\\b",
+        "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+|would\\s+you\\s+)?(?:open|launch|start|run|go\\s+to|go\\s+back|go\\s+home|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+up|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|three[- ]?finger|four[- ]?finger|edge\\s+swipe|draw|scroll|pan|swipe|zoom|pinch|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|send\\s+(?:a\\s+)?(?:text|message|dm)|study|check|verify|screenshot|screen\\s+shot|screen\\s+capture|take\\s+(?:a\\s+)?screenshot|capture\\s+(?:the\\s+)?(?:screen|screenshot)|snap\\s+(?:a\\s+)?(?:screen|screenshot)|grab\\s+(?:a\\s+)?screenshot)\\b",
         RegexOption.IGNORE_CASE
     )
+
+    private val conversationalLeadRegex = Regex(
+        "^(?:can\\s+you\\s+please|can\\s+you|could\\s+you\\s+please|could\\s+you|would\\s+you\\s+please|would\\s+you|will\\s+you\\s+please|will\\s+you|i\\s+need\\s+you\\s+to|i\\s+want\\s+you\\s+to|kindly|please\\s+just|just)\\s+",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val conversationalTailRegex = Regex(
+        "\\s+(?:for\\s+me(?:\\s+right\\s+now|\\s+now)?|right\\s+now)$",
+        RegexOption.IGNORE_CASE
+    )
+
+    internal fun normalizeConversationalCommand(input: String): String {
+        var cur = input.trim()
+        // Peel up to 2 conversational request wrappers (e.g. "could you please take a screenshot for me")
+        repeat(2) {
+            val m = conversationalLeadRegex.find(cur) ?: return@repeat
+            val candidate = cur.substring(m.range.last + 1).trim()
+            if (candidate.isNotBlank()) cur = candidate
+        }
+        val tailMatch = conversationalTailRegex.find(cur)
+        if (tailMatch != null) {
+            val trimmedTail = cur.substring(0, tailMatch.range.first).trim()
+            if (trimmedTail.isNotBlank()) cur = trimmedTail
+        }
+        return cur
+    }
 
     private val browserTargetNames = setOf("chrome", "google chrome", "browser", "internet")
 
@@ -333,11 +359,12 @@ object JarvisSystemAssistant {
         val rawTrimmed = rawPrompt.trim()
         if (rawTrimmed.isBlank()) return emptyList()
         val wakeEval = com.example.voice.ContextualWakeDetector.evaluate(rawTrimmed, inActiveConversation = true)
-        val trimmed = if (wakeEval.intent == com.example.voice.WakeIntent.DIRECT_WAKE && wakeEval.remainder.isNotBlank()) {
+        val afterWake = if (wakeEval.intent == com.example.voice.WakeIntent.DIRECT_WAKE && wakeEval.remainder.isNotBlank()) {
             wakeEval.remainder
         } else {
             rawTrimmed
         }
+        val trimmed = normalizeConversationalCommand(afterWake)
         if (trimmed.isBlank()) return emptyList()
 
         val separatorRegex = Regex(
@@ -508,11 +535,12 @@ object JarvisSystemAssistant {
         val rawTrimmed = rawPrompt.trim()
         if (rawTrimmed.isBlank()) return null
         val wakeEval = com.example.voice.ContextualWakeDetector.evaluate(rawTrimmed, inActiveConversation = true)
-        val trimmed = if (wakeEval.intent == com.example.voice.WakeIntent.DIRECT_WAKE && wakeEval.remainder.isNotBlank()) {
+        val afterWake = if (wakeEval.intent == com.example.voice.WakeIntent.DIRECT_WAKE && wakeEval.remainder.isNotBlank()) {
             wakeEval.remainder
         } else {
             rawTrimmed
         }
+        val trimmed = normalizeConversationalCommand(afterWake)
         val lower = trimmed.lowercase(Locale.US)
             .replace(Regex("[!?.,]+$"), "")
             .trim()
@@ -727,7 +755,7 @@ object JarvisSystemAssistant {
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "split_screen")
             lower == "lock screen" || lower == "lock my screen" || lower == "lock phone" ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "lock_screen")
-            lower == "take a screenshot" || lower == "take screenshot" || lower == "capture screen" ->
+            isScreenshotPhrase(lower) ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "screenshot")
             lower == "open app drawer" || lower == "show all apps" || lower == "all apps" ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "all_apps")
@@ -1632,7 +1660,53 @@ object JarvisSystemAssistant {
             }
         }
 
+        val qsTileExplicit = Regex(
+            "^(?:please\\s+)?(turn\\s+on|turn\\s+off|switch\\s+on|switch\\s+off|enable|disable|toggle|tap|click|long[- ]?press|hold)\\s+(?:the\\s+)?(.+?)\\s+tile$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (qsTileExplicit != null) {
+            val verb = qsTileExplicit.groupValues[1].lowercase(Locale.US)
+            val tile = qsTileExplicit.groupValues[2].trim()
+            if (tile.isNotBlank()) {
+                return ParsedSystemCommand(SystemIntentKind.QUICK_SETTINGS_TILE, tile, mapQuickSettingsVerb(verb))
+            }
+        }
+        val qsKnownExtraTiles = Regex(
+            "^(?:please\\s+)?(turn\\s+on|turn\\s+off|switch\\s+on|switch\\s+off|enable|disable|toggle)\\s+(?:the\\s+)?(eye\\s+care|eye\\s+comfort|blue\\s+light(?:\\s+filter)?|extra\\s+dim|screen\\s+record(?:er|ing)?|bedtime(?:\\s+mode)?|reading\\s+mode|focus\\s+mode|zen\\s+mode|ultra\\s+power\\s+saving|power\\s+saving|game\\s+mode|one[- ]handed\\s+mode|nearby\\s+share|quick\\s+share|data\\s+saver|always[- ]?on\\s+display|aod|screen\\s+cast|cast|auto[- ]?sync|sync|color\\s+inversion|invert\\s+colors|grayscale|screenshot)$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (qsKnownExtraTiles != null) {
+            val verb = qsKnownExtraTiles.groupValues[1].lowercase(Locale.US)
+            val tile = qsKnownExtraTiles.groupValues[2].trim()
+            return ParsedSystemCommand(SystemIntentKind.QUICK_SETTINGS_TILE, tile, mapQuickSettingsVerb(verb))
+        }
+
         return null
+    }
+
+    private fun isScreenshotPhrase(lower: String): Boolean {
+        if (lower in setOf(
+                "screenshot", "screen shot", "screenshot this", "screenshot now",
+                "screenshot the screen", "screenshot my screen", "screenshot this screen",
+                "take a screenshot", "take screenshot", "take a screen shot", "take screen shot",
+                "capture screen", "capture the screen", "capture a screenshot", "capture screenshot",
+                "screen capture", "grab a screenshot", "grab screenshot",
+                "snap a screenshot", "snap screenshot", "snap the screen",
+                "save a screenshot", "save screenshot"
+            )
+        ) {
+            return true
+        }
+        val looksLikeQuestion = lower.startsWith("what ") || lower.startsWith("why ") ||
+            lower.startsWith("how ") || lower.startsWith("where ") || lower.startsWith("when ")
+        if (looksLikeQuestion) return false
+        return lower.contains("take a screenshot") ||
+            lower.contains("take screenshot") ||
+            lower.contains("capture a screenshot") ||
+            lower.contains("capture screenshot") ||
+            lower.contains("grab a screenshot") ||
+            lower.contains("screenshot of this") ||
+            lower.contains("screenshot this screen")
     }
 
     private fun mapQuickSettingsVerb(verb: String): String = when {

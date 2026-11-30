@@ -30,6 +30,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +45,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Calendar
 import java.util.Locale
+
+private data class ContextFetchBundle(
+    val indexedMap: String,
+    val screenSummary: String?,
+    val learnedContext: String?,
+    val webResult: com.example.data.remote.WebSearchResult?,
+    val history: List<com.example.data.local.ConversationMessageEntity>,
+    val memories: List<com.example.data.local.MemoryFactEntity>
+)
 
 private enum class MessageStage {
     AWAITING_CONTACT_CHOICE,
@@ -387,7 +398,7 @@ class JarvisCommandCoordinator(
                 currentSettings.voiceSpeed,
                 currentSettings.useNvidiaMagpieVoice
             )
-            JarvisAccessibilityClient.applyVisualFeedbackSettings(
+            JarvisAccessibilityClient.applyVisualFeedbackSettingsAsync(
                 context = context,
                 showTap = currentSettings.showTapIndicator,
                 showHighlight = currentSettings.showHighlightIndicator,
@@ -490,22 +501,62 @@ class JarvisCommandCoordinator(
             _streamingReply.value = ""
             updateTaskProgress(TaskStage.PLANNING, "Thinking", "Consulting AI & live context...")
 
-            JarvisAccessibilityClient.syncDiagnostics(context)
-            val a11yConnected = JarvisAccessibilityClient.isConnected.value
-            val indexedMap = if (a11yConnected) JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 96) else ""
-            val screenSummary = if (a11yConnected) JarvisAccessibilityClient.readScreenSummary(context) else null
-            val learnedContext = deviceLearningEngine.buildCompactKnowledgeContext(prompt)
-
+            val a11yFastConnected = JarvisAccessibilityClient.isConnectedFast(context)
             val isOnline = OfflineAssistantEngine.isNetworkConnected(context)
             val lfmInstalled = offlineModelManager?.isLfmModelInstalled() == true
             val canUseLfmOffline = currentSettings.autoOfflineSwitchEnabled && lfmInstalled && localLfmEngine != null
-            val webResult = if (isOnline && shouldLookupOnline(prompt)) {
-                withTimeoutOrNull(3200L) { webClient.searchInternet(prompt) }
-            } else null
-            val webContext = webResult?.formatForPrompt()?.takeIf { it.isNotBlank() }
 
-            val history = localRepo.getRecentMessages(14)
-            val memories = if (currentSettings.memoryEnabled) localRepo.getRecentMemories() else emptyList()
+            val contextBundle = coroutineScope {
+                val diagJob = async(Dispatchers.IO) { JarvisAccessibilityClient.syncDiagnostics(context) }
+                val mapJob = async(Dispatchers.IO) {
+                    if (a11yFastConnected) JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 72) else ""
+                }
+                val learnedJob = async(Dispatchers.IO) { deviceLearningEngine.buildCompactKnowledgeContext(prompt) }
+                val webJob = async(Dispatchers.IO) {
+                    if (isOnline && shouldLookupOnline(prompt)) {
+                        withTimeoutOrNull(1800L) { webClient.searchInternet(prompt) }
+                    } else null
+                }
+                val historyJob = async(Dispatchers.IO) { localRepo.getRecentMessages(12) }
+                val memJob = async(Dispatchers.IO) {
+                    if (currentSettings.memoryEnabled) localRepo.getRecentMemories() else emptyList()
+                }
+                val diag = diagJob.await()
+                val connectedNow = a11yFastConnected ||
+                    JarvisAccessibilityClient.isConnected.value ||
+                    diag.state == AccessibilityHealthState.CONNECTED ||
+                    diag.state == AccessibilityHealthState.OPERATIONAL
+                val rawMap = mapJob.await().let { initial ->
+                    if (initial.isBlank() && !a11yFastConnected && connectedNow) {
+                        JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 72)
+                    } else {
+                        initial
+                    }
+                }
+                val summary = if (rawMap.isNotBlank()) {
+                    null
+                } else if (connectedNow) {
+                    JarvisAccessibilityClient.readScreenSummary(context)
+                } else {
+                    null
+                }
+                ContextFetchBundle(
+                    indexedMap = rawMap,
+                    screenSummary = summary,
+                    learnedContext = learnedJob.await(),
+                    webResult = webJob.await(),
+                    history = historyJob.await(),
+                    memories = memJob.await()
+                )
+            }
+
+            val indexedMap = contextBundle.indexedMap
+            val screenSummary = contextBundle.screenSummary ?: indexedMap.takeIf { it.isNotBlank() }?.take(600)
+            val learnedContext = contextBundle.learnedContext
+            val webResult = contextBundle.webResult
+            val webContext = webResult?.formatForPrompt()?.takeIf { it.isNotBlank() }
+            val history = contextBundle.history
+            val memories = contextBundle.memories
 
             if (!isOnline && (!canUseLfmOffline || OfflineAssistantEngine.canHandleLocally(prompt, memories, screenSummary))) {
                 val (baseOfflineReply, offlineTag) = OfflineAssistantEngine.answerOffline(
@@ -1543,7 +1594,7 @@ class JarvisCommandCoordinator(
 
             updateTaskProgress(TaskStage.EXECUTING, "Autonomous Agent", "Studying screen (step $step/$maxSteps)", step, maxSteps)
             _autonomousStepStatus.value = "Autonomous step $step/$maxSteps: studying screen..."
-            val screenMap = JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 96)
+            val screenMap = JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 72)
             val beforeHash = screenMap.take(700).hashCode()
             lastPkg = JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty()
             val blockedHint = loopGuard.buildBlockedPromptHint(beforeHash)
@@ -1556,7 +1607,7 @@ class JarvisCommandCoordinator(
                 }
                 appendLine("Decide carefully: tap visible node ONLY if its label truly matches, or use SCROLL_REGION when spinning pickers/wheels (e.g. alarm clock hour/minute) or scrolling a specific left/right/top/bottom list/carousel, or FREE_SCROLL for full-screen scroll.")
                 appendLine("Pick the smart next UI action(s) (1 tag, or 2 quick sequential tags like tap field then paste/type) + 1 short sentence:")
-                appendLine("[ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|https://...], [ACTION:CLICK_INDEX|n], [ACTION:TAP_TEXT|label], [ACTION:SCROLL_TO|label], [ACTION:SCROLL_REGION|targetOr#Container|up/down/left/right], [ACTION:LONG_PRESS|labelOr#IndexOrRegion], [ACTION:DOUBLE_TAP|label], [ACTION:TRIPLE_TAP|labelOrRegion], [ACTION:DRAG_DROP|from|to], [ACTION:SLIDER_SCRUB|target|0-100%], [ACTION:GESTURE|pull_refresh/fling/rotate_cw/rotate_ccw/three_finger_swipe/four_finger_spread/four_finger_pinch/edge_swipe/hold_and_drag/shape|arg1|arg2], [ACTION:QUICK_SETTINGS|tile|on/off/toggle/long_press], [ACTION:SEARCH_IN_APP|q], [ACTION:TYPE_TEXT|text|field], [ACTION:PASTE|field], [ACTION:COPY|target], [ACTION:EDIT_TEXT|clear/select_all/cut|field], [ACTION:FREE_SCROLL|up/down/left/right|single], [ACTION:MULTI_TOUCH|pinch_out/pinch_in|0.5/1.0/2.0], [ACTION:GLOBAL_NAV|back/split_screen], [ACTION:DEVICE_SETTING|setting|on/off/close], [ACTION:SOCIAL_ACTION|like/repost/dms/reels|platform].")
+                appendLine("[ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|https://...], [ACTION:CLICK_INDEX|n], [ACTION:TAP_TEXT|label], [ACTION:SCROLL_TO|label], [ACTION:SCROLL_REGION|targetOr#Container|up/down/left/right], [ACTION:LONG_PRESS|labelOr#IndexOrRegion], [ACTION:DOUBLE_TAP|label], [ACTION:TRIPLE_TAP|labelOrRegion], [ACTION:DRAG_DROP|from|to], [ACTION:SLIDER_SCRUB|target|0-100%], [ACTION:GESTURE|pull_refresh/fling/rotate_cw/rotate_ccw/three_finger_swipe/four_finger_spread/four_finger_pinch/edge_swipe/hold_and_drag/shape|arg1|arg2], [ACTION:QUICK_SETTINGS|tile|on/off/toggle/long_press], [ACTION:SEARCH_IN_APP|q], [ACTION:TYPE_TEXT|text|field], [ACTION:PASTE|field], [ACTION:COPY|target], [ACTION:EDIT_TEXT|clear/select_all/cut|field], [ACTION:FREE_SCROLL|up/down/left/right|single], [ACTION:MULTI_TOUCH|pinch_out/pinch_in|0.5/1.0/2.0], [ACTION:GLOBAL_NAV|back/split_screen/screenshot], [ACTION:DEVICE_SETTING|setting|on/off/close], [ACTION:SOCIAL_ACTION|like/repost/dms/reels|platform].")
                 append("If goal is done or needs Sir's confirmation before sending/submitting/buying, emit NO action tag and explain clearly.")
             }.trimIndent()
 
@@ -1570,7 +1621,7 @@ class JarvisCommandCoordinator(
                 offlineModelManager?.isLfmModelInstalled() == true &&
                 localLfmEngine != null
             val res: JarvisAiResult = if (!isOnline && canUseLfmOffline) {
-                withTimeoutOrNull(18_000L) {
+                withTimeoutOrNull(14_000L) {
                     localLfmEngine!!.generateReply(
                         userPrompt = promptForAgent,
                         history = emptyList(),
@@ -1578,9 +1629,9 @@ class JarvisCommandCoordinator(
                         snapshot = snapshot,
                         maxTokens = 160
                     )
-                } ?: JarvisAiResult.Error("On-device step planner timed out, Sir.")
+                } ?: JarvisAiResult.Error("On-device step planner took too long, Sir.")
             } else {
-                val nimRes = withTimeoutOrNull(18_000L) {
+                val nimRes = withTimeoutOrNull(11_000L) {
                     nimClient.chatWithStreaming(
                         userPrompt = promptForAgent,
                         modelId = settings.selectedModelId,
@@ -1593,7 +1644,7 @@ class JarvisCommandCoordinator(
                     )
                 } ?: JarvisAiResult.Error("Cloud step planner timed out, Sir.")
                 if (nimRes !is JarvisAiResult.Success && canUseLfmOffline) {
-                    withTimeoutOrNull(18_000L) {
+                    withTimeoutOrNull(14_000L) {
                         localLfmEngine!!.generateReply(
                             userPrompt = promptForAgent,
                             history = emptyList(),
@@ -1641,7 +1692,7 @@ class JarvisCommandCoordinator(
                         _autonomousStepStatus.value = "Step $step/$maxSteps: trying recovery (${recoveryCmd.kind.name.lowercase()})..."
                         val recSig = "$lastPkg|${recoveryCmd.kind}|${recoveryCmd.primaryArg}|${recoveryCmd.secondaryArg}"
                         val (recOk, _) = executeAutonomousStepCommand(recoveryCmd, settings)
-                        delay(300L)
+                        delay(200L)
                         val afterMap = JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 64)
                         val recChanged = afterMap.take(700).hashCode() != beforeHash
                         loopGuard.recordOutcome(
@@ -1669,22 +1720,22 @@ class JarvisCommandCoordinator(
                         )
 
                         if (nextCmd.kind == SystemIntentKind.OPEN_APP && stepOk) {
-                            val entered = waitForAppForeground(nextCmd.primaryArg, 3400L, beforePkg)
-                            delay(240L)
+                            val entered = waitForAppForeground(nextCmd.primaryArg, 3000L, beforePkg)
+                            delay(180L)
                             val afterPkg = JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty()
                             val changed = entered || afterPkg != beforePkg
                             loopGuard.recordOutcome(beforeHash, sig, "${nextCmd.kind.name}:${nextCmd.primaryArg}", true, changed)
                             stepLog.add("${nextCmd.kind}:${nextCmd.primaryArg}")
                             break
                         } else if (!stepOk || isNavigation) {
-                            delay(320L)
+                            delay(220L)
                             val afterMap = JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 64)
                             val changed = stepOk && (afterMap.take(700).hashCode() != beforeHash)
                             loopGuard.recordOutcome(beforeHash, sig, "${nextCmd.kind.name}:${nextCmd.primaryArg}", stepOk, changed)
                             stepLog.add(if (stepOk) "${nextCmd.kind}:${nextCmd.primaryArg}" else "${nextCmd.kind}:${nextCmd.primaryArg}(failed)")
                             break
                         } else {
-                            delay(if (batchIdx < unblocked.lastIndex) 200L else 300L)
+                            delay(if (batchIdx < unblocked.lastIndex) 150L else 210L)
                             val afterMap = JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 64)
                             val changed = afterMap.take(700).hashCode() != beforeHash
                             loopGuard.recordOutcome(beforeHash, sig, "${nextCmd.kind.name}:${nextCmd.primaryArg}", true, changed)
@@ -2064,7 +2115,7 @@ class JarvisCommandCoordinator(
             return false
         }
         return Regex(
-            """\b(open|launch|start|close|shut|exit|send|text|message|dm|reply|call|dial|tap|click|press|triple|highlight|drag|fling|flick|pull|scrub|slide|rotate|refresh|circle|zigzag|checkmark|hold and drag|scroll|pan|swipe|zoom|pinch|type|write|search in|play|pause|stop|mute|unmute|turn on|turn off|enable|disable|toggle|install|download|alarm|timer|flashlight|torch|quick settings|split screen|vibrate|silent|trade|trading|marketing|sign me in|sign in|log in|create an account|fill my|check my notifications|read my notifications|go back|go home|take a selfie|take a photo|unlock|shut down|shutdown|restart|reboot|sleep)\b"""
+            """\b(open|launch|start|close|shut|exit|send|text|message|dm|reply|call|dial|tap|click|press|triple|highlight|drag|fling|flick|pull|scrub|slide|rotate|refresh|circle|zigzag|checkmark|hold and drag|scroll|pan|swipe|zoom|pinch|type|write|search in|play|pause|stop|mute|unmute|turn on|turn off|enable|disable|toggle|install|download|alarm|timer|flashlight|torch|quick settings|screenshot|screen shot|capture screen|snap screen|split screen|vibrate|silent|trade|trading|marketing|sign me in|sign in|log in|create an account|fill my|check my notifications|read my notifications|go back|go home|take a selfie|take a photo|unlock|shut down|shutdown|restart|reboot|sleep)\b"""
         ).containsMatchIn(lower)
     }
 
@@ -2570,7 +2621,7 @@ class JarvisCommandCoordinator(
             return false
         }
         val uiCommandLead = Regex(
-            "^(?:please\\s+)?(?:tap|tapp|tab|top|click|press|scroll|swipe|paste|copy|clear|erase|cut|text|message|dm|reply|open|close|shut|pinch|zoom|long\\s+press|double\\s+tap|lock|unlock)\\b"
+            "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+)?(?:tap|tapp|tab|top|click|press|scroll|swipe|paste|copy|clear|erase|cut|text|message|dm|reply|open|close|shut|pinch|zoom|long\\s+press|double\\s+tap|triple\\s+tap|lock|unlock|screenshot|screen\\s+shot|capture\\s+screen|turn\\s+on|turn\\s+off|enable|disable|toggle|mute|unmute)\\b"
         )
         if (uiCommandLead.containsMatchIn(lower) &&
             !lower.contains("search online") &&
@@ -2580,6 +2631,9 @@ class JarvisCommandCoordinator(
             !lower.contains("price") &&
             !lower.contains("latest")
         ) {
+            return false
+        }
+        if (lower.contains("screenshot") || lower.contains("quick settings") || lower.contains("how are you") || lower.contains("who are you")) {
             return false
         }
         return lower.contains("search") ||

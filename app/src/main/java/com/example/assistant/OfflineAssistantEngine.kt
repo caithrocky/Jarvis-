@@ -59,13 +59,13 @@ object OfflineAssistantEngine {
         if (isGreetingOrIdentity(lower)) {
             return when {
                 lower.contains("how are you") || lower.contains("how's it going") || lower.contains("hows it going") ->
-                    "Running smoothly on your device, Sir. All system controls, gestures, learned workflows, and saved memories remain ready." to "Local Assistant"
+                    "Doing well and running right on your device, Sir — ready whenever you are." to "Local Assistant"
                 lower.contains("who are you") ->
-                    "I am ZYRAX — your personal AI, gesture engine, and phone co-pilot, Sir. You can also call me Zy, Rax, Zee, or Zax." to "Local Assistant"
+                    "I'm ZYRAX, your personal AI and phone co-pilot, Sir. You can also call me Zy, Rax, Zee, or Zax anytime." to "Local Assistant"
                 lower.contains("thank") ->
-                    "Always a pleasure, Sir." to "Local Assistant"
+                    "Anytime, Sir." to "Local Assistant"
                 lower.contains("what can you do") || lower.contains("how can you help") ->
-                    "I can launch apps, run full and partial-screen gestures, toggle Quick Settings tiles, read notifications, run morning briefings, manage automations, recall memories, and reason online via NVIDIA NIM, Sir." to "Local Assistant"
+                    "I can open and navigate your apps, take screenshots, tap or scroll anywhere on screen, toggle Quick Settings, read notifications, manage schedules, recall memories, and search online via NVIDIA NIM, Sir." to "Local Assistant"
                 else -> {
                     val cal = java.util.Calendar.getInstance()
                     val telemetry = runCatching { JarvisSystemAssistant.buildSystemTelemetryReport(context) }.getOrDefault("")
@@ -108,7 +108,7 @@ object OfflineAssistantEngine {
                 }.ifEmpty { memories.take(4) }
             }
             val summary = matching.take(4).joinToString(" • ") { it.summary }
-            return "From your local offline memory vault, Sir: $summary." to "Offline Memory"
+            return "Here is what I remember locally, Sir: $summary." to "Offline Memory"
         }
 
         // 4. Learned apps & workflows recall
@@ -120,10 +120,10 @@ object OfflineAssistantEngine {
                 .joinToString(", ") { "${it.key} (${it.value})" }
             val wfCount = learnedWorkflows.size
             val msg = buildString {
-                append("Operating locally, Sir. I have indexed ${learnedApps.size} apps and $wfCount workflows across your device")
+                append("Right now I have ${learnedApps.size} apps and $wfCount workflows mapped on your device, Sir")
                 if (cats.isNotBlank()) append(" ($cats)")
                 append(".")
-                if (topApps.isNotBlank()) append(" Top apps: $topApps.")
+                if (topApps.isNotBlank()) append(" Your top apps are $topApps.")
             }
             return msg to "Offline Device Map"
         }
@@ -135,19 +135,19 @@ object OfflineAssistantEngine {
 
         // 6. Fallback local memory keyword match before reporting offline cloud boundary
         findMemoryKeywordHit(lower, memories)?.let { hit ->
-            return "From your offline memory, Sir: ${hit.summary}." to "Offline Memory"
+            return "From what you told me earlier, Sir: ${hit.summary}." to "Offline Memory"
         }
 
         // 7. Time / Device status quick check
         if (isTimeOrDateQuery(lower)) {
             val formatted = SimpleDateFormat("EEEE, MMMM d, yyyy 'at' h:mm a", Locale.getDefault()).format(Date())
-            return "It is currently $formatted, Sir." to "Offline Clock"
+            return "It's $formatted, Sir." to "Offline Clock"
         }
         if (isDeviceStatusQuery(lower)) {
             return JarvisSystemAssistant.buildSystemTelemetryReport(context) to "Offline Telemetry"
         }
 
-        return "You're currently offline, Sir, so cloud reasoning (NVIDIA NIM) isn't reachable for \"$trimmed\". Device controls, screen tapping, sleep/unlock, saved memories, and calculations still work offline." to "Offline Mode"
+        return "We're offline right now, Sir, so I can't reach cloud AI for \"$trimmed\" yet — though all your device controls, gestures, saved memories, and quick calculations still work right here." to "Offline Mode"
     }
 
     fun timeOfDayGreeting(hourOfDay: Int): String = when (hourOfDay) {
@@ -176,7 +176,7 @@ object OfflineAssistantEngine {
         sb.append("$greeting, Sir. ")
 
         if (isMorning) {
-            sb.append("Here is your morning report: ")
+            sb.append("Here's your morning report: ")
         }
 
         if (telemetrySummary.isNotBlank()) {
@@ -184,9 +184,9 @@ object OfflineAssistantEngine {
             if (!sb.endsWith(".")) sb.append(".")
             sb.append(" ")
         } else {
-            val netTxt = if (isOnline) "Online" else "Offline"
-            val batTxt = if (batteryPercent in 0..100) "Battery $batteryPercent%, " else ""
-            sb.append("${batTxt}Network $netTxt. ")
+            val netTxt = if (isOnline) "online" else "offline"
+            val batTxt = if (batteryPercent in 0..100) "Your battery is at $batteryPercent% and you're " else "You're "
+            sb.append("$batTxt$netTxt. ")
         }
 
         if (unreadCount > 0 || missedCallsCount > 0) {

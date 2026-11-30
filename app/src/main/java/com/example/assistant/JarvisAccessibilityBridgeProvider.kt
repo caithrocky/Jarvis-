@@ -72,6 +72,7 @@ internal object JarvisA11yBridgeContract {
     const val METHOD_CLOSE_SETTINGS = "close_settings"
     const val METHOD_TOGGLE_SETTING_SWITCH = "toggle_setting_switch"
     const val METHOD_GLOBAL_NAV = "global_nav"
+    const val METHOD_TAKE_SCREENSHOT = "take_screenshot"
     const val METHOD_WAKE_SCREEN = "wake_screen"
     const val METHOD_POWER_ACTION = "power_action"
     const val METHOD_PATTERN_UNLOCK = "pattern_unlock"
@@ -712,6 +713,15 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 with(JarvisA11yBridgeContract) {
                     (svc?.performGlobalNavigation(action) ?: disconnectedResult()).toBundle()
                 }
+            }
+
+            JarvisA11yBridgeContract.METHOD_TAKE_SCREENSHOT -> {
+                val res = if (svc == null) {
+                    disconnectedResult()
+                } else {
+                    runBlocking(Dispatchers.Main.immediate) { svc.takeScreenshotSmart() }
+                }
+                with(JarvisA11yBridgeContract) { res.toBundle() }
             }
 
             JarvisA11yBridgeContract.METHOD_WAKE_SCREEN -> {

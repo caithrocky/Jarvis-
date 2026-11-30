@@ -813,7 +813,18 @@ object JarvisAccessibilityClient {
         }
     }
 
+    suspend fun takeScreenshotSmart(context: Context): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.takeScreenshotSmart()
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_TAKE_SCREENSHOT).toScreenActionResult()
+        }
+    }
+
     suspend fun performGlobalNavigation(context: Context, actionName: String): ScreenActionResult {
+        if (actionName.equals("screenshot", ignoreCase = true)) {
+            return takeScreenshotSmart(context)
+        }
         val local = JarvisAccessibilityService.activeInstance()
         if (local != null) return local.performGlobalNavigation(actionName)
         val args = Bundle().apply { putString(JarvisA11yBridgeContract.KEY_ACTION, actionName) }

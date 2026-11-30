@@ -3401,8 +3401,72 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Multi-strategy screenshot capture:
+     * 1) Direct GLOBAL_ACTION_TAKE_SCREENSHOT
+     * 2) Clear active overlays & retry GLOBAL_ACTION_TAKE_SCREENSHOT (fixes OEM overlay blocks)
+     * 3) Open Android Quick Settings (scanning pages) & tap Screenshot / Screen capture tile
+     * 4) Perform OEM 3-finger downward swipe gesture after closing shade
+     */
+    suspend fun takeScreenshotSmart(): ScreenActionResult {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                if (performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)) {
+                    return ScreenActionResult(true, "Screenshot taken.")
+                }
+                // Clear floating highlight overlays that can block screenshot calls on some OEM ROMs
+                runCatching { overlayManager?.clearOverlays() }
+                delay(150L)
+                if (performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)) {
+                    return ScreenActionResult(true, "Screenshot taken.")
+                }
+            }
+
+            // Fallback: Open Quick Settings & tap the Screenshot / Screen capture tile
+            val qsKeywords = listOf(
+                "screenshot",
+                "screen shot",
+                "screen capture",
+                "capture screen",
+                "take screenshot",
+                "snip"
+            )
+            val qsResult = toggleQuickSettingsTile(
+                keywords = qsKeywords,
+                desiredOn = null,
+                longPress = false
+            )
+            if (qsResult.success) {
+                return ScreenActionResult(true, "Screenshot taken via Quick Settings.")
+            }
+
+            // Close Quick Settings before attempting hardware/OEM 3-finger gesture fallback
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+            } else {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+            delay(260L)
+
+            val threeFingerOk = performThreeFingerSwipe("down")
+            if (threeFingerOk.success) {
+                return ScreenActionResult(true, "Triggered screenshot with a three-finger swipe.")
+            }
+
+            ScreenActionResult(
+                false,
+                "I tried the screenshot shortcut, Quick Settings, and a three-finger swipe, but this screen blocks captures right now."
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AccessibilityDiagnostics.recordNonFatalError("takeScreenshotSmart", t, applicationContext ?: this)
+            ScreenActionResult(false, "I ran into an issue trying to capture the screenshot.")
+        }
+    }
+
+    /**
      * Opens Android Quick Settings, flips across QS pages if needed, and taps or long-presses
-     * any Quick Settings tile (Wi-Fi, Bluetooth, Flashlight, Mobile Data, Hotspot, DND, Auto-Rotate, Battery Saver, Dark Theme, etc.).
+     * any Quick Settings tile (Wi-Fi, Bluetooth, Flashlight, Mobile Data, Hotspot, DND, Auto-Rotate, Battery Saver, Dark Theme, Screenshot, etc.).
      */
     suspend fun toggleQuickSettingsTile(
         keywords: List<String>,
@@ -3412,15 +3476,20 @@ class JarvisAccessibilityService : AccessibilityService() {
         return try {
             val cleanKeywords = keywords.map { it.lowercase(Locale.US).trim() }.filter { it.isNotBlank() }
             if (cleanKeywords.isEmpty()) {
-                return ScreenActionResult(false, "Tell me which Quick Settings tile to toggle, Sir.")
+                return ScreenActionResult(false, "Tell me which Quick Settings tile you want to tap.")
             }
             val tileLabel = cleanKeywords.first().replaceFirstChar { it.uppercase() }
 
-            val opened = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+            var opened = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
             if (!opened) {
-                return ScreenActionResult(false, "Android blocked opening Quick Settings right now, Sir.")
+                // Fallback for OEM ROMs that occasionally reject GLOBAL_ACTION_QUICK_SETTINGS: pull from top-right edge
+                val edgeTry = performEdgeSwipe("top_right")
+                if (!edgeTry.success) {
+                    return ScreenActionResult(false, "Android blocked opening Quick Settings right now.")
+                }
+                opened = true
             }
-            delay(580L)
+            delay(460L)
 
             suspend fun findTileInSystemUi(): AccessibilityNodeInfo? {
                 val roots = allInteractiveRoots(includeInputMethod = false, includeSystem = true)
@@ -3445,8 +3514,20 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
 
             var matchedTile = findTileInSystemUi()
+            if (matchedTile == null) {
+                // On two-stage notification shades, a second downward pull expands the full Quick Settings grid
+                val dm = resources.displayMetrics
+                val expandPath = Path().apply {
+                    moveTo(dm.widthPixels * 0.50f, dm.heightPixels * 0.22f)
+                    lineTo(dm.widthPixels * 0.50f, dm.heightPixels * 0.62f)
+                }
+                dispatchGestureSuspend(GestureDescription.StrokeDescription(expandPath, 0L, 220L), "qs_expand_panel")
+                delay(320L)
+                matchedTile = findTileInSystemUi()
+            }
+
             var pageAttempt = 0
-            while (matchedTile == null && pageAttempt < 2) {
+            while (matchedTile == null && pageAttempt < 3) {
                 pageAttempt++
                 val dm = resources.displayMetrics
                 val cy = dm.heightPixels * 0.28f
@@ -3454,14 +3535,14 @@ class JarvisAccessibilityService : AccessibilityService() {
                     moveTo(dm.widthPixels * 0.84f, cy)
                     lineTo(dm.widthPixels * 0.16f, cy)
                 }
-                dispatchGestureSuspend(GestureDescription.StrokeDescription(p, 0L, 260L), "qs_page_swipe")
-                delay(420L)
+                dispatchGestureSuspend(GestureDescription.StrokeDescription(p, 0L, 240L), "qs_page_swipe")
+                delay(340L)
                 matchedTile = findTileInSystemUi()
             }
 
             val tileNode = matchedTile ?: return ScreenActionResult(
                 false,
-                "I opened Quick Settings, Sir, but couldn't spot a tile named \"$tileLabel\" on the panel."
+                "I opened Quick Settings, but couldn't find a \"$tileLabel\" tile there."
             )
 
             if (!longPress && desiredOn != null) {

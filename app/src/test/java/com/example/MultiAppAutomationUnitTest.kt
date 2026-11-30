@@ -632,4 +632,80 @@ class MultiAppAutomationUnitTest {
         assertEquals(ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "shape", "circle_cw|center"), gestureTags[3])
         assertEquals(ParsedSystemCommand(SystemIntentKind.QUICK_SETTINGS_TILE, "flashlight", "on"), gestureTags[4])
     }
+
+    @Test
+    fun `natural screenshot commands, conversational wrappers, and OEM Quick Settings tiles parse cleanly`() {
+        val screenshotPhrases = listOf(
+            "screenshot",
+            "screenshot this",
+            "can you take a screenshot for me",
+            "could you capture screen",
+            "grab a screenshot"
+        )
+        for (phrase in screenshotPhrases) {
+            val parsed = JarvisSystemAssistant.parseCommand(phrase)
+            assertEquals("Expected GLOBAL_NAV(screenshot) for '$phrase'", SystemIntentKind.GLOBAL_NAV, parsed?.kind)
+            assertEquals("screenshot", parsed?.primaryArg)
+        }
+
+        // Informational questions about screenshots stay null (never misrouted as execution)
+        assertNull(JarvisSystemAssistant.parseCommand("how do i take a screenshot"))
+
+        // Compound screenshot workflows
+        val settingsAndShot = JarvisSystemAssistant.parseCommands("open Settings and take a screenshot")
+        assertEquals(2, settingsAndShot.size)
+        assertEquals(SystemIntentKind.OPEN_SETTINGS, settingsAndShot[0].kind)
+        assertEquals("general", settingsAndShot[0].primaryArg)
+        assertEquals(SystemIntentKind.GLOBAL_NAV, settingsAndShot[1].kind)
+        assertEquals("screenshot", settingsAndShot[1].primaryArg)
+
+        val calcAndShot = JarvisSystemAssistant.parseCommands("open Calculator and take a screenshot")
+        assertEquals(2, calcAndShot.size)
+        assertEquals(SystemIntentKind.OPEN_APP, calcAndShot[0].kind)
+        assertEquals("Calculator", calcAndShot[0].primaryArg)
+        assertEquals(SystemIntentKind.GLOBAL_NAV, calcAndShot[1].kind)
+        assertEquals("screenshot", calcAndShot[1].primaryArg)
+
+        val backAndShot = JarvisSystemAssistant.parseCommands("can you go back and screenshot this")
+        assertEquals(2, backAndShot.size)
+        assertEquals(SystemIntentKind.GLOBAL_NAV, backAndShot[0].kind)
+        assertEquals("back", backAndShot[0].primaryArg)
+        assertEquals(SystemIntentKind.GLOBAL_NAV, backAndShot[1].kind)
+        assertEquals("screenshot", backAndShot[1].primaryArg)
+
+        // Conversational wrappers resolve directly without needing cloud AI
+        val btOn = JarvisSystemAssistant.parseCommand("could you please turn on bluetooth for me")
+        assertEquals(SystemIntentKind.DEVICE_SETTING_CONTROL, btOn?.kind)
+        assertEquals("bluetooth", btOn?.primaryArg)
+        assertEquals("on", btOn?.secondaryArg)
+
+        val lockNow = JarvisSystemAssistant.parseCommand("can you lock the phone right now")
+        assertEquals(SystemIntentKind.DEVICE_POWER, lockNow?.kind)
+        assertEquals("sleep", lockNow?.primaryArg)
+
+        val openYt = JarvisSystemAssistant.parseCommand("would you open YouTube")
+        assertEquals(SystemIntentKind.OPEN_APP, openYt?.kind)
+        assertEquals("YouTube", openYt?.primaryArg)
+
+        // Generic & OEM Quick Settings tiles
+        val eyeCare = JarvisSystemAssistant.parseCommand("turn on eye care")
+        assertEquals(SystemIntentKind.QUICK_SETTINGS_TILE, eyeCare?.kind)
+        assertEquals("eye care", eyeCare?.primaryArg)
+        assertEquals("on", eyeCare?.secondaryArg)
+
+        val extraDim = JarvisSystemAssistant.parseCommand("toggle extra dim")
+        assertEquals(SystemIntentKind.QUICK_SETTINGS_TILE, extraDim?.kind)
+        assertEquals("extra dim", extraDim?.primaryArg)
+        assertEquals("toggle", extraDim?.secondaryArg)
+
+        val screenRecorder = JarvisSystemAssistant.parseCommand("enable screen recorder")
+        assertEquals(SystemIntentKind.QUICK_SETTINGS_TILE, screenRecorder?.kind)
+        assertEquals("screen recorder", screenRecorder?.primaryArg)
+        assertEquals("on", screenRecorder?.secondaryArg)
+
+        val blueLightOff = JarvisSystemAssistant.parseCommand("can you turn off blue light tile")
+        assertEquals(SystemIntentKind.QUICK_SETTINGS_TILE, blueLightOff?.kind)
+        assertEquals("blue light", blueLightOff?.primaryArg)
+        assertEquals("off", blueLightOff?.secondaryArg)
+    }
 }
