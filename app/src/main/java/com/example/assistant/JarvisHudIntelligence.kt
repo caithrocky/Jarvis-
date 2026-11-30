@@ -360,7 +360,13 @@ object JarvisHudIntelligence {
      */
     fun summarizePromptAsHeadline(rawPrompt: String): String {
         val clean = rawPrompt.trim()
-            .replace(Regex("^(hey\\s+)?(zyrax|zyrex|zirax)[,\\s]*", RegexOption.IGNORE_CASE), "")
+            .replace(
+                Regex(
+                    "^(?:(?:hey|ok|okay|hi|hello|yo|wake\\s+up|arise|good\\s+morning|good\\s+afternoon|good\\s+evening|listen)\\s+)?(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zyraxs|zy|zee|rax|zax|zyx|raxxy|boss|chief|buddy|copilot)[,:!\\s]*",
+                    RegexOption.IGNORE_CASE
+                ),
+                ""
+            )
             .trim()
         if (clean.isBlank()) return ""
         val lower = clean.lowercase(Locale.US)

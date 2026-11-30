@@ -68,7 +68,7 @@ class JarvisApplication : Application() {
     private val appScope = CoroutineScope(
         SupervisorJob() +
             Dispatchers.IO +
-            AccessibilityDiagnostics.coroutineExceptionHandler("JarvisApplication")
+            AccessibilityDiagnostics.coroutineExceptionHandler("JarvisApplication", affectsAccessibilityHealth = false)
     )
     private var startedActivityCount = 0
 
@@ -95,7 +95,7 @@ class JarvisApplication : Application() {
                         }
                     }
                 }.onFailure { err ->
-                    AccessibilityDiagnostics.recordNonFatalError("packageWatcher[$action]", err, this@JarvisApplication)
+                    AccessibilityDiagnostics.recordNonFatalError("packageWatcher[$action]", err, this@JarvisApplication, affectsAccessibilityHealth = false)
                 }
             }
         }
@@ -109,7 +109,7 @@ class JarvisApplication : Application() {
             return
         }
         runCatching { JarvisNotificationHelper.ensureChannels(this) }
-            .onFailure { AccessibilityDiagnostics.recordNonFatalError("ensureChannels", it, this) }
+            .onFailure { AccessibilityDiagnostics.recordNonFatalError("ensureChannels", it, this, affectsAccessibilityHealth = false) }
 
         httpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -147,15 +147,15 @@ class JarvisApplication : Application() {
             localLfmEngine = localLfmEngine
         )
         runCatching { commandCoordinator.attachVoiceEngineCallbacks() }
-            .onFailure { AccessibilityDiagnostics.recordNonFatalError("attachVoiceCallbacks", it, this) }
+            .onFailure { AccessibilityDiagnostics.recordNonFatalError("attachVoiceCallbacks", it, this, affectsAccessibilityHealth = false) }
 
         registerPackageInstallWatcher()
 
         appScope.launch {
             runCatching { DeviceLearningEngine.scheduleDailyStudy(this@JarvisApplication) }
-                .onFailure { AccessibilityDiagnostics.recordNonFatalError("scheduleDailyStudy", it, this@JarvisApplication) }
+                .onFailure { AccessibilityDiagnostics.recordNonFatalError("scheduleDailyStudy", it, this@JarvisApplication, affectsAccessibilityHealth = false) }
             runCatching { deviceLearningEngine.studyIfDailyDue() }
-                .onFailure { AccessibilityDiagnostics.recordNonFatalError("studyIfDailyDue", it, this@JarvisApplication) }
+                .onFailure { AccessibilityDiagnostics.recordNonFatalError("studyIfDailyDue", it, this@JarvisApplication, affectsAccessibilityHealth = false) }
         }
 
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
@@ -196,7 +196,7 @@ class JarvisApplication : Application() {
                 registerReceiver(packageWatcherReceiver, filter)
             }
         }.onFailure { err ->
-            AccessibilityDiagnostics.recordNonFatalError("registerPackageInstallWatcher", err, this)
+            AccessibilityDiagnostics.recordNonFatalError("registerPackageInstallWatcher", err, this, affectsAccessibilityHealth = false)
         }
     }
 

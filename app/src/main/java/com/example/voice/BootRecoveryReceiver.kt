@@ -34,7 +34,7 @@ class BootRecoveryReceiver : BroadcastReceiver() {
 
         val pendingResult = goAsync()
         CoroutineScope(
-            Dispatchers.IO + AccessibilityDiagnostics.coroutineExceptionHandler("BootRecoveryReceiver")
+            Dispatchers.IO + AccessibilityDiagnostics.coroutineExceptionHandler("BootRecoveryReceiver", affectsAccessibilityHealth = false)
         ).launch {
             try {
                 val app = context.applicationContext as? JarvisApplication
@@ -57,7 +57,7 @@ class BootRecoveryReceiver : BroadcastReceiver() {
                 // Android 12+ (API 31+) restricts starting foreground services from background receivers/BOOT_COMPLETED
                 if (wakeEnabled && hasMic && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                     runCatching { JarvisVoiceService.start(context.applicationContext) }
-                        .onFailure { AccessibilityDiagnostics.recordNonFatalError("BootRecovery.startVoice", it) }
+                        .onFailure { AccessibilityDiagnostics.recordNonFatalError("BootRecovery.startVoice", it, context.applicationContext, affectsAccessibilityHealth = false) }
                 }
             } finally {
                 pendingResult.finish()

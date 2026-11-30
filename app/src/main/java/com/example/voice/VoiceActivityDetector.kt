@@ -35,20 +35,43 @@ data class WakeEvalResult(
  */
 object ContextualWakeDetector {
 
-    private val wakeNamePattern = "(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax)"
+    private val fullNameVariants = setOf(
+        "zyrax", "zyrex", "zirax", "zayrax", "zyrox", "cyrax", "xirax", "zairax", "zyraxs"
+    )
+    private val distinctiveNicknames = setOf("zy", "zee", "rax", "zax", "zyx", "raxxy")
+    private val guardedNicknames = setOf("z", "boss", "chief", "buddy", "copilot")
+    private val allNicknames = distinctiveNicknames + guardedNicknames
+
+    private val fullNamePattern = "(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zyraxs)"
+    private val allNamePattern =
+        "(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zyraxs|zy|zee|rax|zax|zyx|raxxy|z|boss|chief|buddy|copilot)"
+    private val wakeLeadPattern =
+        "(?:hey|ok|okay|hi|hello|yo|wake\\s+up|arise|good\\s+morning|good\\s+afternoon|good\\s+evening|listen|talk\\s+to\\s+me|come\\s+in|excuse\\s+me)"
 
     private val directGreetingRegex = Regex(
-        "^(?:.*\\b)?(hey|ok|okay|hi|hello|yo)\\s+$wakeNamePattern\\b[:,.!?\\s]*(.*)$",
+        "^(?:.*\\b)?($wakeLeadPattern)[,\\s]+$allNamePattern\\b[:,.!?\\s]*(.*)$",
         RegexOption.IGNORE_CASE
     )
 
-    private val leadNameDirectRegex = Regex(
-        "^$wakeNamePattern\\s*(?:,|\\.|:|\\s+)\\s*(.*)$",
+    private val leadFullNameDirectRegex = Regex(
+        "^$fullNamePattern\\s*(?:,|\\.|:|\\s+)\\s*(.*)$",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Nickname or alias at start with explicit imperative punctuation ("Zy, open WhatsApp", "Boss: lock screen")
+    private val leadPunctuatedNicknameRegex = Regex(
+        "^(?:zy|zee|rax|zax|zyx|raxxy|z|boss|chief|buddy|copilot)\\s*[,:]\\s*(.+)$",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Distinctive unpunctuated nickname followed directly by imperative words ("Rax lock screen", "Zy open clock")
+    private val leadDistinctiveNicknameRegex = Regex(
+        "^(?:zy|zee|rax|zax|zyx|raxxy)\\s+(.+)$",
         RegexOption.IGNORE_CASE
     )
 
     private val trailingDirectRegex = Regex(
-        "^(.+?),\\s*$wakeNamePattern[.!?]*$",
+        "^(.+?),\\s*(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zyraxs|zy|zee|rax|zax|zyx|raxxy|boss|chief|copilot)[.!?]*$",
         RegexOption.IGNORE_CASE
     )
 
@@ -72,13 +95,22 @@ object ContextualWakeDetector {
         "cancel that", "listen to me", "stop talking", "pause", "never mind"
     )
 
+    fun timeOfDayGreeting(hourOfDay: Int = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)): String {
+        return when (hourOfDay) {
+            in 5..11 -> "Good morning"
+            in 12..16 -> "Good afternoon"
+            in 17..20 -> "Good evening"
+            else -> "Good night"
+        }
+    }
+
     fun evaluate(rawText: String, inActiveConversation: Boolean = false): WakeEvalResult {
         val trimmed = rawText.trim()
         if (trimmed.isBlank()) return WakeEvalResult(WakeIntent.NONE, "")
         val lower = trimmed.lowercase(Locale.US)
 
-        val hasWakeName = Regex("\\b$wakeNamePattern\\b").containsMatchIn(lower)
-        if (!hasWakeName && !lower.contains("hey service")) {
+        val hasAnyKnownName = Regex("\\b$allNamePattern\\b").containsMatchIn(lower)
+        if (!hasAnyKnownName && !lower.contains("hey service")) {
             return WakeEvalResult(WakeIntent.NONE, "")
         }
 
@@ -88,25 +120,33 @@ object ContextualWakeDetector {
             return WakeEvalResult(WakeIntent.DIRECT_WAKE, remainder)
         }
 
-        // Explicit greeting summon ("Hey Zyrax...", "Okay Zyrax...", "Hi Zyrax...")
+        // Explicit wake lead + full name or nickname ("Hey Zyrax", "Good morning Rax", "Yo Zy", "Wake up Buddy")
         directGreetingRegex.find(trimmed)?.let { m ->
             val remainder = m.groupValues[2].trim()
             return WakeEvalResult(WakeIntent.DIRECT_WAKE, remainder)
         }
 
-        // Standalone "Zyrax"
+        // Standalone full name or standalone distinctive nickname ("Zyrax", "Zy", "Rax", "Zee", "Zax")
         val strippedName = lower.replace(Regex("[.!?,:]"), "").trim()
-        if (strippedName in setOf("zyrax", "zyrex", "zirax", "zayrax", "zyrox", "cyrax", "xirax", "zairax")) {
+        if (strippedName in fullNameVariants || strippedName in distinctiveNicknames) {
             return WakeEvalResult(WakeIntent.DIRECT_WAKE, "")
         }
 
-        // Casual third-person mention while idling (unless in active conversation already)
+        // Casual third-person mention while idling
         if (!inActiveConversation && casualThirdPersonLeads.any { lower.startsWith(it) || lower.contains(" $it ") }) {
             return WakeEvalResult(WakeIntent.CASUAL_MENTION, trimmed)
         }
 
-        // Direct address starting with "Zyrax, ..." or "Zyrax <imperative>"
-        leadNameDirectRegex.find(trimmed)?.let { m ->
+        // Explicit comma/colon imperative start with any nickname ("Zy, open WhatsApp", "Boss, lock screen", "Z, time")
+        leadPunctuatedNicknameRegex.find(trimmed)?.let { m ->
+            val remainder = m.groupValues[1].trim()
+            if (remainder.isNotBlank()) {
+                return WakeEvalResult(WakeIntent.DIRECT_WAKE, remainder)
+            }
+        }
+
+        // Direct address starting with full name ("Zyrax, open Instagram" or "Zyrax open Instagram")
+        leadFullNameDirectRegex.find(trimmed)?.let { m ->
             val remainder = m.groupValues[1].trim()
             val remLower = remainder.lowercase(Locale.US)
             val looksNarrative = !inActiveConversation && (
@@ -123,7 +163,23 @@ object ContextualWakeDetector {
             }
         }
 
-        // Polite suffix summon: "Open Instagram, Zyrax"
+        // Distinctive nickname at utterance start ("Rax open Clock", "Zee check battery")
+        leadDistinctiveNicknameRegex.find(trimmed)?.let { m ->
+            val remainder = m.groupValues[1].trim()
+            val remLower = remainder.lowercase(Locale.US)
+            val looksNarrative = !inActiveConversation && (
+                remLower.startsWith("was ") ||
+                    remLower.startsWith("is ") ||
+                    remLower.startsWith("did ")
+                )
+            return if (looksNarrative) {
+                WakeEvalResult(WakeIntent.CASUAL_MENTION, trimmed)
+            } else {
+                WakeEvalResult(WakeIntent.DIRECT_WAKE, remainder)
+            }
+        }
+
+        // Polite suffix summon: "Open Instagram, Zyrax" or "Open Clock, Rax"
         trailingDirectRegex.find(trimmed)?.let { m ->
             val prefix = m.groupValues[1].trim()
             if (prefix.isNotBlank() && !casualThirdPersonLeads.any { lower.contains(it) }) {
@@ -131,7 +187,13 @@ object ContextualWakeDetector {
             }
         }
 
-        // Any remaining embedded "zyrax" outside direct greetings defaults to casual mention in standby
+        // Guarded mid-sentence casual aliases ("my buddy came", "the boss told me", "give me a z") never false-wake
+        val hasFullName = Regex("\\b$fullNamePattern\\b").containsMatchIn(lower)
+        if (!hasFullName) {
+            return WakeEvalResult(WakeIntent.NONE, "")
+        }
+
+        // Any remaining embedded full-name mention defaults to casual mention in standby
         return WakeEvalResult(WakeIntent.CASUAL_MENTION, trimmed)
     }
 
@@ -139,11 +201,17 @@ object ContextualWakeDetector {
         val clean = rawText.lowercase(Locale.US)
             .replace(Regex("[.!?,]+$"), "")
             .trim()
-        return clean in bargeInPhrases ||
-            clean.startsWith("wait zyrax") ||
-            clean.startsWith("stop zyrax") ||
-            clean.startsWith("hold on zyrax") ||
-            clean == "cancel"
+        if (clean in bargeInPhrases || clean == "cancel") return true
+        return Regex("^(?:wait|stop|hold\\s+on|quiet|pause)\\s+$allNamePattern$").matches(clean)
+    }
+
+    fun stripWakePrefixForText(rawText: String): String {
+        val eval = evaluate(rawText, inActiveConversation = true)
+        return if (eval.intent == WakeIntent.DIRECT_WAKE && eval.remainder.isNotBlank()) {
+            eval.remainder
+        } else {
+            rawText.trim()
+        }
     }
 }
 

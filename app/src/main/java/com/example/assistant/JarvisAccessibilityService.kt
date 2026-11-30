@@ -19,7 +19,6 @@ import android.text.InputType
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
-import com.example.JarvisApplication
 import com.example.security.SecureCredentialStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -31,14 +30,40 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import java.text.Normalizer
 import java.util.Locale
 import kotlin.coroutines.resume
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
+internal object ScrollOrientationClassifier {
+    private val horizontalClassTokens = listOf(
+        "horizontalscrollview", "viewpager", "tablayout", "horizontallistview", "carousel"
+    )
+
+    fun isLikelyHorizontalClassName(classNameLower: String): Boolean =
+        horizontalClassTokens.any { classNameLower.contains(it) }
+
+    fun isLikelyHorizontalScrollable(
+        classNameLower: String,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        screenHeight: Int
+    ): Boolean {
+        if (isLikelyHorizontalClassName(classNameLower)) return true
+        val width = (right - left).coerceAtLeast(0)
+        val height = (bottom - top).coerceAtLeast(0)
+        if (width <= 0 || height <= 0 || screenHeight <= 0) return false
+        return width > height * 1.35f && height < screenHeight * 0.28f
+    }
+}
 
 internal object ScreenNodeMatcher {
     private val diacriticsRegex = Regex("\\p{InCombiningDiacriticalMarks}+")
@@ -269,6 +294,14 @@ class JarvisAccessibilityService : AccessibilityService() {
             instance = this
             _isConnected.value = true
 
+            // Load visual indicator preferences from :a11y-local SharedPreferences (safe across process isolation)
+            runCatching {
+                val prefs = appCtx.getSharedPreferences(PREFS_VISUAL_FEEDBACK, Context.MODE_PRIVATE)
+                desiredShowTap = prefs.getBoolean(KEY_SHOW_TAP, true)
+                desiredShowHighlight = prefs.getBoolean(KEY_SHOW_HIGHLIGHT, true)
+                desiredShowScroll = prefs.getBoolean(KEY_SHOW_SCROLL, true)
+            }
+
             runCatching {
                 overlayManager?.detach()
                 overlayManager = JarvisVisualOverlayManager(this).apply {
@@ -287,23 +320,6 @@ class JarvisAccessibilityService : AccessibilityService() {
 
             AccessibilityDiagnostics.onServiceConnected(appCtx, info)
             runHealthProbe()
-
-            // Load only visual indicator preferences cleanly; voice foreground service is managed separately
-            serviceScope.launch(Dispatchers.IO) {
-                runCatching {
-                    val app = applicationContext as? JarvisApplication ?: return@launch
-                    val settings = app.preferencesRepository.settingsFlow.first()
-                    withContext(Dispatchers.Main.immediate) {
-                        applyVisualFeedbackSettings(
-                            showTap = settings.showTapIndicator,
-                            showHighlight = settings.showHighlightIndicator,
-                            showScroll = settings.showScrollIndicator
-                        )
-                    }
-                }.onFailure { err ->
-                    AccessibilityDiagnostics.recordNonFatalError("loadVisualPrefs", err, appCtx)
-                }
-            }
         } catch (t: Throwable) {
             AccessibilityDiagnostics.markMalfunction(applicationContext ?: this, "onServiceConnected", t)
         }
@@ -374,6 +390,11 @@ class JarvisAccessibilityService : AccessibilityService() {
         return super.onUnbind(intent)
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Running inside :a11y keeps this service isolated when MainActivity task is swiped away.
+        runCatching { super.onTaskRemoved(rootIntent) }
+    }
+
     override fun onDestroy() {
         try {
             stopFreeRoamScroll()
@@ -434,6 +455,14 @@ class JarvisAccessibilityService : AccessibilityService() {
         desiredShowTap = showTap
         desiredShowHighlight = showHighlight
         desiredShowScroll = showScroll
+        val appCtx = applicationContext ?: this
+        runCatching {
+            appCtx.getSharedPreferences(PREFS_VISUAL_FEEDBACK, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_SHOW_TAP, showTap)
+                .putBoolean(KEY_SHOW_HIGHLIGHT, showHighlight)
+                .putBoolean(KEY_SHOW_SCROLL, showScroll)
+                .apply()
+        }
         runCatching {
             overlayManager?.apply {
                 showTapEnabled = showTap
@@ -444,7 +473,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                 }
             }
         }.onFailure { err ->
-            AccessibilityDiagnostics.recordNonFatalError("applyVisualFeedbackSettings", err, applicationContext ?: this)
+            AccessibilityDiagnostics.recordNonFatalError("applyVisualFeedbackSettings", err, appCtx)
         }
     }
 
@@ -1840,7 +1869,8 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     private fun findBestMatchingNode(
         targetText: String,
-        includeKeyboard: Boolean = true
+        includeKeyboard: Boolean = true,
+        allowPassiveFallback: Boolean = false
     ): Pair<AccessibilityNodeInfo, String>? {
         val roots = allInteractiveRoots(includeInputMethod = includeKeyboard, includeSystem = true)
         if (roots.isEmpty()) return null
@@ -1884,7 +1914,11 @@ class JarvisAccessibilityService : AccessibilityService() {
                 }
                 if (bestMatchScore != Int.MAX_VALUE) {
                     val hasClickable = safeIsClickable(node) || findClickableAncestorBounds(node, maxDepth = 6) != null
-                    val clickPenalty = if (hasClickable) 0 else 12
+                    val clickPenalty = when {
+                        hasClickable -> 0
+                        allowPassiveFallback -> 4
+                        else -> 12
+                    }
                     val totalScore = bestMatchScore + clickPenalty
                     // Confidence floor: reject weak non-clickable fuzzy hits rather than tapping a random element
                     if (totalScore <= 11) {
@@ -1947,14 +1981,144 @@ class JarvisAccessibilityService : AccessibilityService() {
     fun longPressNodeByText(targetText: String): ScreenActionResult {
         return runSafeAction("longPressNodeByText") {
             val clean = targetText.trim()
-            if (clean.isBlank()) return@runSafeAction ScreenActionResult(false, "Tell me what item to press and hold, Sir.")
-            val match = findBestMatchingNode(clean, includeKeyboard = false)
+            if (clean.isBlank()) return@runSafeAction ScreenActionResult(false, "Tell me what item or area to press and hold, Sir.")
+
+            // 1. Direct #index targeting (refresh rich map on demand)
+            val idxNum = Regex("^#?(\\d+)$").find(clean)?.groupValues?.get(1)?.toIntOrNull()
+            if (idxNum != null) {
+                if (lastIndexedNodes.isEmpty()) {
+                    readRichScreenMap(maxNodes = 96)
+                }
+                val indexed = lastIndexedNodes.firstOrNull { it.index == idxNum }
+                if (indexed != null && indexed.bounds.width() > 4 && indexed.bounds.height() > 4) {
+                    return@runSafeAction longPressBoundsCenter(indexed.bounds, indexed.label)
+                }
+            }
+
+            // 2. Semantic message / photo / last-item targeting (ideal for highlighting chat messages)
+            val qLower = clean.lowercase(Locale.US)
+            if (qLower in setOf(
+                    "message", "the message", "this message", "last message", "latest message",
+                    "recent message", "photo", "image", "picture"
+                )
+            ) {
+                findMessageOrMediaLongPressTarget(preferBottom = !qLower.contains("first"))?.let { (rect, lbl) ->
+                    return@runSafeAction longPressBoundsCenter(rect, lbl)
+                }
+            }
+
+            // 3. Explicit screen-part / region / coordinate targeting (e.g., center, top left, 40%, 60%)
+            resolveScreenPartRect(clean)?.let { (regionRect, regionLabel) ->
+                return@runSafeAction longPressBoundsCenter(regionRect, regionLabel)
+            }
+
+            // 4. Match text/content (including non-clickable message bubbles & passive cards)
+            val match = findBestMatchingNode(clean, includeKeyboard = false, allowPassiveFallback = true)
                 ?: return@runSafeAction ScreenActionResult(false, "I couldn't find \"$clean\" on this screen, Sir.")
-            val rect = findClickableAncestorBounds(match.first, maxDepth = 5) ?: safeBounds(match.first)
+            val node = match.first
+            val nodeRect = safeBounds(node)
+            val clickableRect = findClickableAncestorBounds(node, maxDepth = 4)
+            // Keep message-row bounds reasonable; avoid accidentally stretching to a huge full-screen wrapper
+            val dm = resources.displayMetrics
+            val rect = if (clickableRect != null && clickableRect.height() < dm.heightPixels * 0.45f) {
+                clickableRect
+            } else {
+                nodeRect
+            }
             if (rect.width() <= 4 || rect.height() <= 4) {
                 return@runSafeAction ScreenActionResult(false, "Bounds for \"$clean\" are unavailable, Sir.")
             }
-            longPressBoundsCenter(rect, match.second)
+            longPressBoundsCenter(rect, match.second, node)
+        }
+    }
+
+    suspend fun longPressNodeByTextSmart(targetText: String, allowAutoScroll: Boolean = true): ScreenActionResult {
+        val immediate = longPressNodeByText(targetText)
+        if (immediate.success || !allowAutoScroll) return immediate
+
+        val clean = targetText.trim()
+        if (clean.startsWith("#") || resolveScreenPartRect(clean) != null) return immediate
+        if (!hasScrollableContainer()) return immediate
+
+        val scroll1 = scrollScreen(forward = true)
+        if (scroll1.success) {
+            delay(340L)
+            val after1 = longPressNodeByText(clean)
+            if (after1.success) return after1
+        }
+        return immediate
+    }
+
+    private fun resolveScreenPartRect(spec: String): Pair<Rect, String>? {
+        val lower = spec.lowercase(Locale.US)
+            .replace("of the screen", "")
+            .replace("of screen", "")
+            .replace("on screen", "")
+            .replace("the screen", "center")
+            .replace("screen", "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val dm = resources.displayMetrics
+        val w = dm.widthPixels.coerceAtLeast(100)
+        val h = dm.heightPixels.coerceAtLeast(100)
+
+        fun boxAt(fx: Float, fy: Float, bw: Int = 96, bh: Int = 96): Rect {
+            val cx = (w * fx).toInt().coerceIn(bw / 2 + 8, w - bw / 2 - 8)
+            val cy = (h * fy).toInt().coerceIn(bh / 2 + 8, h - bh / 2 - 8)
+            return Rect(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)
+        }
+
+        // Percentage pair: "35%, 60%" or "35% 60%"
+        val pctMatch = Regex("^(\\d{1,3})\\s*%[,\\s]+(\\d{1,3})\\s*%$").find(lower)
+        if (pctMatch != null) {
+            val px = (pctMatch.groupValues[1].toFloat() / 100f).coerceIn(0.08f, 0.92f)
+            val py = (pctMatch.groupValues[2].toFloat() / 100f).coerceIn(0.08f, 0.92f)
+            return boxAt(px, py) to "screen (${pctMatch.groupValues[1]}%, ${pctMatch.groupValues[2]}%)"
+        }
+
+        val normRegion = lower
+            .replace("upper", "top")
+            .replace("lower", "bottom")
+            .replace("-", " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        return when (normRegion) {
+            "center", "middle", "here" -> boxAt(0.50f, 0.50f) to "screen center"
+            "top", "top center", "top middle" -> boxAt(0.50f, 0.22f) to "top area"
+            "bottom", "bottom center", "bottom middle" -> boxAt(0.50f, 0.80f) to "bottom area"
+            "left", "left side", "middle left" -> boxAt(0.20f, 0.50f) to "left side"
+            "right", "right side", "middle right" -> boxAt(0.80f, 0.50f) to "right side"
+            "top left", "top left corner" -> boxAt(0.22f, 0.22f) to "top-left area"
+            "top right", "top right corner" -> boxAt(0.78f, 0.22f) to "top-right area"
+            "bottom left", "bottom left corner" -> boxAt(0.22f, 0.78f) to "bottom-left area"
+            "bottom right", "bottom right corner" -> boxAt(0.78f, 0.78f) to "bottom-right area"
+            else -> null
+        }
+    }
+
+    private fun findMessageOrMediaLongPressTarget(preferBottom: Boolean = true): Pair<Rect, String>? {
+        val root = activeAppRootWindow() ?: return null
+        val dm = resources.displayMetrics
+        val minY = (dm.heightPixels * 0.14f).toInt()
+        val maxY = (dm.heightPixels * 0.86f).toInt()
+        val candidates = mutableListOf<Pair<Rect, String>>()
+        traverseNodes(root) { node ->
+            if (!safeIsVisible(node) || safeIsEditable(node)) return@traverseNodes
+            val rect = safeBounds(node)
+            if (rect.width() < 40 || rect.height() < 26) return@traverseNodes
+            if (rect.centerY() !in minY..maxY) return@traverseNodes
+            if (rect.height() > dm.heightPixels * 0.45f) return@traverseNodes
+            val rawText = if (safeIsPassword(node)) "" else safeText(node).ifBlank { safeContentDesc(node) }
+            if (rawText.isNotBlank() && !ScreenNodeMatcher.isPureBadgeOrTimestampNoise(rawText) && rawText.length >= 2) {
+                candidates.add(rect to rawText.take(36))
+            }
+        }
+        if (candidates.isEmpty()) return null
+        return if (preferBottom) {
+            candidates.maxByOrNull { it.first.centerY() }
+        } else {
+            candidates.minByOrNull { it.first.centerY() }
         }
     }
 
@@ -2076,29 +2240,47 @@ class JarvisAccessibilityService : AccessibilityService() {
                 )
             }
 
-            val scrollables = mutableListOf<AccessibilityNodeInfo>()
+            val dm = resources.displayMetrics
+            val screenH = dm.heightPixels.coerceAtLeast(100)
+            val verticalScrollables = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
             traverseNodes(root) { node ->
                 if (safeIsScrollable(node) && safeIsVisible(node)) {
-                    scrollables.add(node)
+                    val b = safeBounds(node)
+                    val cls = safeClassName(node).lowercase(Locale.US)
+                    if (!ScrollOrientationClassifier.isLikelyHorizontalScrollable(
+                            classNameLower = cls,
+                            left = b.left,
+                            top = b.top,
+                            right = b.right,
+                            bottom = b.bottom,
+                            screenHeight = screenH
+                        )
+                    ) {
+                        verticalScrollables.add(node to b)
+                    }
                 }
             }
+            // Prefer the largest vertical scrollable container rather than nested small headers/pickers
+            verticalScrollables.sortByDescending { (_, b) ->
+                b.height().toLong() * b.width().toLong()
+            }
+
             val action = if (forward) {
                 AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
             } else {
                 AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
             }
-            for (node in scrollables) {
+            for ((node, _) in verticalScrollables) {
                 if (safePerformAction(node, action)) {
                     AccessibilityDiagnostics.onWindowCheckResult(
                         applicationContext ?: this,
                         success = true,
-                        detail = "Semantic scroll succeeded"
+                        detail = "Vertical semantic scroll succeeded"
                     )
                     return@runSafeAction ScreenActionResult(true, "Scrolled ${if (forward) "down" else "up"}, Sir.")
                 }
             }
 
-            val dm = resources.displayMetrics
             val cx = dm.widthPixels / 2f
             val startY = if (forward) dm.heightPixels * 0.74f else dm.heightPixels * 0.28f
             val endY = if (forward) dm.heightPixels * 0.24f else dm.heightPixels * 0.76f
@@ -2380,19 +2562,26 @@ class JarvisAccessibilityService : AccessibilityService() {
                     Rect((screenW * 0.16f).toInt(), (screenH * 0.24f).toInt(), (screenW * 0.84f).toInt(), (screenH * 0.78f).toInt())
             }
 
-            // Try semantic container scroll first when direction is purely vertical and caller asked for a container action
+            // Try semantic container scroll first only when container orientation matches requested axis
             val containerNode = enclosingScrollNode
             if (containerNode != null && (dir == "up" || dir == "down")) {
-                val action = if (dir == "down") {
-                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                } else {
-                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                }
-                if (safePerformAction(containerNode, action)) {
-                    runCatching {
-                        overlayManager?.showHighlightBoxes(listOf(HighlightTarget(targetRect, label = "Scroll $dir")), 900L)
+                val b = safeBounds(containerNode)
+                val cls = safeClassName(containerNode).lowercase(Locale.US)
+                val isHoriz = ScrollOrientationClassifier.isLikelyHorizontalScrollable(
+                    cls, b.left, b.top, b.right, b.bottom, dm.heightPixels
+                )
+                if (!isHoriz) {
+                    val action = if (dir == "down") {
+                        AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                    } else {
+                        AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
                     }
-                    return@runSafeAction ScreenActionResult(true, "Scrolled $chosenLabel $dir, Sir.", targetRect)
+                    if (safePerformAction(containerNode, action)) {
+                        runCatching {
+                            overlayManager?.showHighlightBoxes(listOf(HighlightTarget(targetRect, label = "Scroll $dir")), 900L)
+                        }
+                        return@runSafeAction ScreenActionResult(true, "Scrolled $chosenLabel $dir, Sir.", targetRect)
+                    }
                 }
             }
 
@@ -2443,55 +2632,108 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Multi-touch pinch-to-zoom (2 simultaneous fingers moving apart or together).
+     * Calibrated multi-touch pinch-to-zoom (2 simultaneous fingers moving apart or together).
+     * Supports fine increments (e.g. 0.3f / 30%, 0.5f / 50%) up to multi-stroke large magnification (2.0f / 200%).
      */
     fun performPinchZoom(zoomIn: Boolean, intensity: Float = 1.0f): ScreenActionResult {
         return runSafeAction("performPinchZoom") {
-            val dm = resources.displayMetrics
-            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
-            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
-            val cx = w * 0.50f
-            val cy = h * 0.50f
-            val scale = intensity.coerceIn(0.6f, 1.4f)
-            val nearX = w * 0.08f
-            val nearY = h * 0.06f
-            val farX = (w * 0.30f * scale).coerceAtMost(w * 0.38f)
-            val farY = (h * 0.19f * scale).coerceAtMost(h * 0.28f)
-
-            val f1StartX = if (zoomIn) cx - nearX else cx - farX
-            val f1StartY = if (zoomIn) cy - nearY else cy - farY
-            val f1EndX = if (zoomIn) cx - farX else cx - nearX
-            val f1EndY = if (zoomIn) cy - farY else cy - nearY
-
-            val f2StartX = if (zoomIn) cx + nearX else cx + farX
-            val f2StartY = if (zoomIn) cy + nearY else cy + farY
-            val f2EndX = if (zoomIn) cx + farX else cx + nearX
-            val f2EndY = if (zoomIn) cy + farY else cy + nearY
-
-            runCatching {
-                overlayManager?.showMultiTouchRipples(
-                    listOf(f1StartX to f1StartY, f2StartX to f2StartY),
-                    if (zoomIn) "Pinch Out (Zoom In)" else "Pinch In (Zoom Out)"
-                )
+            val calibrated = intensity.coerceIn(0.25f, 2.5f)
+            val strokes = if (calibrated > 1.35f) 2 else 1
+            val perStrokeIntensity = if (strokes == 2) {
+                (calibrated / 2f).coerceIn(0.65f, 1.25f)
+            } else {
+                calibrated.coerceIn(0.25f, 1.35f)
             }
 
-            val p1 = Path().apply {
-                moveTo(f1StartX, f1StartY)
-                lineTo(f1EndX, f1EndY)
+            fun buildPinchGesture(): GestureDescription {
+                val dm = resources.displayMetrics
+                val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+                val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+                val cx = w * 0.50f
+                val cy = h * 0.50f
+                val nearX = w * 0.08f
+                val nearY = h * 0.06f
+                val spanX = (w * 0.24f * perStrokeIntensity).coerceIn(w * 0.05f, w * 0.34f)
+                val spanY = (h * 0.16f * perStrokeIntensity).coerceIn(h * 0.035f, h * 0.24f)
+                val farX = (nearX + spanX).coerceAtMost(w * 0.40f)
+                val farY = (nearY + spanY).coerceAtMost(h * 0.30f)
+
+                val f1StartX = if (zoomIn) cx - nearX else cx - farX
+                val f1StartY = if (zoomIn) cy - nearY else cy - farY
+                val f1EndX = if (zoomIn) cx - farX else cx - nearX
+                val f1EndY = if (zoomIn) cy - farY else cy - nearY
+
+                val f2StartX = if (zoomIn) cx + nearX else cx + farX
+                val f2StartY = if (zoomIn) cy + nearY else cy + farY
+                val f2EndX = if (zoomIn) cx + farX else cx + nearX
+                val f2EndY = if (zoomIn) cy + farY else cy + nearY
+
+                val pctDisplay = (calibrated * 100f).toInt()
+                runCatching {
+                    overlayManager?.showMultiTouchRipples(
+                        listOf(f1StartX to f1StartY, f2StartX to f2StartY),
+                        if (zoomIn) "Zoom In (~$pctDisplay%)" else "Zoom Out (~$pctDisplay%)"
+                    )
+                }
+
+                val durationMs = (250L + (perStrokeIntensity * 110L).toLong()).coerceIn(220L, 460L)
+                val p1 = Path().apply {
+                    moveTo(f1StartX, f1StartY)
+                    lineTo(f1EndX, f1EndY)
+                }
+                val p2 = Path().apply {
+                    moveTo(f2StartX, f2StartY)
+                    lineTo(f2EndX, f2EndY)
+                }
+                return GestureDescription.Builder()
+                    .addStroke(GestureDescription.StrokeDescription(p1, 0L, durationMs))
+                    .addStroke(GestureDescription.StrokeDescription(p2, 0L, durationMs))
+                    .build()
             }
-            val p2 = Path().apply {
-                moveTo(f2StartX, f2StartY)
-                lineTo(f2EndX, f2EndY)
+
+            val pctLabel = (calibrated * 100f).toInt()
+            val actionName = if (zoomIn) "pinch_zoom_in" else "pinch_zoom_out"
+            val appCtx = applicationContext ?: this
+            val firstGesture = buildPinchGesture()
+            val ok = if (strokes == 2) {
+                runCatching {
+                    dispatchGesture(
+                        firstGesture,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                AccessibilityDiagnostics.onGestureResult(appCtx, actionName, accepted = true, completed = true)
+                                serviceScope.launch {
+                                    delay(90L)
+                                    safeDispatchGesture(buildPinchGesture(), "${actionName}_step2")
+                                }
+                            }
+
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                AccessibilityDiagnostics.onGestureResult(
+                                    appCtx,
+                                    actionName,
+                                    accepted = true,
+                                    completed = false,
+                                    reason = "cancelled by system"
+                                )
+                            }
+                        },
+                        null
+                    )
+                }.getOrDefault(false)
+            } else {
+                safeDispatchGesture(firstGesture, actionName)
             }
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(p1, 0L, 380L))
-                .addStroke(GestureDescription.StrokeDescription(p2, 0L, 380L))
-                .build()
-            val ok = safeDispatchGesture(gesture, if (zoomIn) "pinch_zoom_in" else "pinch_zoom_out")
+
             ScreenActionResult(
                 ok,
                 if (ok) {
-                    if (zoomIn) "Zoomed in with multi-touch spread, Sir." else "Zoomed out with multi-touch pinch, Sir."
+                    val dirWord = if (zoomIn) "in" else "out"
+                    if (pctLabel != 100) {
+                        "Zoomed $dirWord about $pctLabel%, Sir."
+                    } else {
+                        "Zoomed $dirWord with multi-touch ${if (zoomIn) "spread" else "pinch"}, Sir."
+                    }
                 } else {
                     "Android could not dispatch the multi-touch zoom gesture here, Sir."
                 }
@@ -2571,6 +2813,706 @@ class JarvisAccessibilityService : AccessibilityService() {
                 ok,
                 if (ok) "Performed $count-finger multi-touch tap, Sir." else "Multi-finger tap failed on this screen, Sir."
             )
+        }
+    }
+
+    private fun resolveAnyTargetRect(spec: String): Pair<Rect, String>? {
+        val clean = spec.trim()
+        if (clean.isBlank()) return null
+
+        val idxNum = Regex("^#?(\\d+)$").find(clean)?.groupValues?.get(1)?.toIntOrNull()
+        if (idxNum != null) {
+            if (lastIndexedNodes.isEmpty()) readRichScreenMap(maxNodes = 96)
+            val indexed = lastIndexedNodes.firstOrNull { it.index == idxNum }
+            if (indexed != null && indexed.bounds.width() > 4 && indexed.bounds.height() > 4) {
+                return indexed.bounds to indexed.label.ifBlank { "#$idxNum" }
+            }
+        }
+
+        resolveScreenPartRect(clean)?.let { return it }
+
+        val match = findBestMatchingNode(clean, includeKeyboard = false, allowPassiveFallback = true)
+        if (match != null) {
+            val rect = findClickableAncestorBounds(match.first, maxDepth = 4)?.takeIf {
+                it.height() < resources.displayMetrics.heightPixels * 0.45f
+            } ?: safeBounds(match.first)
+            if (rect.width() > 4 && rect.height() > 4) {
+                return rect to match.second
+            }
+        }
+        return null
+    }
+
+    /**
+     * Triple-tap gesture on a named element, #index, or screen region (e.g., paragraph selection or Magnification).
+     */
+    fun tripleTapNodeOrRegion(targetSpec: String): ScreenActionResult {
+        return runSafeAction("tripleTapNodeOrRegion") {
+            val clean = targetSpec.trim()
+            val dm = resources.displayMetrics
+            val defaultRect = Rect(
+                (dm.widthPixels * 0.45f).toInt(),
+                (dm.heightPixels * 0.45f).toInt(),
+                (dm.widthPixels * 0.55f).toInt(),
+                (dm.heightPixels * 0.55f).toInt()
+            )
+            val resolved = if (clean.isBlank() || clean.equals("screen", ignoreCase = true)) {
+                defaultRect to "screen center"
+            } else {
+                resolveAnyTargetRect(clean)
+                    ?: return@runSafeAction ScreenActionResult(false, "I couldn't find \"$clean\" to triple-tap, Sir.")
+            }
+            val (rect, label) = resolved
+            val cx = rect.centerX().toFloat().coerceAtLeast(1f)
+            val cy = rect.centerY().toFloat().coerceAtLeast(1f)
+            runCatching { overlayManager?.showTapRipple(cx, cy, "Triple-Tap $label") }
+            val builder = GestureDescription.Builder()
+            repeat(3) { i ->
+                val p = Path().apply { moveTo(cx + i * 1.5f, cy + i * 1.5f) }
+                builder.addStroke(GestureDescription.StrokeDescription(p, i * 105L, 42L))
+            }
+            val ok = safeDispatchGesture(builder.build(), "triple_tap")
+            ScreenActionResult(
+                ok,
+                if (ok) "Triple-tapped $label, Sir." else "Triple-tap failed on this screen, Sir.",
+                rect
+            )
+        }
+    }
+
+    /**
+     * High-velocity ballistic flick / fling gesture (full screen or inside a partial region/container).
+     */
+    fun performFlingGesture(direction: String, regionSpec: String = ""): ScreenActionResult {
+        return runSafeAction("performFlingGesture") {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val dir = direction.lowercase(Locale.US).trim()
+            val regionRect = if (regionSpec.isNotBlank()) resolveAnyTargetRect(regionSpec)?.first else null
+            val bounds = regionRect ?: Rect((w * 0.12f).toInt(), (h * 0.16f).toInt(), (w * 0.88f).toInt(), (h * 0.84f).toInt())
+
+            val cx = bounds.centerX().toFloat().coerceIn(w * 0.14f, w * 0.86f)
+            val cy = bounds.centerY().toFloat().coerceIn(h * 0.18f, h * 0.82f)
+            val spanX = (bounds.width() * 0.38f).coerceIn(w * 0.18f, w * 0.36f)
+            val spanY = (bounds.height() * 0.38f).coerceIn(h * 0.16f, h * 0.33f)
+
+            val startX: Float
+            val startY: Float
+            val endX: Float
+            val endY: Float
+            val oDir: ScrollOverlayDirection
+            when (dir) {
+                "up" -> {
+                    startX = cx
+                    startY = (cy - spanY).coerceAtLeast(h * 0.16f)
+                    endX = cx
+                    endY = (cy + spanY).coerceAtMost(h * 0.86f)
+                    oDir = ScrollOverlayDirection.UP
+                }
+                "left" -> {
+                    startX = (cx - spanX).coerceAtLeast(w * 0.14f)
+                    startY = cy
+                    endX = (cx + spanX).coerceAtMost(w * 0.86f)
+                    endY = cy
+                    oDir = ScrollOverlayDirection.LEFT
+                }
+                "right" -> {
+                    startX = (cx + spanX).coerceAtMost(w * 0.86f)
+                    startY = cy
+                    endX = (cx - spanX).coerceAtLeast(w * 0.14f)
+                    endY = cy
+                    oDir = ScrollOverlayDirection.RIGHT
+                }
+                else -> {
+                    startX = cx
+                    startY = (cy + spanY).coerceAtMost(h * 0.86f)
+                    endX = cx
+                    endY = (cy - spanY).coerceAtLeast(h * 0.16f)
+                    oDir = ScrollOverlayDirection.DOWN
+                }
+            }
+
+            runCatching { overlayManager?.showScrollChevron(oDir) }
+            val path = Path().apply { moveTo(startX, startY); lineTo(endX, endY) }
+            val ok = safeDispatchGesture(
+                GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, 105L)).build(),
+                "fling_$dir"
+            )
+            ScreenActionResult(
+                ok,
+                if (ok) "Flicked $dir quickly${if (regionSpec.isNotBlank()) " in $regionSpec" else ""}, Sir." else "Could not fling $dir here, Sir."
+            )
+        }
+    }
+
+    /**
+     * Drag-and-drop from source label/#index/region to destination label/#index/region.
+     */
+    fun performDragDrop(fromSpec: String, toSpec: String): ScreenActionResult {
+        return runSafeAction("performDragDrop") {
+            val fromRes = resolveAnyTargetRect(fromSpec)
+                ?: return@runSafeAction ScreenActionResult(false, "I couldn't find drag source \"$fromSpec\", Sir.")
+            val toRes = resolveAnyTargetRect(toSpec)
+                ?: return@runSafeAction ScreenActionResult(false, "I couldn't find drop destination \"$toSpec\", Sir.")
+
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val fx = fromRes.first.centerX().toFloat().coerceIn(w * 0.05f, w * 0.95f)
+            val fy = fromRes.first.centerY().toFloat().coerceIn(h * 0.08f, h * 0.94f)
+            val tx = toRes.first.centerX().toFloat().coerceIn(w * 0.05f, w * 0.95f)
+            val ty = toRes.first.centerY().toFloat().coerceIn(h * 0.08f, h * 0.94f)
+
+            runCatching {
+                overlayManager?.showMultiTouchRipples(listOf(fx to fy, tx to ty), "Drag -> Drop")
+            }
+            val path = Path().apply {
+                moveTo(fx, fy)
+                lineTo(tx, ty)
+            }
+            val ok = safeDispatchGesture(
+                GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, 680L)).build(),
+                "drag_drop"
+            )
+            ScreenActionResult(
+                ok,
+                if (ok) "Dragged ${fromRes.second} to ${toRes.second}, Sir." else "Could not drag ${fromRes.second} here, Sir.",
+                toRes.first
+            )
+        }
+    }
+
+    /**
+     * Pull-to-refresh gesture safely below the status bar so Android notification shade is never pulled down.
+     */
+    fun performPullToRefresh(): ScreenActionResult {
+        return runSafeAction("performPullToRefresh") {
+            val dm = resources.displayMetrics
+            val cx = dm.widthPixels * 0.50f
+            val startY = dm.heightPixels * 0.25f
+            val endY = dm.heightPixels * 0.68f
+            runCatching { overlayManager?.showScrollChevron(ScrollOverlayDirection.UP) }
+            val path = Path().apply {
+                moveTo(cx, startY)
+                lineTo(cx, endY)
+            }
+            val ok = safeDispatchGesture(
+                GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, 380L)).build(),
+                "pull_to_refresh"
+            )
+            ScreenActionResult(
+                ok,
+                if (ok) "Pulled down to refresh, Sir." else "Could not pull to refresh on this screen, Sir."
+            )
+        }
+    }
+
+    /**
+     * Slider / SeekBar scrub to exact percentage (0-100%) or relative direction (left/right/up/down).
+     */
+    fun performSliderScrub(targetSpec: String, percentOrDir: String): ScreenActionResult {
+        return runSafeAction("performSliderScrub") {
+            val root = activeAppRootWindow()
+            val candidates = mutableListOf<Pair<AccessibilityNodeInfo, String>>()
+            val want = targetSpec.lowercase(Locale.US).trim()
+            if (root != null) {
+                traverseNodes(root) { node ->
+                    if (!safeIsVisible(node)) return@traverseNodes
+                    val cls = safeClassName(node).lowercase(Locale.US)
+                    val hasRange = runCatching { node.rangeInfo != null }.getOrDefault(false)
+                    if (cls.contains("seekbar") || cls.contains("slider") || hasRange) {
+                        candidates.add(node to nodeSignature(node))
+                    }
+                }
+            }
+            val chosen = when {
+                want.isNotBlank() -> candidates.firstOrNull { (_, sig) -> sig.contains(want) }?.first ?: candidates.firstOrNull()?.first
+                else -> candidates.firstOrNull()?.first
+            } ?: return@runSafeAction ScreenActionResult(
+                false,
+                "I couldn't find a slider or seekbar${if (targetSpec.isNotBlank()) " for \"$targetSpec\"" else ""} on screen, Sir."
+            )
+
+            val rawArg = percentOrDir.lowercase(Locale.US).trim().removeSuffix("%").trim()
+            val explicitPct = rawArg.toFloatOrNull()?.let { (it / 100f).coerceIn(0f, 1f) }
+            val range = runCatching { chosen.rangeInfo }.getOrNull()
+            val rect = safeBounds(chosen)
+
+            val targetFraction = when {
+                explicitPct != null -> explicitPct
+                range != null && range.max > range.min -> {
+                    val curFrac = ((range.current - range.min) / (range.max - range.min)).coerceIn(0f, 1f)
+                    if (rawArg in setOf("up", "right", "increase", "forward", "higher")) {
+                        (curFrac + 0.20f).coerceIn(0f, 1f)
+                    } else {
+                        (curFrac - 0.20f).coerceIn(0f, 1f)
+                    }
+                }
+                rawArg in setOf("up", "right", "increase", "forward", "higher") -> 0.78f
+                rawArg in setOf("down", "left", "decrease", "back", "lower") -> 0.22f
+                else -> 0.50f
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && range != null && range.max > range.min) {
+                val targetValue = range.min + (range.max - range.min) * targetFraction
+                val args = Bundle().apply {
+                    putFloat(
+                        AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE,
+                        targetValue
+                    )
+                }
+                if (safePerformAction(chosen, AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, args)) {
+                    val pct = (targetFraction * 100f).toInt()
+                    runCatching {
+                        overlayManager?.showHighlightBoxes(listOf(HighlightTarget(rect, label = "$pct%")), 1400L)
+                    }
+                    return@runSafeAction ScreenActionResult(true, "Set slider to $pct%, Sir.", rect)
+                }
+            }
+
+            if (rect.width() <= 16 || rect.height() <= 6) {
+                return@runSafeAction ScreenActionResult(false, "Slider bounds were unavailable, Sir.")
+            }
+            val pad = (rect.width() * 0.04f).coerceAtLeast(8f)
+            val usableW = (rect.width() - pad * 2).coerceAtLeast(16f)
+            val startX = (rect.left + pad + usableW * 0.5f)
+            val endX = (rect.left + pad + usableW * targetFraction).coerceIn(rect.left + 4f, rect.right - 4f)
+            val cy = rect.centerY().toFloat()
+            val pct = (targetFraction * 100f).toInt()
+
+            runCatching { overlayManager?.showTapRipple(endX, cy, "$pct%") }
+            val path = Path().apply {
+                moveTo(startX, cy)
+                lineTo(endX, cy)
+            }
+            val ok = safeDispatchGesture(
+                GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, 280L)).build(),
+                "slider_scrub"
+            )
+            ScreenActionResult(
+                ok,
+                if (ok) "Adjusted slider to ~$pct%, Sir." else "Could not move slider on this screen, Sir.",
+                rect
+            )
+        }
+    }
+
+    /**
+     * Two-finger rotational arc gesture around screen center (clockwise or counter-clockwise).
+     */
+    fun performTwoFingerRotate(clockwise: Boolean = true, angleDegrees: Float = 90f): ScreenActionResult {
+        return runSafeAction("performTwoFingerRotate") {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val cx = w * 0.50f
+            val cy = h * 0.50f
+            val radius = (minOf(w, h) * 0.24f).coerceAtLeast(72f)
+            val sweepRad = (angleDegrees.coerceIn(30f, 180f) * PI / 180.0) * if (clockwise) 1.0 else -1.0
+            val steps = 14
+
+            val p1 = Path()
+            val p2 = Path()
+            for (i in 0..steps) {
+                val theta1 = -PI / 2.0 + sweepRad * (i.toDouble() / steps)
+                val theta2 = theta1 + PI
+                val x1 = (cx + radius * cos(theta1)).toFloat().coerceIn(w * 0.08f, w * 0.92f)
+                val y1 = (cy + radius * sin(theta1)).toFloat().coerceIn(h * 0.12f, h * 0.88f)
+                val x2 = (cx + radius * cos(theta2)).toFloat().coerceIn(w * 0.08f, w * 0.92f)
+                val y2 = (cy + radius * sin(theta2)).toFloat().coerceIn(h * 0.12f, h * 0.88f)
+                if (i == 0) {
+                    p1.moveTo(x1, y1)
+                    p2.moveTo(x2, y2)
+                    runCatching {
+                        overlayManager?.showMultiTouchRipples(
+                            listOf(x1 to y1, x2 to y2),
+                            if (clockwise) "Rotate CW" else "Rotate CCW"
+                        )
+                    }
+                } else {
+                    p1.lineTo(x1, y1)
+                    p2.lineTo(x2, y2)
+                }
+            }
+
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p1, 0L, 460L))
+                .addStroke(GestureDescription.StrokeDescription(p2, 0L, 460L))
+                .build()
+            val ok = safeDispatchGesture(gesture, if (clockwise) "rotate_cw" else "rotate_ccw")
+            ScreenActionResult(
+                ok,
+                if (ok) "Rotated two fingers ${if (clockwise) "clockwise" else "counter-clockwise"}, Sir." else "Could not perform rotation gesture, Sir."
+            )
+        }
+    }
+
+    /**
+     * Three-finger simultaneous parallel swipe gesture.
+     */
+    fun performThreeFingerSwipe(direction: String): ScreenActionResult {
+        return runSafeAction("performThreeFingerSwipe") {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val cx = w * 0.50f
+            val cy = h * 0.50f
+            val spacing = 75f
+            val dir = direction.lowercase(Locale.US).trim()
+            val horizontal = dir == "left" || dir == "right"
+
+            val builder = GestureDescription.Builder()
+            val starts = mutableListOf<Pair<Float, Float>>()
+            for (idx in -1..1) {
+                val offset = idx * spacing
+                val (sx, sy, ex, ey) = when (dir) {
+                    "up" -> listOf(cx + offset, cy - h * 0.18f, cx + offset, cy + h * 0.20f)
+                    "left" -> listOf(cx - w * 0.24f, cy + offset, cx + w * 0.24f, cy + offset)
+                    "right" -> listOf(cx + w * 0.24f, cy + offset, cx - w * 0.24f, cy + offset)
+                    else -> listOf(cx + offset, cy + h * 0.20f, cx + offset, cy - h * 0.18f)
+                }
+                starts.add(sx to sy)
+                val p = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+                builder.addStroke(GestureDescription.StrokeDescription(p, 0L, 280L))
+            }
+            runCatching { overlayManager?.showMultiTouchRipples(starts, "3-Finger Swipe $dir") }
+            val ok = safeDispatchGesture(builder.build(), "three_finger_swipe_$dir")
+            ScreenActionResult(
+                ok,
+                if (ok) "Performed three-finger $dir swipe${if (horizontal) "" else ""}, Sir." else "Three-finger swipe failed, Sir."
+            )
+        }
+    }
+
+    /**
+     * Four-finger simultaneous spread or pinch gesture (overview / desktop / multi-window trigger).
+     */
+    fun performFourFingerPinch(spread: Boolean): ScreenActionResult {
+        return runSafeAction("performFourFingerPinch") {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val cx = w * 0.50f
+            val cy = h * 0.50f
+            val corners = listOf(-1f to -1f, 1f to -1f, -1f to 1f, 1f to 1f)
+            val nearX = w * 0.08f
+            val nearY = h * 0.07f
+            val farX = w * 0.30f
+            val farY = h * 0.22f
+
+            val builder = GestureDescription.Builder()
+            val starts = mutableListOf<Pair<Float, Float>>()
+            for ((dx, dy) in corners) {
+                val sx = if (spread) cx + dx * nearX else cx + dx * farX
+                val sy = if (spread) cy + dy * nearY else cy + dy * farY
+                val ex = if (spread) cx + dx * farX else cx + dx * nearX
+                val ey = if (spread) cy + dy * farY else cy + dy * nearY
+                starts.add(sx to sy)
+                val p = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+                builder.addStroke(GestureDescription.StrokeDescription(p, 0L, 320L))
+            }
+            runCatching { overlayManager?.showMultiTouchRipples(starts, if (spread) "4-Finger Spread" else "4-Finger Pinch") }
+            val ok = safeDispatchGesture(builder.build(), if (spread) "four_finger_spread" else "four_finger_pinch")
+            ScreenActionResult(
+                ok,
+                if (ok) "Performed four-finger ${if (spread) "spread" else "pinch"}, Sir." else "Four-finger gesture failed, Sir."
+            )
+        }
+    }
+
+    /**
+     * Edge swipe gesture starting from a screen border (left, right, top_left, top_right, bottom).
+     */
+    fun performEdgeSwipe(edge: String): ScreenActionResult {
+        return runSafeAction("performEdgeSwipe") {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val norm = edge.lowercase(Locale.US).trim().replace('-', '_').replace(' ', '_')
+            val (sx, sy, ex, ey) = when (norm) {
+                "right" -> listOf(w * 0.97f, h * 0.50f, w * 0.52f, h * 0.50f)
+                "top_left", "top_left_corner" -> listOf(w * 0.22f, h * 0.02f, w * 0.22f, h * 0.36f)
+                "top_right", "top_right_corner", "top" -> listOf(w * 0.78f, h * 0.02f, w * 0.78f, h * 0.36f)
+                "bottom" -> listOf(w * 0.50f, h * 0.96f, w * 0.50f, h * 0.60f)
+                else -> listOf(w * 0.03f, h * 0.50f, w * 0.48f, h * 0.50f)
+            }
+            runCatching { overlayManager?.showTapRipple(sx, sy, "Edge Swipe $norm") }
+            val path = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+            val ok = safeDispatchGesture(
+                GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, 260L)).build(),
+                "edge_swipe_$norm"
+            )
+            ScreenActionResult(
+                ok,
+                if (ok) "Swiped from the ${norm.replace('_', ' ')} edge, Sir." else "Edge swipe failed, Sir."
+            )
+        }
+    }
+
+    /**
+     * Hold-and-drag sweep: presses and holds first (520ms) then continuously drags without lifting
+     * (enables one-finger map zoom, continuous handle drag selection, and item reorder).
+     */
+    suspend fun performHoldAndDragSweep(targetSpec: String, direction: String = "down"): ScreenActionResult {
+        return try {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val anchor = if (targetSpec.isNotBlank()) resolveAnyTargetRect(targetSpec)?.first else null
+            val sx = (anchor?.centerX()?.toFloat() ?: w * 0.50f).coerceIn(w * 0.10f, w * 0.90f)
+            val sy = (anchor?.centerY()?.toFloat() ?: h * 0.50f).coerceIn(h * 0.14f, h * 0.86f)
+            val dir = direction.lowercase(Locale.US).trim()
+            val (ex, ey) = when (dir) {
+                "up" -> sx to (sy - h * 0.24f).coerceAtLeast(h * 0.12f)
+                "left" -> (sx - w * 0.28f).coerceAtLeast(w * 0.08f) to sy
+                "right" -> (sx + w * 0.28f).coerceAtMost(w * 0.92f) to sy
+                else -> sx to (sy + h * 0.24f).coerceAtMost(h * 0.88f)
+            }
+
+            runCatching { overlayManager?.showTapRipple(sx, sy, "Hold & Drag $dir") }
+
+            val holdPath = Path().apply { moveTo(sx, sy) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val holdStroke = GestureDescription.StrokeDescription(holdPath, 0L, 520L, true)
+                val firstOk = dispatchGestureSuspend(holdStroke, "hold_and_drag_hold")
+                if (!firstOk) {
+                    return ScreenActionResult(false, "Hold-and-drag gesture was interrupted, Sir.")
+                }
+                val dragPath = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+                val continueStroke = holdStroke.continueStroke(dragPath, 0L, 380L, false)
+                val dragOk = dispatchGestureSuspend(continueStroke, "hold_and_drag_sweep")
+                ScreenActionResult(
+                    dragOk,
+                    if (dragOk) "Pressed, held, and dragged $dir, Sir." else "Could not finish hold-and-drag sweep, Sir.",
+                    anchor
+                )
+            } else {
+                val combined = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+                val ok = dispatchGestureSuspend(
+                    GestureDescription.StrokeDescription(combined, 0L, 760L),
+                    "hold_and_drag_fallback"
+                )
+                ScreenActionResult(
+                    ok,
+                    if (ok) "Held and dragged $dir, Sir." else "Could not perform hold-and-drag gesture, Sir.",
+                    anchor
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AccessibilityDiagnostics.recordNonFatalError("performHoldAndDragSweep", t, applicationContext ?: this)
+            ScreenActionResult(false, "Hold-and-drag gesture failed cleanly, Sir.")
+        }
+    }
+
+    /**
+     * Curved and geometric single-stroke path gestures (circle CW/CCW, upward/downward arc, zigzag, checkmark, L-swipe)
+     * either full-screen or confined inside a named/indexed region.
+     */
+    fun performShapeGesture(shapeName: String, regionSpec: String = ""): ScreenActionResult {
+        return runSafeAction("performShapeGesture") {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val regionRect = if (regionSpec.isNotBlank()) resolveAnyTargetRect(regionSpec)?.first else null
+            val box = regionRect ?: Rect((w * 0.20f).toInt(), (h * 0.25f).toInt(), (w * 0.80f).toInt(), (h * 0.75f).toInt())
+            val cx = box.centerX().toFloat()
+            val cy = box.centerY().toFloat()
+            val rx = (box.width() * 0.36f).coerceIn(48f, w * 0.34f)
+            val ry = (box.height() * 0.34f).coerceIn(48f, h * 0.24f)
+
+            val shape = shapeName.lowercase(Locale.US).trim().replace('-', '_').replace(' ', '_')
+            val path = Path()
+            val label: String
+            when (shape) {
+                "circle_ccw", "counter_clockwise_circle" -> {
+                    label = "Counter-Clockwise Circle"
+                    val steps = 20
+                    for (i in 0..steps) {
+                        val a = -PI / 2.0 - 2.0 * PI * (i.toDouble() / steps)
+                        val px = cx + (rx * cos(a)).toFloat()
+                        val py = cy + (ry * sin(a)).toFloat()
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                }
+                "circle", "circle_cw", "clockwise_circle" -> {
+                    label = "Clockwise Circle"
+                    val steps = 20
+                    for (i in 0..steps) {
+                        val a = -PI / 2.0 + 2.0 * PI * (i.toDouble() / steps)
+                        val px = cx + (rx * cos(a)).toFloat()
+                        val py = cy + (ry * sin(a)).toFloat()
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                }
+                "arc_up", "smile_arc" -> {
+                    label = "Upward Arc"
+                    val steps = 14
+                    for (i in 0..steps) {
+                        val t = i.toFloat() / steps
+                        val px = (cx - rx) + 2f * rx * t
+                        val py = cy + ry * 0.5f * (1f - (2f * t - 1f) * (2f * t - 1f))
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                }
+                "arc_down", "rainbow_arc" -> {
+                    label = "Downward Arc"
+                    val steps = 14
+                    for (i in 0..steps) {
+                        val t = i.toFloat() / steps
+                        val px = (cx - rx) + 2f * rx * t
+                        val py = cy - ry * 0.5f * (1f - (2f * t - 1f) * (2f * t - 1f))
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                }
+                "zigzag", "wave" -> {
+                    label = "Zigzag"
+                    path.moveTo(cx - rx, cy - ry * 0.6f)
+                    path.lineTo(cx + rx * 0.4f, cy - ry * 0.1f)
+                    path.lineTo(cx - rx * 0.4f, cy + ry * 0.3f)
+                    path.lineTo(cx + rx, cy + ry * 0.7f)
+                }
+                "checkmark", "check" -> {
+                    label = "Checkmark"
+                    path.moveTo(cx - rx * 0.7f, cy)
+                    path.lineTo(cx - rx * 0.15f, cy + ry * 0.55f)
+                    path.lineTo(cx + rx * 0.8f, cy - ry * 0.65f)
+                }
+                else -> {
+                    label = "L-Swipe"
+                    path.moveTo(cx - rx * 0.4f, cy - ry * 0.7f)
+                    path.lineTo(cx - rx * 0.4f, cy + ry * 0.6f)
+                    path.lineTo(cx + rx * 0.7f, cy + ry * 0.6f)
+                }
+            }
+
+            runCatching { overlayManager?.showTapRipple(cx, cy, label) }
+            val ok = safeDispatchGesture(
+                GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, 480L)).build(),
+                "shape_$shape"
+            )
+            ScreenActionResult(
+                ok,
+                if (ok) "Executed $label gesture${if (regionSpec.isNotBlank()) " in $regionSpec" else ""}, Sir." else "Could not perform $label gesture, Sir."
+            )
+        }
+    }
+
+    /**
+     * Opens Android Quick Settings, flips across QS pages if needed, and taps or long-presses
+     * any Quick Settings tile (Wi-Fi, Bluetooth, Flashlight, Mobile Data, Hotspot, DND, Auto-Rotate, Battery Saver, Dark Theme, etc.).
+     */
+    suspend fun toggleQuickSettingsTile(
+        keywords: List<String>,
+        desiredOn: Boolean? = null,
+        longPress: Boolean = false
+    ): ScreenActionResult {
+        return try {
+            val cleanKeywords = keywords.map { it.lowercase(Locale.US).trim() }.filter { it.isNotBlank() }
+            if (cleanKeywords.isEmpty()) {
+                return ScreenActionResult(false, "Tell me which Quick Settings tile to toggle, Sir.")
+            }
+            val tileLabel = cleanKeywords.first().replaceFirstChar { it.uppercase() }
+
+            val opened = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+            if (!opened) {
+                return ScreenActionResult(false, "Android blocked opening Quick Settings right now, Sir.")
+            }
+            delay(580L)
+
+            suspend fun findTileInSystemUi(): AccessibilityNodeInfo? {
+                val roots = allInteractiveRoots(includeInputMethod = false, includeSystem = true)
+                for (root in roots) {
+                    var bestNode: AccessibilityNodeInfo? = null
+                    traverseNodes(root) { node ->
+                        if (bestNode != null || !safeIsVisible(node)) return@traverseNodes
+                        val pkg = safePackageName(node).lowercase(Locale.US)
+                        if (pkg.isNotBlank() && !pkg.contains("systemui") && !pkg.contains("android")) return@traverseNodes
+                        val text = safeText(node).lowercase(Locale.US)
+                        val desc = safeContentDesc(node).lowercase(Locale.US)
+                        val res = safeResName(node).lowercase(Locale.US)
+                        val combined = "$text $desc $res"
+                        val matched = cleanKeywords.any { kw -> combined.contains(kw) }
+                        if (matched && (safeIsClickable(node) || safeIsCheckable(node) || findClickableAncestorBounds(node, 4) != null)) {
+                            bestNode = node
+                        }
+                    }
+                    if (bestNode != null) return bestNode
+                }
+                return null
+            }
+
+            var matchedTile = findTileInSystemUi()
+            var pageAttempt = 0
+            while (matchedTile == null && pageAttempt < 2) {
+                pageAttempt++
+                val dm = resources.displayMetrics
+                val cy = dm.heightPixels * 0.28f
+                val p = Path().apply {
+                    moveTo(dm.widthPixels * 0.84f, cy)
+                    lineTo(dm.widthPixels * 0.16f, cy)
+                }
+                dispatchGestureSuspend(GestureDescription.StrokeDescription(p, 0L, 260L), "qs_page_swipe")
+                delay(420L)
+                matchedTile = findTileInSystemUi()
+            }
+
+            val tileNode = matchedTile ?: return ScreenActionResult(
+                false,
+                "I opened Quick Settings, Sir, but couldn't spot a tile named \"$tileLabel\" on the panel."
+            )
+
+            if (!longPress && desiredOn != null) {
+                val stateText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { tileNode.stateDescription?.toString()?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
+                } else ""
+                val sig = "${safeText(tileNode)} ${safeContentDesc(tileNode)} $stateText".lowercase(Locale.US)
+                val currentlyOn: Boolean? = when {
+                    safeIsCheckable(tileNode) -> safeIsChecked(tileNode)
+                    sig.contains(", on") || sig.endsWith(" on") || stateText == "on" -> true
+                    sig.contains(", off") || sig.endsWith(" off") || stateText == "off" -> false
+                    else -> null
+                }
+                if (currentlyOn != null && currentlyOn == desiredOn) {
+                    return ScreenActionResult(
+                        true,
+                        "$tileLabel is already ${if (desiredOn) "on" else "off"} in Quick Settings, Sir."
+                    )
+                }
+            }
+
+            val rect = findClickableAncestorBounds(tileNode, maxDepth = 4) ?: safeBounds(tileNode)
+            if (longPress) {
+                return if (rect.width() > 6 && rect.height() > 6) {
+                    longPressBoundsCenter(rect, tileLabel, tileNode)
+                } else {
+                    val ok = safePerformAction(tileNode, AccessibilityNodeInfo.ACTION_LONG_CLICK)
+                    ScreenActionResult(ok, if (ok) "Long-pressed $tileLabel in Quick Settings, Sir." else "Could not open $tileLabel details, Sir.")
+                }
+            }
+
+            if (rect.width() > 6 && rect.height() > 6) {
+                val tapRes = tapBoundsCenter(rect, tileLabel)
+                if (tapRes.success) {
+                    return ScreenActionResult(
+                        true,
+                        "${if (desiredOn == true) "Turned on" else if (desiredOn == false) "Turned off" else "Toggled"} $tileLabel in Quick Settings, Sir.",
+                        rect
+                    )
+                }
+            }
+            val clicked = safePerformAction(tileNode, AccessibilityNodeInfo.ACTION_CLICK)
+            ScreenActionResult(
+                clicked,
+                if (clicked) "Toggled $tileLabel in Quick Settings, Sir." else "Android blocked tapping $tileLabel in Quick Settings, Sir."
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AccessibilityDiagnostics.recordNonFatalError("toggleQuickSettingsTile", t, applicationContext ?: this)
+            ScreenActionResult(false, "Unable to toggle Quick Settings tile cleanly, Sir.")
         }
     }
 
@@ -2702,17 +3644,40 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun longPressBoundsCenter(rect: Rect, label: String = ""): ScreenActionResult {
+    fun longPressBoundsCenter(
+        rect: Rect,
+        label: String = "",
+        nodeHint: AccessibilityNodeInfo? = null
+    ): ScreenActionResult {
         return runSafeAction("longPressBoundsCenter") {
             val cx = rect.centerX().toFloat().coerceAtLeast(1f)
             val cy = rect.centerY().toFloat().coerceAtLeast(1f)
+            val cleanLabel = label.take(32).ifBlank { "Hold" }
             runCatching {
-                overlayManager?.showHighlightBoxes(listOf(HighlightTarget(rect, label = label.ifBlank { "Hold" })), 1500L)
+                overlayManager?.showHighlightBoxes(
+                    listOf(HighlightTarget(rect, badge = "HOLD", label = cleanLabel, accentColor = Color.rgb(245, 158, 11))),
+                    durationMs = 1700L
+                )
+                overlayManager?.showTapRipple(cx, cy, cleanLabel)
             }
             val path = Path().apply { moveTo(cx, cy) }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, 620L)
-            val ok = safeDispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), "long_press")
-            ScreenActionResult(ok, if (ok) "Long-pressed ${label.ifBlank { "item" }}, Sir." else "Could not long-press item, Sir.", rect)
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 780L)
+            var ok = safeDispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), "long_press")
+            if (!ok && nodeHint != null) {
+                ok = safePerformAction(nodeHint, AccessibilityNodeInfo.ACTION_LONG_CLICK)
+                if (!ok) {
+                    val parentNode = safeParent(nodeHint)
+                    if (parentNode != null) {
+                        ok = safePerformAction(parentNode, AccessibilityNodeInfo.ACTION_LONG_CLICK)
+                    }
+                }
+            }
+            val msgLabel = label.take(36).ifBlank { "item" }
+            ScreenActionResult(
+                ok,
+                if (ok) "Pressed and held \"$msgLabel\", Sir." else "Could not long-press \"$msgLabel\", Sir.",
+                rect
+            )
         }
     }
 
@@ -2736,6 +3701,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                 "notifications" -> GLOBAL_ACTION_NOTIFICATIONS to "Opening Notifications shade"
                 "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS to "Opening Quick Settings"
                 "power_menu" -> GLOBAL_ACTION_POWER_DIALOG to "Opening Power Menu"
+                "split_screen" -> GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN to "Toggling Split Screen"
                 "all_apps", "app_drawer" -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         GLOBAL_ACTION_ACCESSIBILITY_ALL_APPS to "Opening App Drawer"
@@ -3228,6 +4194,11 @@ class JarvisAccessibilityService : AccessibilityService() {
         private const val MAX_TRAVERSAL_DEPTH = 40
         private const val MAX_TRAVERSAL_NODES = 1200
         private const val MAX_CHILDREN_PER_NODE = 96
+
+        private const val PREFS_VISUAL_FEEDBACK = "zyrax_a11y_visual_prefs"
+        private const val KEY_SHOW_TAP = "show_tap"
+        private const val KEY_SHOW_HIGHLIGHT = "show_highlight"
+        private const val KEY_SHOW_SCROLL = "show_scroll"
 
         @Volatile
         private var instance: JarvisAccessibilityService? = null

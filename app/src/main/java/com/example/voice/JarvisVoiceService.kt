@@ -26,7 +26,7 @@ class JarvisVoiceService : Service() {
     private val serviceScope = CoroutineScope(
         SupervisorJob() +
             Dispatchers.Main.immediate +
-            AccessibilityDiagnostics.coroutineExceptionHandler("JarvisVoiceService")
+            AccessibilityDiagnostics.coroutineExceptionHandler("JarvisVoiceService", affectsAccessibilityHealth = false)
     )
     private var sleepAudioWakeLock: PowerManager.WakeLock? = null
 
@@ -71,7 +71,12 @@ class JarvisVoiceService : Service() {
         }.onFailure { err ->
             // On Android 14+ (API 34+), launching a microphone FGS from background/boot throws ForegroundServiceStartNotAllowedException.
             // Stop cleanly rather than crashing the shared process hosting JarvisAccessibilityService.
-            AccessibilityDiagnostics.recordNonFatalError("JarvisVoiceService.startForeground", err, this)
+            AccessibilityDiagnostics.recordNonFatalError(
+                "JarvisVoiceService.startForeground",
+                err,
+                this,
+                affectsAccessibilityHealth = false
+            )
         }.getOrDefault(false)
 
         if (!foregroundStarted) {

@@ -15,7 +15,7 @@ import com.example.JarvisApplication
 import com.example.assistant.AccessibilityDiagnostics
 import com.example.assistant.AccessibilityHealthState
 import com.example.assistant.FuturisticMissionSuggestion
-import com.example.assistant.JarvisAccessibilityService
+import com.example.assistant.JarvisAccessibilityClient
 import com.example.assistant.JarvisSystemAssistant
 import com.example.assistant.ModelInstallStage
 import com.example.assistant.NotificationVaultBridge
@@ -158,11 +158,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshSystemCapabilitiesState() {
         val overlayOk = Settings.canDrawOverlays(app)
-        val accSnapshot = AccessibilityDiagnostics.refreshAndEvaluate(
-            app,
-            JarvisAccessibilityService.activeInstance()
-        )
-        val screenOk = accSnapshot.state.isHealthy
+        val accSnapshot = AccessibilityDiagnostics.refreshAndEvaluate(app, null)
+        val screenOk = accSnapshot.state.isHealthy && JarvisAccessibilityClient.isConnected.value
+        viewModelScope.launch {
+            JarvisAccessibilityClient.syncDiagnostics(app)
+        }
         val notifOk = NotificationVaultBridge.isAccessGranted(app)
         val profile = credentialStore.getSignupProfile()
         val credentials = credentialStore.getSavedCredentials()
@@ -294,7 +294,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 AccessibilityDiagnostics.healthState,
                 AccessibilityDiagnostics.statusDetail,
                 AccessibilityDiagnostics.lastFailureReason,
-                JarvisAccessibilityService.isConnected
+                JarvisAccessibilityClient.isConnected
             ) { health, detail, lastFail, connected ->
                 val effectiveHealthy = health.isHealthy && connected
                 Triple(health, detail, lastFail to effectiveHealthy)
@@ -325,6 +325,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private fun observeLiveHudTelemetryLoop() {
         viewModelScope.launch {
             while (true) {
+                JarvisAccessibilityClient.syncDiagnostics(app)
                 val (pct, charging) = readBatteryStatus()
                 val online = OfflineAssistantEngine.isNetworkConnected(app)
                 _uiState.update { state ->

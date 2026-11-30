@@ -347,4 +347,289 @@ class MultiAppAutomationUnitTest {
         assertNotEquals("ACTIVE MISSION FOCUS", idleAfterResponse.kicker)
         assertEquals("NEURAL EAR ARMED", idleAfterResponse.kicker)
     }
+
+    @Test
+    fun `long press, highlight message, and non-regression hold guards parse accurately`() {
+        val highlightMsg = JarvisSystemAssistant.parseCommand("highlight the last message")
+        assertEquals(SystemIntentKind.LONG_PRESS_TEXT, highlightMsg?.kind)
+        assertEquals("last message", highlightMsg?.primaryArg)
+
+        val highlightNamed = JarvisSystemAssistant.parseCommand("highlight \"See you at 5\"")
+        assertEquals(SystemIntentKind.LONG_PRESS_TEXT, highlightNamed?.kind)
+        assertEquals("See you at 5", highlightNamed?.primaryArg)
+
+        val longPressIndex = JarvisSystemAssistant.parseCommand("long press #4")
+        assertEquals(SystemIntentKind.LONG_PRESS_TEXT, longPressIndex?.kind)
+        assertEquals("#4", longPressIndex?.primaryArg)
+
+        val pressHoldRegion = JarvisSystemAssistant.parseCommand("press and hold bottom left")
+        assertEquals(SystemIntentKind.LONG_PRESS_TEXT, pressHoldRegion?.kind)
+        assertEquals("bottom left", pressHoldRegion?.primaryArg)
+
+        // Conversational "hold on" must NOT trigger long press
+        assertNull(JarvisSystemAssistant.parseCommand("hold on"))
+        assertNull(JarvisSystemAssistant.parseCommand("hold on a second"))
+
+        // "show highlights" keeps visual feedback toggle intent
+        val showHighlights = JarvisSystemAssistant.parseCommand("show highlights")
+        assertEquals(SystemIntentKind.VISUAL_FEEDBACK_TOGGLE, showHighlights?.kind)
+        assertEquals("highlight", showHighlights?.primaryArg)
+        assertEquals("true", showHighlights?.secondaryArg)
+
+        val (_, tags) = JarvisSystemAssistant.extractAndStripAiActions(
+            "Highlighting it now. [ACTION:LONG_PRESS|#4] [ACTION:LONG_PRESS|bottom left]"
+        )
+        assertEquals(2, tags.size)
+        assertEquals(ParsedSystemCommand(SystemIntentKind.LONG_PRESS_TEXT, "#4"), tags[0])
+        assertEquals(ParsedSystemCommand(SystemIntentKind.LONG_PRESS_TEXT, "bottom left"), tags[1])
+    }
+
+    @Test
+    fun `calibrated percentage and multiplier zoom commands parse into accurate pinch intensities`() {
+        val zoom50 = JarvisSystemAssistant.parseCommand("zoom 50%")
+        assertEquals(SystemIntentKind.MULTI_TOUCH, zoom50?.kind)
+        assertEquals("pinch_in", zoom50?.primaryArg)
+        assertEquals("0.5", zoom50?.secondaryArg)
+
+        val zoomOut50 = JarvisSystemAssistant.parseCommand("zoom out 50%")
+        assertEquals(SystemIntentKind.MULTI_TOUCH, zoomOut50?.kind)
+        assertEquals("pinch_in", zoomOut50?.primaryArg)
+        assertEquals("0.5", zoomOut50?.secondaryArg)
+
+        val zoomIn50 = JarvisSystemAssistant.parseCommand("zoom in 50%")
+        assertEquals(SystemIntentKind.MULTI_TOUCH, zoomIn50?.kind)
+        assertEquals("pinch_out", zoomIn50?.primaryArg)
+        assertEquals("0.5", zoomIn50?.secondaryArg)
+
+        val zoomTo50 = JarvisSystemAssistant.parseCommand("zoom to 50%")
+        assertEquals(SystemIntentKind.MULTI_TOUCH, zoomTo50?.kind)
+        assertEquals("pinch_in", zoomTo50?.primaryArg)
+        assertEquals("0.5", zoomTo50?.secondaryArg)
+
+        val zoom200 = JarvisSystemAssistant.parseCommand("zoom 200%")
+        assertEquals(SystemIntentKind.MULTI_TOUCH, zoom200?.kind)
+        assertEquals("pinch_out", zoom200?.primaryArg)
+        assertEquals("2.0", zoom200?.secondaryArg)
+
+        val zoom2x = JarvisSystemAssistant.parseCommand("zoom 2x")
+        assertEquals(SystemIntentKind.MULTI_TOUCH, zoom2x?.kind)
+        assertEquals("pinch_out", zoom2x?.primaryArg)
+        assertEquals("2.0", zoom2x?.secondaryArg)
+
+        val zoomHalfX = JarvisSystemAssistant.parseCommand("zoom 0.5x")
+        assertEquals(SystemIntentKind.MULTI_TOUCH, zoomHalfX?.kind)
+        assertEquals("pinch_in", zoomHalfX?.primaryArg)
+        assertEquals("0.5", zoomHalfX?.secondaryArg)
+
+        val zoomOut30Pct = JarvisSystemAssistant.parseCommand("zoom out by 30 percent")
+        assertEquals(SystemIntentKind.MULTI_TOUCH, zoomOut30Pct?.kind)
+        assertEquals("pinch_in", zoomOut30Pct?.primaryArg)
+        assertEquals("0.3", zoomOut30Pct?.secondaryArg)
+
+        val zoomSlightly = JarvisSystemAssistant.parseCommand("zoom in slightly")
+        assertEquals(SystemIntentKind.MULTI_TOUCH, zoomSlightly?.kind)
+        assertEquals("pinch_out", zoomSlightly?.primaryArg)
+        assertEquals("0.45", zoomSlightly?.secondaryArg)
+
+        val (_, tagZooms) = JarvisSystemAssistant.extractAndStripAiActions(
+            "Adjusting zoom. [ACTION:MULTI_TOUCH|pinch_out|50%] [ACTION:MULTI_TOUCH|pinch_in|2x]"
+        )
+        assertEquals(2, tagZooms.size)
+        assertEquals(ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "pinch_out", "0.5"), tagZooms[0])
+        assertEquals(ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "pinch_in", "2.0"), tagZooms[1])
+    }
+
+    @Test
+    fun `autonomous loop guard allows progressive scrolling, blocks stagnant repeats, recovers cleanly, and distills clean steps`() {
+        val guard = com.example.assistant.AutonomousLoopGuard()
+        val scrollCmd = ParsedSystemCommand(SystemIntentKind.SCROLL_REGION, "hour wheel", "down")
+        val scrollSig = "SCROLL_REGION:hour wheel:down"
+
+        // Progressive steps changing screen hash (e.g. rolling time picker 6 ticks) must NOT trigger block
+        for (tick in 1..5) {
+            val hash = 1000 + tick
+            assertFalse(guard.isBlocked(hash, scrollSig))
+            guard.recordOutcome(hash, scrollSig, "SCROLL_REGION", ok = true, screenChanged = true)
+        }
+        assertFalse(guard.isBlocked(1006, scrollSig))
+        guard.recordOutcome(1006, scrollSig, "SCROLL_REGION", ok = true, screenChanged = true)
+        // 7th consecutive identical action hits maxProgressiveRepeats = 6
+        assertTrue(guard.isBlocked(1007, scrollSig))
+
+        // Immediate !ok failure blocks immediately on that screen and populates planner hint
+        val guard2 = com.example.assistant.AutonomousLoopGuard()
+        guard2.recordOutcome(2001, "TAP_TEXT:Missing", "TAP_TEXT(Missing)", ok = false, screenChanged = false)
+        assertTrue(guard2.isBlocked(2001, "TAP_TEXT:Missing"))
+        assertTrue(guard2.buildBlockedPromptHint(2001).contains("TAP_TEXT(Missing)"))
+
+        // Stagnant ok=true without screen change tolerates first attempt, blocks on 2nd
+        guard2.recordOutcome(2002, "TAP_TEXT:Save", "TAP_TEXT(Save)", ok = true, screenChanged = false)
+        assertFalse(guard2.isBlocked(2002, "TAP_TEXT:Save"))
+        guard2.recordOutcome(2002, "TAP_TEXT:Save", "TAP_TEXT(Save)", ok = true, screenChanged = false)
+        assertTrue(guard2.isBlocked(2002, "TAP_TEXT:Save"))
+        assertTrue(guard2.buildBlockedPromptHint(2002).contains("TAP_TEXT(Save)"))
+
+        // Recovery yields 3 varied fallback steps then stops cleanly
+        val r1 = guard2.suggestRecoveryAction(scrollCmd)
+        val r2 = guard2.suggestRecoveryAction(scrollCmd)
+        val r3 = guard2.suggestRecoveryAction(scrollCmd)
+        val r4 = guard2.suggestRecoveryAction(scrollCmd)
+        assertEquals(ParsedSystemCommand(SystemIntentKind.SCROLL_REGION, "hour wheel", "up"), r1)
+        assertEquals(ParsedSystemCommand(SystemIntentKind.SCROLL_SCREEN, "down"), r2)
+        assertEquals(ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "back"), r3)
+        assertNull(r4)
+
+        // Distill strips noisy stagnant/failed/recovery steps while preserving clean path
+        val distilled = com.example.assistant.AutonomousLoopGuard.distillCleanSteps(
+            listOf(
+                "OPEN_APP(Clock)",
+                "TAP_TEXT(Wrong) (failed)",
+                "RECOVERY:SCROLL_SCREEN(down) (no screen change)",
+                "SCROLL_REGION(hour wheel, down)",
+                "TAP_TEXT(Save)"
+            )
+        )
+        assertEquals("OPEN_APP(Clock) -> SCROLL_REGION(hour wheel, down) -> TAP_TEXT(Save)", distilled)
+    }
+
+    @Test
+    fun `scroll orientation classifier rejects horizontal carousels and tabs during vertical scrolls`() {
+        val classifier = com.example.assistant.ScrollOrientationClassifier
+        assertTrue(classifier.isLikelyHorizontalClassName("android.widget.horizontalscrollview"))
+        assertTrue(classifier.isLikelyHorizontalClassName("androidx.viewpager2.widget.viewpager2"))
+        assertTrue(classifier.isLikelyHorizontalClassName("com.google.android.material.tabs.tablayout"))
+
+        // Wide short carousel inside tall screen -> classified horizontal even with RecyclerView class name
+        assertTrue(
+            classifier.isLikelyHorizontalScrollable(
+                classNameLower = "androidx.recyclerview.widget.recyclerview",
+                left = 0, top = 200, right = 1080, bottom = 500,
+                screenHeight = 2400
+            )
+        )
+        // Full-height feed RecyclerView -> classified vertical
+        assertFalse(
+            classifier.isLikelyHorizontalScrollable(
+                classNameLower = "androidx.recyclerview.widget.recyclerview",
+                left = 0, top = 200, right = 1080, bottom = 2200,
+                screenHeight = 2400
+            )
+        )
+    }
+
+    @Test
+    fun `extended full and partial screen gestures, Quick Settings, and hardware controls parse accurately`() {
+        // Triple-tap
+        val tripleTap = JarvisSystemAssistant.parseCommand("triple tap on the message")
+        assertEquals(SystemIntentKind.TRIPLE_TAP_TEXT, tripleTap?.kind)
+        assertEquals("message", tripleTap?.primaryArg)
+
+        // Drag and drop
+        val dragDrop = JarvisSystemAssistant.parseCommand("drag Bitcoin to Top")
+        assertEquals(SystemIntentKind.DRAG_DROP, dragDrop?.kind)
+        assertEquals("Bitcoin", dragDrop?.primaryArg)
+        assertEquals("Top", dragDrop?.secondaryArg)
+
+        // Slider scrub
+        val sliderPct = JarvisSystemAssistant.parseCommand("scrub brightness slider to 40%")
+        assertEquals(SystemIntentKind.SLIDER_SCRUB, sliderPct?.kind)
+        assertEquals("brightness", sliderPct?.primaryArg)
+        assertEquals("40%", sliderPct?.secondaryArg)
+
+        // Pull to refresh
+        val refresh = JarvisSystemAssistant.parseCommand("pull down to refresh")
+        assertEquals(SystemIntentKind.PERFORM_GESTURE, refresh?.kind)
+        assertEquals("pull_refresh", refresh?.primaryArg)
+
+        // Ballistic fling inside partial region
+        val flingRegion = JarvisSystemAssistant.parseCommand("fling down in left side")
+        assertEquals(SystemIntentKind.PERFORM_GESTURE, flingRegion?.kind)
+        assertEquals("fling", flingRegion?.primaryArg)
+        assertEquals("down|left side", flingRegion?.secondaryArg)
+
+        // Two-finger rotation
+        val rotateCw = JarvisSystemAssistant.parseCommand("rotate clockwise by 120 degrees")
+        assertEquals(SystemIntentKind.PERFORM_GESTURE, rotateCw?.kind)
+        assertEquals("rotate_cw", rotateCw?.primaryArg)
+        assertEquals("120", rotateCw?.secondaryArg)
+
+        // Three-finger swipe & four-finger spread/pinch
+        val threeSwipe = JarvisSystemAssistant.parseCommand("three-finger swipe up")
+        assertEquals(SystemIntentKind.PERFORM_GESTURE, threeSwipe?.kind)
+        assertEquals("three_finger_swipe", threeSwipe?.primaryArg)
+        assertEquals("up", threeSwipe?.secondaryArg)
+
+        val fourSpread = JarvisSystemAssistant.parseCommand("four-finger spread")
+        assertEquals(SystemIntentKind.PERFORM_GESTURE, fourSpread?.kind)
+        assertEquals("four_finger_spread", fourSpread?.primaryArg)
+
+        // Edge swipe & hold-and-drag
+        val edgeRight = JarvisSystemAssistant.parseCommand("swipe from right edge")
+        assertEquals(SystemIntentKind.PERFORM_GESTURE, edgeRight?.kind)
+        assertEquals("edge_swipe", edgeRight?.primaryArg)
+        assertEquals("right", edgeRight?.secondaryArg)
+
+        val holdDrag = JarvisSystemAssistant.parseCommand("hold and drag on map up")
+        assertEquals(SystemIntentKind.PERFORM_GESTURE, holdDrag?.kind)
+        assertEquals("hold_and_drag", holdDrag?.primaryArg)
+        assertEquals("up|map", holdDrag?.secondaryArg)
+
+        // Geometric curved shapes (full or partial region)
+        val circleShape = JarvisSystemAssistant.parseCommand("draw a counter-clockwise circle in center")
+        assertEquals(SystemIntentKind.PERFORM_GESTURE, circleShape?.kind)
+        assertEquals("shape", circleShape?.primaryArg)
+        assertEquals("circle_ccw|center", circleShape?.secondaryArg)
+
+        val zigzagShape = JarvisSystemAssistant.parseCommand("draw a zigzag")
+        assertEquals(SystemIntentKind.PERFORM_GESTURE, zigzagShape?.kind)
+        assertEquals("shape", zigzagShape?.primaryArg)
+        assertEquals("zigzag|", zigzagShape?.secondaryArg)
+
+        // Quick Settings tiles (tap, on/off, long press) & hardware controls
+        val qsToggle = JarvisSystemAssistant.parseCommand("toggle hotspot in quick settings")
+        assertEquals(SystemIntentKind.QUICK_SETTINGS_TILE, qsToggle?.kind)
+        assertEquals("hotspot", qsToggle?.primaryArg)
+        assertEquals("toggle", qsToggle?.secondaryArg)
+
+        val qsLongPress = JarvisSystemAssistant.parseCommand("long press Bluetooth in quick settings")
+        assertEquals(SystemIntentKind.QUICK_SETTINGS_TILE, qsLongPress?.kind)
+        assertEquals("Bluetooth", qsLongPress?.primaryArg)
+        assertEquals("long_press", qsLongPress?.secondaryArg)
+
+        val torchOn = JarvisSystemAssistant.parseCommand("turn on flashlight")
+        assertEquals(SystemIntentKind.DEVICE_SETTING_CONTROL, torchOn?.kind)
+        assertEquals("flashlight", torchOn?.primaryArg)
+        assertEquals("on", torchOn?.secondaryArg)
+
+        val vol70 = JarvisSystemAssistant.parseCommand("set media volume to 70%")
+        assertEquals(SystemIntentKind.DEVICE_SETTING_CONTROL, vol70?.kind)
+        assertEquals("volume_pct", vol70?.primaryArg)
+        assertEquals("media|70", vol70?.secondaryArg)
+
+        val vibrate = JarvisSystemAssistant.parseCommand("switch to vibrate mode")
+        assertEquals(SystemIntentKind.DEVICE_SETTING_CONTROL, vibrate?.kind)
+        assertEquals("ringer_mode", vibrate?.primaryArg)
+        assertEquals("vibrate", vibrate?.secondaryArg)
+
+        val splitScreen = JarvisSystemAssistant.parseCommand("split screen")
+        assertEquals(SystemIntentKind.GLOBAL_NAV, splitScreen?.kind)
+        assertEquals("split_screen", splitScreen?.primaryArg)
+
+        // Nickname wake prefix + compound command preserves multi-step routing
+        val nickCompound = JarvisSystemAssistant.parseCommands("Yo Rax, open WhatsApp and text Alex hey")
+        assertEquals(1, nickCompound.size)
+        assertEquals(SystemIntentKind.TEXT_CONTACT, nickCompound[0].kind)
+        assertEquals("WhatsApp", nickCompound[0].primaryArg)
+
+        // New AI action tags extraction
+        val (_, gestureTags) = JarvisSystemAssistant.extractAndStripAiActions(
+            "Executing gestures. [ACTION:TRIPLE_TAP|Header] [ACTION:DRAG_DROP|A|B] [ACTION:SLIDER_SCRUB|Volume|75%] [ACTION:GESTURE|shape|circle_cw|center] [ACTION:QUICK_SETTINGS|flashlight|on]"
+        )
+        assertEquals(5, gestureTags.size)
+        assertEquals(ParsedSystemCommand(SystemIntentKind.TRIPLE_TAP_TEXT, "Header"), gestureTags[0])
+        assertEquals(ParsedSystemCommand(SystemIntentKind.DRAG_DROP, "A", "B"), gestureTags[1])
+        assertEquals(ParsedSystemCommand(SystemIntentKind.SLIDER_SCRUB, "Volume", "75%"), gestureTags[2])
+        assertEquals(ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "shape", "circle_cw|center"), gestureTags[3])
+        assertEquals(ParsedSystemCommand(SystemIntentKind.QUICK_SETTINGS_TILE, "flashlight", "on"), gestureTags[4])
+    }
 }

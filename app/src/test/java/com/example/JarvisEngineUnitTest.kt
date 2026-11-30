@@ -965,4 +965,72 @@ class JarvisEngineUnitTest {
         assertEquals("Social", com.example.assistant.DeviceLearningEngine.classifyApp("Instagram", "com.instagram.android"))
         assertEquals("System", com.example.assistant.DeviceLearningEngine.classifyApp("Clock", "com.google.android.deskclock"))
     }
+
+    @Test
+    fun `accessibility subprocess detection and non-accessibility error isolation protect health state`() {
+        assertTrue(JarvisApplication.isAccessibilitySubprocess("com.aistudio.jarvisai.xk9m2q:a11y"))
+        assertEquals(false, JarvisApplication.isAccessibilitySubprocess("com.aistudio.jarvisai.xk9m2q"))
+
+        com.example.assistant.AccessibilityDiagnostics.resetForTesting()
+        com.example.assistant.AccessibilityDiagnostics.recordNonFatalError(
+            operation = "OrbOverlayNonFatal",
+            throwable = IllegalStateException("Main process transient error"),
+            affectsAccessibilityHealth = false
+        )
+        assertNull(com.example.assistant.AccessibilityDiagnostics.lastFailureReason.value)
+        assertEquals(
+            com.example.assistant.AccessibilityHealthState.OPERATIONAL,
+            com.example.assistant.AccessibilityDiagnostics.resolveHealthState(
+                permissionEnabledInSettings = true,
+                isConnecting = false,
+                isServiceConnected = true,
+                hasOperationalProof = true,
+                malfunctionRecorded = false
+            )
+        )
+    }
+
+    @Test
+    fun `time-aware greeting generator produces morning report with ideas and respects day periods`() {
+        val engine = com.example.assistant.OfflineAssistantEngine
+        assertEquals("Good morning", engine.timeOfDayGreeting(7))
+        assertEquals("Good afternoon", engine.timeOfDayGreeting(14))
+        assertEquals("Good evening", engine.timeOfDayGreeting(19))
+        assertEquals("Good night", engine.timeOfDayGreeting(23))
+        assertEquals("Good night", engine.timeOfDayGreeting(2))
+
+        val morningReport = engine.buildTimeAwareGreetingReport(
+            hourOfDay = 8,
+            telemetrySummary = "System telemetry, Sir: Battery 88%, Network Wi-Fi Connected, Media Volume 50%.",
+            unreadCount = 3,
+            missedCallsCount = 1,
+            automationsCount = 1,
+            nextAutomationTitle = "Market Open Check",
+            learnedAppsCount = 24,
+            habitsCount = 5,
+            topAppName = "WhatsApp",
+            batteryPercent = 88,
+            isOnline = true
+        )
+        assertTrue(morningReport.startsWith("Good morning, Sir."))
+        assertTrue(morningReport.contains("morning report", ignoreCase = true))
+        assertTrue(morningReport.contains("3 unread alerts"))
+        assertTrue(morningReport.contains("1 missed call"))
+        assertTrue(morningReport.contains("Market Open Check"))
+        assertTrue(morningReport.contains("Idea", ignoreCase = true))
+
+        val eveningReport = engine.buildTimeAwareGreetingReport(
+            hourOfDay = 19,
+            batteryPercent = 18,
+            isOnline = true
+        )
+        assertTrue(eveningReport.startsWith("Good evening, Sir."))
+        assertTrue(eveningReport.contains("battery saver", ignoreCase = true))
+
+        assertTrue(engine.isConversationalGreeting("hi zyrax"))
+        assertTrue(engine.isConversationalGreeting("Good morning Zy"))
+        assertTrue(engine.isConversationalGreeting("morning report"))
+        assertEquals(false, engine.isConversationalGreeting("Open Clock"))
+        assertEquals(false, engine.isConversationalGreeting("scroll down"))
+    }
 }

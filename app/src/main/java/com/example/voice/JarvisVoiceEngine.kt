@@ -1727,7 +1727,7 @@ class JarvisVoiceEngine(
         if (text.isBlank()) {
             if (alwaysOnEnabled) {
                 _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
-                _statusDetail.value = "Always listening for \"Hey ZYRAX\""
+                _statusDetail.value = "Always listening — \"Hey ZYRAX\", \"Yo Zy\", or \"Rax\""
                 startContinuousStandbyMonitor()
             } else {
                 continuousSession = false
@@ -1764,7 +1764,8 @@ class JarvisVoiceEngine(
                         _phase.value = VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE
                         lastActiveCommandEnteredAtMs = System.currentTimeMillis()
                         continuousSession = true
-                        speak("Yes Sir, I'm listening.", followUpListen = true)
+                        val tod = ContextualWakeDetector.timeOfDayGreeting()
+                        speak("$tod, Sir — I'm listening.", followUpListen = true)
                     }
                 }
                 WakeIntent.NONE -> {

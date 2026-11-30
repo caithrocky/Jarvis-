@@ -59,15 +59,31 @@ object OfflineAssistantEngine {
         if (isGreetingOrIdentity(lower)) {
             return when {
                 lower.contains("how are you") || lower.contains("how's it going") || lower.contains("hows it going") ->
-                    "Running smoothly on your device, Sir. All system controls, learned workflows, and saved memories remain ready." to "Local Assistant"
+                    "Running smoothly on your device, Sir. All system controls, gestures, learned workflows, and saved memories remain ready." to "Local Assistant"
                 lower.contains("who are you") ->
-                    "I am Z.Y.R.A.X., your personal device and screen assistant, Sir." to "Local Assistant"
+                    "I am ZYRAX — your personal AI, gesture engine, and phone co-pilot, Sir. You can also call me Zy, Rax, Zee, or Zax." to "Local Assistant"
                 lower.contains("thank") ->
                     "Always a pleasure, Sir." to "Local Assistant"
                 lower.contains("what can you do") || lower.contains("how can you help") ->
-                    "I can launch apps, tap screen controls, read notifications, manage timers and automations, recall your saved memories, and reason online via NVIDIA NIM, Sir." to "Local Assistant"
-                else ->
-                    "At your service, Sir. I can launch apps, tap screen controls, check device status, recall your saved memories, or handle tasks for you." to "Local Assistant"
+                    "I can launch apps, run full and partial-screen gestures, toggle Quick Settings tiles, read notifications, run morning briefings, manage automations, recall memories, and reason online via NVIDIA NIM, Sir." to "Local Assistant"
+                else -> {
+                    val cal = java.util.Calendar.getInstance()
+                    val telemetry = runCatching { JarvisSystemAssistant.buildSystemTelemetryReport(context) }.getOrDefault("")
+                    val report = buildTimeAwareGreetingReport(
+                        hourOfDay = cal.get(java.util.Calendar.HOUR_OF_DAY),
+                        telemetrySummary = telemetry,
+                        unreadCount = NotificationVaultBridge.notifications.value.size,
+                        missedCallsCount = NotificationVaultBridge.notifications.value.count { it.isMissedCall },
+                        automationsCount = 0,
+                        nextAutomationTitle = null,
+                        learnedAppsCount = learnedApps.size,
+                        habitsCount = learnedWorkflows.size,
+                        topAppName = learnedApps.maxByOrNull { it.usageCount }?.appName,
+                        batteryPercent = -1,
+                        isOnline = isNetworkConnected(context)
+                    )
+                    report to "Daily Greeting & Brief"
+                }
             }
         }
 
@@ -134,11 +150,128 @@ object OfflineAssistantEngine {
         return "You're currently offline, Sir, so cloud reasoning (NVIDIA NIM) isn't reachable for \"$trimmed\". Device controls, screen tapping, sleep/unlock, saved memories, and calculations still work offline." to "Offline Mode"
     }
 
+    fun timeOfDayGreeting(hourOfDay: Int): String = when (hourOfDay) {
+        in 5..11 -> "Good morning"
+        in 12..16 -> "Good afternoon"
+        in 17..20 -> "Good evening"
+        else -> "Good night"
+    }
+
+    fun buildTimeAwareGreetingReport(
+        hourOfDay: Int,
+        telemetrySummary: String = "",
+        unreadCount: Int = 0,
+        missedCallsCount: Int = 0,
+        automationsCount: Int = 0,
+        nextAutomationTitle: String? = null,
+        learnedAppsCount: Int = 0,
+        habitsCount: Int = 0,
+        topAppName: String? = null,
+        batteryPercent: Int = -1,
+        isOnline: Boolean = true
+    ): String {
+        val greeting = timeOfDayGreeting(hourOfDay)
+        val isMorning = hourOfDay in 5..11
+        val sb = StringBuilder()
+        sb.append("$greeting, Sir. ")
+
+        if (isMorning) {
+            sb.append("Here is your morning report: ")
+        }
+
+        if (telemetrySummary.isNotBlank()) {
+            sb.append(telemetrySummary.removePrefix("System telemetry, Sir:").trim())
+            if (!sb.endsWith(".")) sb.append(".")
+            sb.append(" ")
+        } else {
+            val netTxt = if (isOnline) "Online" else "Offline"
+            val batTxt = if (batteryPercent in 0..100) "Battery $batteryPercent%, " else ""
+            sb.append("${batTxt}Network $netTxt. ")
+        }
+
+        if (unreadCount > 0 || missedCallsCount > 0) {
+            sb.append("You have $unreadCount unread alert${if (unreadCount == 1) "" else "s"}")
+            if (missedCallsCount > 0) {
+                sb.append(" including $missedCallsCount missed call${if (missedCallsCount == 1) "" else "s"}")
+            }
+            sb.append(". ")
+        } else if (isMorning) {
+            sb.append("Your notification tray is clear right now. ")
+        }
+
+        if (automationsCount > 0) {
+            sb.append("$automationsCount scheduled automation${if (automationsCount == 1) "" else "s"} active")
+            if (!nextAutomationTitle.isNullOrBlank()) {
+                sb.append(" (next: $nextAutomationTitle)")
+            }
+            sb.append(". ")
+        }
+
+        if (learnedAppsCount > 0) {
+            sb.append("I have $learnedAppsCount device apps and $habitsCount learned habits ready. ")
+        }
+
+        // Proactive contextual ideas (extra focus in the mornings)
+        val ideas = mutableListOf<String>()
+        if (unreadCount > 0) {
+            ideas.add("say \"Check my notifications\" to triage unread alerts")
+        }
+        if (batteryPercent in 1..25) {
+            ideas.add("say \"Turn on battery saver\" to extend battery")
+        }
+        when (hourOfDay) {
+            in 5..11 -> {
+                if (isOnline && ideas.size < 2) ideas.add("say \"Latest news\" or \"Daily briefing\" for headlines")
+                if (!topAppName.isNullOrBlank() && ideas.size < 2) ideas.add("say \"Open $topAppName\" to jump into your top app")
+                if (automationsCount == 0 && ideas.size < 2) ideas.add("schedule a daily routine like \"Every morning at 8:00 AM give me my daily briefing\"")
+            }
+            in 12..16 -> {
+                if (!topAppName.isNullOrBlank() && ideas.size < 2) ideas.add("launch $topAppName")
+                if (ideas.size < 2) ideas.add("manage Quick Settings or control any open app")
+            }
+            in 17..20 -> {
+                if (ideas.size < 2) ideas.add("review missed calls and messages or queue tomorrow's alarms")
+            }
+            else -> {
+                if (ideas.size < 2) ideas.add("say \"Enable dark mode\" or \"Make the device sleep\" when you turn in")
+            }
+        }
+
+        if (ideas.isNotEmpty()) {
+            sb.append("Idea${if (ideas.size > 1) "s" else ""}: you can ${ideas.take(2).joinToString(", or ")}. ")
+        }
+        sb.append("How would you like to begin, Sir?")
+        return sb.toString().replace(Regex("\\s+"), " ").trim()
+    }
+
+    fun isConversationalGreeting(rawPrompt: String): Boolean {
+        val clean = rawPrompt.lowercase(Locale.US)
+            .replace(Regex("[!?.,:;]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean in setOf(
+                "hi", "hello", "hey", "yo", "sup",
+                "good morning", "morning", "good afternoon", "afternoon",
+                "good evening", "evening", "good night",
+                "morning report", "morning ideas", "give me morning ideas", "ideas for today"
+            )
+        ) return true
+        val stripped = clean.replace(
+            Regex("\\b(zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zy|zee|rax|zax|zyx|raxxy|boss|chief|buddy|copilot)\\b"),
+            ""
+        ).replace(Regex("\\s+"), " ").trim()
+        return stripped in setOf(
+            "hi", "hello", "hey", "yo", "sup",
+            "good morning", "morning", "good afternoon", "good evening", "good night",
+            "morning report", "morning ideas"
+        )
+    }
+
     private fun isGreetingOrIdentity(lower: String): Boolean {
         val clean = lower.replace(Regex("[!?.,:;]+"), " ").replace(Regex("\\s+"), " ").trim()
         if (clean in exactGreetings) return true
         val words = clean.split(" ").filter { it.isNotBlank() }
-        if (words.size <= 4 && Regex("^(hi|hello|hey|yo|good morning|good afternoon|good evening|good night)\\b").containsMatchIn(clean)) {
+        if (words.size <= 4 && Regex("^(hi|hello|hey|yo|good morning|morning|good afternoon|good evening|good night)\\b").containsMatchIn(clean)) {
             return true
         }
         return false
@@ -172,7 +305,8 @@ object OfflineAssistantEngine {
 
     private val exactGreetings = setOf(
         "hi", "hello", "hey", "yo", "sup",
-        "good morning", "good afternoon", "good evening", "good night",
+        "good morning", "morning", "good afternoon", "good evening", "good night",
+        "morning report", "morning ideas", "give me morning ideas",
         "how are you", "who are you", "what's up", "whats up",
         "how is it going", "hows it going", "are you there", "are you listening",
         "what can you do", "how can you help", "thank you", "thanks", "test"

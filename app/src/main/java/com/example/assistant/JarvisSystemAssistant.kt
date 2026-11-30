@@ -92,7 +92,12 @@ enum class SystemIntentKind {
     LONG_PRESS_TEXT,
     DOUBLE_TAP_TEXT,
     SCROLL_TO_TEXT,
-    SCROLL_REGION
+    SCROLL_REGION,
+    PERFORM_GESTURE,
+    DRAG_DROP,
+    SLIDER_SCRUB,
+    TRIPLE_TAP_TEXT,
+    QUICK_SETTINGS_TILE
 }
 
 data class ParsedSystemCommand(
@@ -143,7 +148,8 @@ object JarvisSystemAssistant {
         "general", "system", "device", "nfc", "vpn", "cast", "hotspot", "tethering",
         "accounts", "keyboard", "about", "about phone", "dark theme", "dark mode",
         "night display", "airplane", "airplane mode", "flight mode", "auto rotate",
-        "auto-rotate", "do not disturb", "dnd"
+        "auto-rotate", "do not disturb", "dnd", "flashlight", "torch",
+        "mobile hotspot", "battery saver", "ringer", "vibrate"
     )
 
     private val platformKeys = setOf(
@@ -317,14 +323,21 @@ object JarvisSystemAssistant {
     }
 
     private val compoundActionLeadRegex = Regex(
-        "^(?:please\\s+)?(?:open|launch|start|run|go\\s+to|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+up|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|hold|scroll|pan|swipe|zoom|pinch|guide|read|set|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|send\\s+(?:a\\s+)?(?:text|message|dm)|study|check|verify)\\b",
+        "^(?:please\\s+)?(?:open|launch|start|run|go\\s+to|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+up|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|three[- ]?finger|four[- ]?finger|edge\\s+swipe|draw|scroll|pan|swipe|zoom|pinch|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|send\\s+(?:a\\s+)?(?:text|message|dm)|study|check|verify)\\b",
         RegexOption.IGNORE_CASE
     )
 
     private val browserTargetNames = setOf("chrome", "google chrome", "browser", "internet")
 
     fun parseCommands(rawPrompt: String): List<ParsedSystemCommand> {
-        val trimmed = rawPrompt.trim()
+        val rawTrimmed = rawPrompt.trim()
+        if (rawTrimmed.isBlank()) return emptyList()
+        val wakeEval = com.example.voice.ContextualWakeDetector.evaluate(rawTrimmed, inActiveConversation = true)
+        val trimmed = if (wakeEval.intent == com.example.voice.WakeIntent.DIRECT_WAKE && wakeEval.remainder.isNotBlank()) {
+            wakeEval.remainder
+        } else {
+            rawTrimmed
+        }
         if (trimmed.isBlank()) return emptyList()
 
         val separatorRegex = Regex(
@@ -492,8 +505,14 @@ object JarvisSystemAssistant {
     }
 
     fun parseCommand(rawPrompt: String): ParsedSystemCommand? {
-        val trimmed = rawPrompt.trim()
-        if (trimmed.isBlank()) return null
+        val rawTrimmed = rawPrompt.trim()
+        if (rawTrimmed.isBlank()) return null
+        val wakeEval = com.example.voice.ContextualWakeDetector.evaluate(rawTrimmed, inActiveConversation = true)
+        val trimmed = if (wakeEval.intent == com.example.voice.WakeIntent.DIRECT_WAKE && wakeEval.remainder.isNotBlank()) {
+            wakeEval.remainder
+        } else {
+            rawTrimmed
+        }
         val lower = trimmed.lowercase(Locale.US)
             .replace(Regex("[!?.,]+$"), "")
             .trim()
@@ -700,8 +719,12 @@ object JarvisSystemAssistant {
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "recents")
             lower == "open notifications" || lower == "show notifications" || lower == "pull down notifications" ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "notifications")
+            lower == "close notifications" || lower == "dismiss notifications" || lower == "hide notifications" ->
+                return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "dismiss_notifications")
             lower == "open quick settings" || lower == "show quick settings" || lower == "control center" ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "quick_settings")
+            lower == "split screen" || lower == "toggle split screen" || lower == "open split screen" || lower == "enter split screen" ->
+                return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "split_screen")
             lower == "lock screen" || lower == "lock my screen" || lower == "lock phone" ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "lock_screen")
             lower == "take a screenshot" || lower == "take screenshot" || lower == "capture screen" ->
@@ -719,8 +742,10 @@ object JarvisSystemAssistant {
             lower == "swipe right" -> return ParsedSystemCommand(SystemIntentKind.SOCIAL_ACTION, "swipe_right")
         }
 
-        // 3a. Multi-Touch & Free-Roam Directional Scrolling (region/container-aware, vertical, horizontal, diagonal)
+        // 3a. Multi-Touch, Extended Gestures, Hardware/Quick Settings & Free-Roam Directional Scrolling
         parseMultiTouchCommand(lower)?.let { return it }
+        parseExtendedGestureCommand(trimmed, lower)?.let { return it }
+        parseHardwareAndQuickSettingsCommand(trimmed, lower)?.let { return it }
         parseScrollRegionCommand(lower)?.let { return it }
         parseFreeRoamScrollCommand(lower)?.let { return it }
 
@@ -841,13 +866,31 @@ object JarvisSystemAssistant {
         }
 
         val longPressMatch = Regex(
-            "^(?:please\\s+)?(?:long[- ]?press|press\\s+and\\s+hold|tap\\s+and\\s+hold|hold)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?(?:\\s+(?:button|icon|row|item))?$",
+            "^(?:please\\s+)?(?:long[- ]?press|press\\s+and\\s+hold|tap\\s+and\\s+hold|hold|highlight)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?$",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (longPressMatch != null) {
-            val target = longPressMatch.groupValues[1].trim()
+            var target = longPressMatch.groupValues[1].trim().trim('"', '\'')
+            val rawLower = target.lowercase(Locale.US)
+            if (rawLower !in setOf(
+                    "message", "the message", "this message", "last message",
+                    "latest message", "recent message", "first message"
+                )
+            ) {
+                target = target.replace(Regex("\\s+(?:button|icon|row|item)$", RegexOption.IGNORE_CASE), "").trim()
+            }
             val tLower = target.lowercase(Locale.US)
-            if (target.isNotBlank() && tLower !in setOf("on", "up", "my calls", "the phone") && !tLower.startsWith("position")) {
+            if (target.isNotBlank() &&
+                tLower !in setOf(
+                    "on", "up", "my calls", "the phone", "everything",
+                    "a second", "second", "a sec", "sec",
+                    "a minute", "minute", "a min", "min",
+                    "a moment", "a bit", "please", "there",
+                    "on a second", "on a minute", "on please", "it"
+                ) &&
+                !tLower.startsWith("position") &&
+                !tLower.startsWith("indicators")
+            ) {
                 return ParsedSystemCommand(SystemIntentKind.LONG_PRESS_TEXT, target)
             }
         }
@@ -1265,6 +1308,7 @@ object JarvisSystemAssistant {
             "auto rotate", "auto-rotate", "rotation", "screen rotation" -> "auto rotate"
             "dnd", "do not disturb" -> "do not disturb"
             "nfc" -> "nfc"
+            "flashlight", "torch" -> "flashlight"
             "sound", "volume", "audio", "ringer" -> "sound"
             "display", "brightness", "screen brightness" -> "brightness"
             "all apps", "apps" -> "apps"
@@ -1272,15 +1316,67 @@ object JarvisSystemAssistant {
         }
     }
 
+    internal fun parseIntensityArg(raw: String): Float? {
+        val clean = raw.lowercase(Locale.US).trim()
+        if (clean.isBlank()) return null
+
+        Regex("^(\\d+(?:\\.\\d+)?)\\s*(?:%|percent)$").find(clean)?.let { m ->
+            val pct = m.groupValues[1].toFloatOrNull() ?: return null
+            return (pct / 100f).coerceIn(0.25f, 2.5f)
+        }
+        Regex("^(\\d+(?:\\.\\d+)?)\\s*x$").find(clean)?.let { m ->
+            val factor = m.groupValues[1].toFloatOrNull() ?: return null
+            return factor.coerceIn(0.25f, 2.5f)
+        }
+        clean.toFloatOrNull()?.let { num ->
+            return num.coerceIn(0.25f, 2.5f)
+        }
+        return when (clean) {
+            "slightly", "a little", "little", "little bit", "a bit", "bit" -> 0.45f
+            "half", "halfway" -> 0.50f
+            "a lot", "more", "deeply", "full", "max" -> 1.50f
+            "double", "twice" -> 2.0f
+            else -> null
+        }
+    }
+
     internal fun parseMultiTouchCommand(lower: String): ParsedSystemCommand? {
-        if (Regex("^(?:please\\s+)?(?:zoom\\s+in|pinch\\s+out|spread\\s+fingers|magnify\\s+screen)(?:\\s+(?:a\\s+lot|more))?$", RegexOption.IGNORE_CASE).matches(lower)) {
-            val intensity = if (lower.contains("lot") || lower.contains("more")) "1.3" else "1.0"
-            return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "pinch_out", intensity)
+        val zoomInMatch = Regex(
+            "^(?:please\\s+)?(?:zoom\\s+in|pinch\\s+out|spread\\s+fingers|magnify(?:\\s+screen)?)(?:\\s+(?:by|to)?\\s*(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (zoomInMatch != null) {
+            val argRaw = zoomInMatch.groupValues[1].trim()
+            val parsedIntensity = if (argRaw.isBlank()) 1.0f else parseIntensityArg(argRaw)
+            if (parsedIntensity != null) {
+                return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "pinch_out", parsedIntensity.toString())
+            }
         }
-        if (Regex("^(?:please\\s+)?(?:zoom\\s+out|pinch\\s+in|pinch\\s+zoom\\s+out)(?:\\s+(?:a\\s+lot|more))?$", RegexOption.IGNORE_CASE).matches(lower)) {
-            val intensity = if (lower.contains("lot") || lower.contains("more")) "1.3" else "1.0"
-            return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "pinch_in", intensity)
+
+        val zoomOutMatch = Regex(
+            "^(?:please\\s+)?(?:zoom\\s+out|pinch\\s+in|pinch\\s+zoom\\s+out)(?:\\s+(?:by|to)?\\s*(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (zoomOutMatch != null) {
+            val argRaw = zoomOutMatch.groupValues[1].trim()
+            val parsedIntensity = if (argRaw.isBlank()) 1.0f else parseIntensityArg(argRaw)
+            if (parsedIntensity != null) {
+                return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "pinch_in", parsedIntensity.toString())
+            }
         }
+
+        val directZoomLevel = Regex(
+            "^(?:please\\s+)?zoom(?:\\s+to|\\s+at)?\\s+(\\d+(?:\\.\\d+)?\\s*(?:%|percent|x))$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (directZoomLevel != null) {
+            val level = parseIntensityArg(directZoomLevel.groupValues[1])
+            if (level != null) {
+                val mode = if (level < 1.0f) "pinch_in" else "pinch_out"
+                return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, mode, level.toString())
+            }
+        }
+
         val twoFingerScrollMatch = Regex(
             "^(?:please\\s+)?two[- ]finger\\s+(?:scroll|swipe|pan)\\s+(up|down|left|right)$",
             RegexOption.IGNORE_CASE
@@ -1304,6 +1400,246 @@ object JarvisSystemAssistant {
             return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "multi_finger_tap", count)
         }
         return null
+    }
+
+    internal fun parseExtendedGestureCommand(trimmed: String, lower: String): ParsedSystemCommand? {
+        // 1. Triple-tap target or region
+        val tripleTapMatch = Regex(
+            "^(?:please\\s+)?(?:triple[- ]?tap|triple[- ]?click)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?(?:\\s+(?:button|icon|item|word|paragraph))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (tripleTapMatch != null) {
+            val target = tripleTapMatch.groupValues[1].trim()
+            if (target.isNotBlank()) {
+                return ParsedSystemCommand(SystemIntentKind.TRIPLE_TAP_TEXT, target)
+            }
+        }
+
+        // 2. Drag-and-drop: "drag X to Y"
+        val dragDropMatch = Regex(
+            "^(?:please\\s+)?drag\\s+(?:from\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?\\s+(?:to|onto|into)\\s+(?:the\\s+)?[\"']?(.+?)[\"']?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (dragDropMatch != null) {
+            val fromSpec = dragDropMatch.groupValues[1].trim()
+            val toSpec = dragDropMatch.groupValues[2].trim()
+            if (fromSpec.isNotBlank() && toSpec.isNotBlank()) {
+                return ParsedSystemCommand(SystemIntentKind.DRAG_DROP, fromSpec, toSpec)
+            }
+        }
+
+        // 3. Slider / SeekBar scrub: "scrub brightness slider to 40%", "set slider to 75%"
+        val sliderMatch = Regex(
+            "^(?:please\\s+)?(?:scrub|slide|move|adjust|set)\\s+(?:the\\s+)?(?:(.+?)\\s+)?(?:slider|seekbar|seek\\s+bar|progress\\s+bar)(?:\\s+(?:to|at))?\\s+(\\d{1,3}%?|up|down|left|right|half|increase|decrease)$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (sliderMatch != null) {
+            val targetSpec = sliderMatch.groupValues[1].trim()
+            val valueSpec = sliderMatch.groupValues[2].lowercase(Locale.US).trim().let {
+                if (it == "half") "50%" else it
+            }
+            return ParsedSystemCommand(SystemIntentKind.SLIDER_SCRUB, targetSpec, valueSpec)
+        }
+
+        // 4. Pull-to-refresh
+        if (
+            lower == "pull to refresh" || lower == "pull down to refresh" ||
+            lower == "swipe down to refresh" || lower == "refresh screen"
+        ) {
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "pull_refresh", "")
+        }
+
+        // 5. High-velocity Fling / Flick (full screen or inside region)
+        val flingMatch = Regex(
+            "^(?:please\\s+)?(?:fling|flick|quick\\s+flick|fast\\s+swipe)\\s+(up|down|left|right)(?:\\s+(?:in|inside|on)\\s+(?:the\\s+)?(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (flingMatch != null) {
+            val dir = flingMatch.groupValues[1].lowercase(Locale.US)
+            val region = flingMatch.groupValues[2].trim()
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "fling", "$dir|$region")
+        }
+
+        // 6. Two-finger rotate clockwise / counter-clockwise
+        val rotateMatch = Regex(
+            "^(?:please\\s+)?(?:two[- ]?finger\\s+)?rotate\\s+(?:the\\s+)?(?:(?:screen|map|photo|image|canvas)\\s+)?(clockwise|counter[- ]?clockwise|anticlockwise|left|right)(?:\\s+(?:by\\s+)?(\\d{1,3})\\s*(?:deg|degrees)?)?$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (rotateMatch != null) {
+            val dirRaw = rotateMatch.groupValues[1].lowercase(Locale.US)
+            val mode = if (dirRaw == "clockwise" || dirRaw == "right") "rotate_cw" else "rotate_ccw"
+            val deg = rotateMatch.groupValues[2].ifBlank { "90" }
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, mode, deg)
+        }
+
+        // 7. Three-finger parallel swipe
+        val threeSwipeMatch = Regex(
+            "^(?:please\\s+)?(?:three|3)[- ]?finger\\s+(?:swipe|scroll|flick)\\s+(up|down|left|right)$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (threeSwipeMatch != null) {
+            return ParsedSystemCommand(
+                SystemIntentKind.PERFORM_GESTURE,
+                "three_finger_swipe",
+                threeSwipeMatch.groupValues[1].lowercase(Locale.US)
+            )
+        }
+
+        // 8. Four-finger spread / pinch
+        val fourPinchMatch = Regex(
+            "^(?:please\\s+)?(?:four|4)[- ]?finger\\s+(spread|pinch\\s+out|open|pinch\\s+in|pinch|close)$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (fourPinchMatch != null) {
+            val act = fourPinchMatch.groupValues[1].lowercase(Locale.US)
+            val mode = if (act.contains("spread") || act.contains("out") || act == "open") {
+                "four_finger_spread"
+            } else {
+                "four_finger_pinch"
+            }
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, mode, "")
+        }
+
+        // 9. Edge swipe (left, right, top left, top right, bottom)
+        val edgeMatch = Regex(
+            "^(?:please\\s+)?(?:edge\\s+swipe(?:\\s+from)?\\s+(?:the\\s+)?(top[- ]?left|top[- ]?right|left|right|top|bottom)|swipe\\s+from\\s+(?:the\\s+)?(top[- ]?left|top[- ]?right|left|right|top|bottom)\\s+edge)$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (edgeMatch != null) {
+            val rawEdge = (edgeMatch.groupValues[1].ifBlank { edgeMatch.groupValues[2] })
+                .lowercase(Locale.US)
+                .replace('-', '_')
+                .replace(' ', '_')
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "edge_swipe", rawEdge)
+        }
+
+        // 10. Hold-and-drag continuous sweep / one-finger zoom
+        val holdDragMatch = Regex(
+            "^(?:please\\s+)?(?:press,?\\s+)?hold\\s+and\\s+drag(?:\\s+(?:on\\s+)?(?:the\\s+)?(.+?))?\\s+(up|down|left|right)$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (holdDragMatch != null) {
+            val target = holdDragMatch.groupValues[1].trim()
+            val dir = holdDragMatch.groupValues[2].lowercase(Locale.US)
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "hold_and_drag", "$dir|$target")
+        }
+        val oneFingerZoomMatch = Regex(
+            "^(?:please\\s+)?one[- ]?finger\\s+zoom\\s+(in|out|up|down)$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (oneFingerZoomMatch != null) {
+            val arg = oneFingerZoomMatch.groupValues[1].lowercase(Locale.US)
+            val dir = if (arg == "in" || arg == "down") "down" else "up"
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "hold_and_drag", "$dir|")
+        }
+
+        // 11. Geometric / curved path gestures (full-screen or inside a partial region)
+        val shapeMatch = Regex(
+            "^(?:please\\s+)?(?:draw|swipe|do|perform)\\s+(?:a\\s+)?(clockwise\\s+circle|counter[- ]?clockwise\\s+circle|anticlockwise\\s+circle|circle|upward\\s+arc|downward\\s+arc|smile\\s+arc|rainbow\\s+arc|zigzag|wave|checkmark|l[- ]?swipe)(?:\\s+(?:gesture|shape|path))?(?:\\s+(?:in|inside|on)\\s+(?:the\\s+)?(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (shapeMatch != null) {
+            val rawShape = shapeMatch.groupValues[1].lowercase(Locale.US).trim()
+            val region = shapeMatch.groupValues[2].trim()
+            val normShape = when {
+                rawShape.contains("counter") || rawShape.contains("anti") -> "circle_ccw"
+                rawShape.contains("circle") -> "circle_cw"
+                rawShape.contains("upward") || rawShape.contains("smile") -> "arc_up"
+                rawShape.contains("downward") || rawShape.contains("rainbow") -> "arc_down"
+                rawShape.contains("zigzag") || rawShape.contains("wave") -> "zigzag"
+                rawShape.contains("check") -> "checkmark"
+                else -> "l_swipe"
+            }
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "shape", "$normShape|$region")
+        }
+
+        return null
+    }
+
+    internal fun parseHardwareAndQuickSettingsCommand(trimmed: String, lower: String): ParsedSystemCommand? {
+        // 1. Flashlight / Torch
+        val torchVerbMatch = Regex(
+            "^(?:please\\s+)?(turn\\s+on|turn\\s+off|switch\\s+on|switch\\s+off|enable|disable|toggle)\\s+(?:the\\s+|my\\s+)?(flashlight|torch)$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (torchVerbMatch != null) {
+            val verb = torchVerbMatch.groupValues[1].lowercase(Locale.US)
+            val mode = when {
+                verb.contains("on") || verb == "enable" -> "on"
+                verb.contains("off") || verb == "disable" -> "off"
+                else -> "toggle"
+            }
+            return ParsedSystemCommand(SystemIntentKind.DEVICE_SETTING_CONTROL, "flashlight", mode)
+        }
+        val torchStateMatch = Regex("^(?:please\\s+)?(?:flashlight|torch)\\s+(on|off)$", RegexOption.IGNORE_CASE).find(lower)
+        if (torchStateMatch != null) {
+            return ParsedSystemCommand(
+                SystemIntentKind.DEVICE_SETTING_CONTROL,
+                "flashlight",
+                torchStateMatch.groupValues[1].lowercase(Locale.US)
+            )
+        }
+
+        // 2. Exact Volume Percentage ("set media volume to 70%", "set alarm volume to 100%")
+        val volumePctMatch = Regex(
+            "^(?:please\\s+)?(?:set|change|put|adjust)\\s+(?:the\\s+)?(?:(media|music|ring|ringer|alarm|call|voice|notification|system)\\s+)?volume\\s+(?:level\\s+)?(?:to|at)\\s+(\\d{1,3})\\s*(?:%|percent)?$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (volumePctMatch != null) {
+            val stream = volumePctMatch.groupValues[1].lowercase(Locale.US).ifBlank { "media" }
+            val pct = (volumePctMatch.groupValues[2].toIntOrNull() ?: 50).coerceIn(0, 100)
+            return ParsedSystemCommand(SystemIntentKind.DEVICE_SETTING_CONTROL, "volume_pct", "$stream|$pct")
+        }
+
+        // 3. Ringer Modes (vibrate, silent, ring/normal)
+        val ringerMatch = Regex(
+            "^(?:please\\s+)?(?:switch\\s+to|set|turn\\s+on|enable|put\\s+(?:the\\s+)?phone\\s+(?:on|to)|put\\s+on)\\s+(vibrate|silent|mute|ring|normal)(?:\\s+mode)?$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (ringerMatch != null) {
+            val rawMode = ringerMatch.groupValues[1].lowercase(Locale.US)
+            val normalized = when (rawMode) {
+                "mute", "silent" -> "silent"
+                "vibrate" -> "vibrate"
+                else -> "normal"
+            }
+            return ParsedSystemCommand(SystemIntentKind.DEVICE_SETTING_CONTROL, "ringer_mode", normalized)
+        }
+
+        // 4. Quick Settings Tiles (with tap, on/off, toggle, long-press)
+        val qsInPanelMatch = Regex(
+            "^(?:please\\s+)?(?:in\\s+quick\\s+settings\\s+)?(turn\\s+on|turn\\s+off|switch\\s+on|switch\\s+off|enable|disable|toggle|tap|click|long[- ]?press|hold)\\s+(?:the\\s+)?(.+?)(?:\\s+tile)?\\s+(?:in|on|from)\\s+(?:the\\s+)?quick\\s+settings$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (qsInPanelMatch != null) {
+            val verb = qsInPanelMatch.groupValues[1].lowercase(Locale.US)
+            val tile = qsInPanelMatch.groupValues[2].trim()
+            if (tile.isNotBlank()) {
+                val mode = mapQuickSettingsVerb(verb)
+                return ParsedSystemCommand(SystemIntentKind.QUICK_SETTINGS_TILE, tile, mode)
+            }
+        }
+        val qsLeadMatch = Regex(
+            "^(?:please\\s+)?quick\\s+settings\\s+(turn\\s+on|turn\\s+off|enable|disable|toggle|tap|click|long[- ]?press|hold)\\s+(?:the\\s+)?(.+?)(?:\\s+tile)?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (qsLeadMatch != null) {
+            val verb = qsLeadMatch.groupValues[1].lowercase(Locale.US)
+            val tile = qsLeadMatch.groupValues[2].trim()
+            if (tile.isNotBlank()) {
+                val mode = mapQuickSettingsVerb(verb)
+                return ParsedSystemCommand(SystemIntentKind.QUICK_SETTINGS_TILE, tile, mode)
+            }
+        }
+
+        return null
+    }
+
+    private fun mapQuickSettingsVerb(verb: String): String = when {
+        verb.contains("long") || verb == "hold" -> "long_press"
+        verb.contains("on") || verb == "enable" -> "on"
+        verb.contains("off") || verb == "disable" -> "off"
+        else -> "toggle"
     }
 
     internal fun parseScrollRegionCommand(lower: String): ParsedSystemCommand? {
@@ -1803,7 +2139,12 @@ object JarvisSystemAssistant {
                 }
                 "MULTI_TOUCH" -> {
                     val mode = parts.getOrNull(0)?.lowercase(Locale.US)?.ifBlank { "pinch_out" } ?: "pinch_out"
-                    val arg = parts.getOrElse(1) { "1.0" }
+                    val rawArg = parts.getOrElse(1) { "" }.trim()
+                    val arg = if (mode in setOf("pinch_in", "pinch_out", "zoom_in", "zoom_out")) {
+                        (parseIntensityArg(rawArg) ?: 1.0f).toString()
+                    } else {
+                        rawArg.ifBlank { "1.0" }
+                    }
                     commands.add(ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, mode, arg))
                 }
                 "FREE_SCROLL" -> {
@@ -1846,6 +2187,34 @@ object JarvisSystemAssistant {
                     val target = parts.getOrNull(0)?.trim().orEmpty().ifBlank { "center" }
                     val dir = parts.getOrNull(1)?.lowercase(Locale.US)?.trim().orEmpty().ifBlank { "down" }
                     commands.add(ParsedSystemCommand(SystemIntentKind.SCROLL_REGION, target, dir))
+                }
+                "TRIPLE_TAP" -> parts.firstOrNull()?.takeIf { it.isNotBlank() }?.let { target ->
+                    commands.add(ParsedSystemCommand(SystemIntentKind.TRIPLE_TAP_TEXT, target))
+                }
+                "DRAG_DROP" -> {
+                    val fromSpec = parts.getOrNull(0)?.trim().orEmpty()
+                    val toSpec = parts.getOrNull(1)?.trim().orEmpty()
+                    if (fromSpec.isNotBlank() && toSpec.isNotBlank()) {
+                        commands.add(ParsedSystemCommand(SystemIntentKind.DRAG_DROP, fromSpec, toSpec))
+                    }
+                }
+                "SLIDER_SCRUB" -> {
+                    val targetSpec = parts.getOrNull(0)?.trim().orEmpty()
+                    val valSpec = parts.getOrElse(1) { "50%" }.trim().ifBlank { "50%" }
+                    commands.add(ParsedSystemCommand(SystemIntentKind.SLIDER_SCRUB, targetSpec, valSpec))
+                }
+                "GESTURE" -> {
+                    val mode = parts.getOrNull(0)?.lowercase(Locale.US)?.trim().orEmpty()
+                    if (mode.isNotBlank()) {
+                        val p1 = parts.getOrNull(1)?.trim().orEmpty()
+                        val p2 = parts.getOrNull(2)?.trim().orEmpty()
+                        val arg = if (p2.isNotBlank()) "$p1|$p2" else p1
+                        commands.add(ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, mode, arg))
+                    }
+                }
+                "QUICK_SETTINGS" -> parts.firstOrNull()?.takeIf { it.isNotBlank() }?.let { tile ->
+                    val actionMode = parts.getOrElse(1) { "toggle" }.lowercase(Locale.US).ifBlank { "toggle" }
+                    commands.add(ParsedSystemCommand(SystemIntentKind.QUICK_SETTINGS_TILE, tile, actionMode))
                 }
             }
         }
@@ -1933,7 +2302,7 @@ object JarvisSystemAssistant {
         )
     }
 
-    fun execute(context: Context, command: ParsedSystemCommand): SystemExecutionResult {
+    suspend fun execute(context: Context, command: ParsedSystemCommand): SystemExecutionResult {
         return when (command.kind) {
             SystemIntentKind.OPEN_APP -> launchInstalledApp(context, command.primaryArg)
             SystemIntentKind.APP_SETTINGS -> openSpecificAppSettings(context, command.primaryArg)
@@ -2058,32 +2427,34 @@ object JarvisSystemAssistant {
             SystemIntentKind.MEDIA_PLAY_SEARCH -> MediaAndCameraController.playMediaSearch(context, command.primaryArg, command.secondaryArg)
             SystemIntentKind.OPEN_SETTINGS -> openSystemSettings(context, command.primaryArg)
             SystemIntentKind.TYPE_TEXT -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Screen Helper isn't turned on yet, Sir. Enable Screen Helper on Home or Settings so I can write directly inside other apps.",
                         actionLabel = "Screen Helper Needed"
                     )
                 } else {
-                    val outcome = svc.typeIntoActiveOrMatchingField(command.primaryArg, command.secondaryArg)
+                    val outcome = JarvisAccessibilityClient.typeIntoActiveOrMatchingField(
+                        context,
+                        command.primaryArg,
+                        command.secondaryArg
+                    )
                     SystemExecutionResult(true, outcome.message, "App Typing", outcome.success)
                 }
             }
             SystemIntentKind.TAP_TEXT -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can tap buttons and tabs for you.",
                         actionLabel = "Screen Helper Needed"
                     )
                 } else {
-                    val tapOutcome = svc.clickNodeByText(command.primaryArg)
+                    val tapOutcome = JarvisAccessibilityClient.clickNodeByText(context, command.primaryArg)
                     val finalOutcome = if (!tapOutcome.success &&
                         command.primaryArg.trim().lowercase(Locale.US) in setOf("send", "search", "next", "done", "go", "submit")
                     ) {
-                        val keyFallback = svc.pressKeyboardKey(command.primaryArg)
+                        val keyFallback = JarvisAccessibilityClient.pressKeyboardKey(context, command.primaryArg)
                         if (keyFallback.success) keyFallback else tapOutcome
                     } else {
                         tapOutcome
@@ -2092,21 +2463,19 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.PRESS_KEY -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can press keyboard keys for you.",
                         actionLabel = "Screen Helper Needed"
                     )
                 } else {
-                    val outcome = svc.pressKeyboardKey(command.primaryArg)
+                    val outcome = JarvisAccessibilityClient.pressKeyboardKey(context, command.primaryArg)
                     SystemExecutionResult(true, outcome.message, "Key Press", outcome.success)
                 }
             }
             SystemIntentKind.SCROLL_SCREEN -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Enable Screen Helper on Home or Settings first, Sir, so I can scroll your screen.",
@@ -2114,77 +2483,77 @@ object JarvisSystemAssistant {
                     )
                 } else {
                     val forward = !command.primaryArg.equals("up", ignoreCase = true)
-                    val outcome = svc.scrollScreen(forward)
+                    val outcome = JarvisAccessibilityClient.scrollScreen(context, forward)
                     SystemExecutionResult(true, outcome.message, "Screen Scroll", outcome.success)
                 }
             }
             SystemIntentKind.CLICK_NODE_INDEX -> {
-                val svc = JarvisAccessibilityService.activeInstance()
                 val idx = command.primaryArg.toIntOrNull() ?: -1
-                if (svc == null || idx <= 0) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context) || idx <= 0) {
                     SystemExecutionResult(true, "Turn on Screen Helper first to click element #$idx, Sir.", "Screen Helper Needed")
                 } else {
-                    val outcome = svc.clickIndexedNode(idx)
+                    val outcome = JarvisAccessibilityClient.clickIndexedNode(context, idx)
                     SystemExecutionResult(true, outcome.message, "Smart Tap", outcome.success)
                 }
             }
             SystemIntentKind.SEARCH_IN_APP -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper first so I can search inside this app, Sir.", "Screen Helper Needed")
                 } else {
-                    val outcome = svc.findAndTapSearchAndType(command.primaryArg)
+                    val outcome = JarvisAccessibilityClient.findAndTapSearchAndType(context, command.primaryArg)
                     SystemExecutionResult(true, outcome.message, "In-App Search", outcome.success)
                 }
             }
             SystemIntentKind.SOCIAL_ACTION -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper on Home or Settings first, Sir, so I can control social apps for you.",
                         actionLabel = "Screen Helper Needed"
                     )
                 } else {
-                    val outcome = svc.performSocialAction(command.primaryArg, command.secondaryArg)
+                    val outcome = JarvisAccessibilityClient.performSocialAction(context, command.primaryArg, command.secondaryArg)
                     SystemExecutionResult(true, outcome.message, "Social Navigation", outcome.success)
                 }
             }
             SystemIntentKind.GLOBAL_NAV -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Enable Screen Helper on Home or Settings first, Sir, so I can navigate system screens like Back, Home, and Notifications.",
                         actionLabel = "Screen Helper Needed"
                     )
                 } else {
-                    val outcome = svc.performGlobalNavigation(command.primaryArg)
+                    val outcome = JarvisAccessibilityClient.performGlobalNavigation(context, command.primaryArg)
                     SystemExecutionResult(true, outcome.message, "System Navigation", outcome.success)
                 }
             }
             SystemIntentKind.READ_SCREEN -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                val summary = JarvisAccessibilityClient.readScreenSummary(context)
+                if (summary == null) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can read what's on your screen.",
                         actionLabel = "Screen Helper Needed"
                     )
                 } else {
-                    SystemExecutionResult(true, svc.readScreenSummary(), "Screen Reader", true)
+                    SystemExecutionResult(
+                        true,
+                        summary.ifBlank { "No visible screen text was exposed by the active window, Sir." },
+                        "Screen Reader",
+                        true
+                    )
                 }
             }
             SystemIntentKind.GUIDE_SCREEN -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                val guide = JarvisAccessibilityClient.analyzeCurrentFlowStep(context)
+                if (guide == null) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can inspect the page and guide you step by step (like ID uploads, forms, or verifications).",
                         actionLabel = "Screen Helper Needed"
                     )
                 } else {
-                    val guide = svc.analyzeCurrentFlowStep()
                     SystemExecutionResult(true, guide.spokenGuidance, "Step Guidance", true)
                 }
             }
@@ -2205,8 +2574,7 @@ object JarvisSystemAssistant {
                 )
             }
             SystemIntentKind.MULTI_TOUCH -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can perform multi-touch gestures.",
@@ -2214,23 +2582,23 @@ object JarvisSystemAssistant {
                     )
                 } else {
                     val mode = command.primaryArg.lowercase(Locale.US)
+                    val parsedLevel = parseIntensityArg(command.secondaryArg) ?: 1.0f
                     val outcome = when {
                         mode == "pinch_out" || mode == "zoom_in" ->
-                            svc.performPinchZoom(zoomIn = true, intensity = command.secondaryArg.toFloatOrNull() ?: 1.0f)
+                            JarvisAccessibilityClient.performPinchZoom(context, zoomIn = true, intensity = parsedLevel)
                         mode == "pinch_in" || mode == "zoom_out" ->
-                            svc.performPinchZoom(zoomIn = false, intensity = command.secondaryArg.toFloatOrNull() ?: 1.0f)
+                            JarvisAccessibilityClient.performPinchZoom(context, zoomIn = false, intensity = parsedLevel)
                         mode.startsWith("two_finger_scroll_") ->
-                            svc.performTwoFingerScroll(mode.removePrefix("two_finger_scroll_"))
+                            JarvisAccessibilityClient.performTwoFingerScroll(context, mode.removePrefix("two_finger_scroll_"))
                         mode == "multi_finger_tap" ->
-                            svc.performMultiFingerTap(command.secondaryArg.toIntOrNull() ?: 2)
-                        else -> svc.performMultiFingerTap(2)
+                            JarvisAccessibilityClient.performMultiFingerTap(context, command.secondaryArg.toIntOrNull() ?: 2)
+                        else -> JarvisAccessibilityClient.performMultiFingerTap(context, 2)
                     }
                     SystemExecutionResult(true, outcome.message, "Multi-Touch", outcome.success)
                 }
             }
             SystemIntentKind.FREE_ROAM_SCROLL -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can free-roam scroll.",
@@ -2249,7 +2617,8 @@ object JarvisSystemAssistant {
                         "slow" -> 480L
                         else -> 320L
                     }
-                    val outcome = svc.scrollFreeRoam(
+                    val outcome = JarvisAccessibilityClient.scrollFreeRoam(
+                        context = context,
                         direction = command.primaryArg,
                         distanceFraction = distance,
                         durationMs = duration,
@@ -2259,11 +2628,11 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.PASTE_TEXT -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can paste from your clipboard.", "Screen Helper Needed")
                 } else {
-                    val outcome = svc.pasteClipboardText(
+                    val outcome = JarvisAccessibilityClient.pasteClipboardText(
+                        context = context,
                         fieldHint = command.primaryArg,
                         replaceExisting = command.secondaryArg == "replace"
                     )
@@ -2271,64 +2640,125 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.COPY_TEXT -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can copy text from screen.", "Screen Helper Needed")
                 } else {
-                    val outcome = svc.copyTextFromScreen(command.primaryArg)
+                    val outcome = JarvisAccessibilityClient.copyTextFromScreen(context, command.primaryArg)
                     SystemExecutionResult(true, outcome.message, "Copy Text", outcome.success)
                 }
             }
             SystemIntentKind.EDIT_TEXT_ACTION -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can edit text boxes.", "Screen Helper Needed")
                 } else {
-                    val outcome = svc.performTextEditing(command.primaryArg, command.secondaryArg)
+                    val outcome = JarvisAccessibilityClient.performTextEditing(context, command.primaryArg, command.secondaryArg)
                     SystemExecutionResult(true, outcome.message, "Edit Text", outcome.success)
                 }
             }
             SystemIntentKind.LONG_PRESS_TEXT -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can long-press items.", "Screen Helper Needed")
                 } else {
-                    val outcome = svc.longPressNodeByText(command.primaryArg)
+                    val outcome = JarvisAccessibilityClient.longPressNodeByTextSmart(context, command.primaryArg, allowAutoScroll = true)
                     SystemExecutionResult(true, outcome.message, "Long Press", outcome.success)
                 }
             }
             SystemIntentKind.DOUBLE_TAP_TEXT -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can double-tap items.", "Screen Helper Needed")
                 } else {
-                    val outcome = svc.doubleTapNodeByText(command.primaryArg)
+                    val outcome = JarvisAccessibilityClient.doubleTapNodeByText(context, command.primaryArg)
                     SystemExecutionResult(true, outcome.message, "Double Tap", outcome.success)
                 }
             }
             SystemIntentKind.SCROLL_TO_TEXT -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can scroll to items on screen.", "Screen Helper Needed")
                 } else {
-                    val outcome = svc.clickNodeByText(command.primaryArg)
+                    val outcome = JarvisAccessibilityClient.scrollAndFindText(context, command.primaryArg)
                     SystemExecutionResult(true, outcome.message, "Scroll & Find", outcome.success)
                 }
             }
             SystemIntentKind.SCROLL_REGION -> {
-                val svc = JarvisAccessibilityService.activeInstance()
-                if (svc == null) {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can scroll specific panels and pickers.", "Screen Helper Needed")
                 } else {
-                    val outcome = svc.scrollRegionOrContainer(command.primaryArg, command.secondaryArg)
+                    val outcome = JarvisAccessibilityClient.scrollRegionOrContainer(context, command.primaryArg, command.secondaryArg)
                     SystemExecutionResult(true, outcome.message, "Region Scroll", outcome.success)
+                }
+            }
+            SystemIntentKind.TRIPLE_TAP_TEXT -> {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can triple-tap items.", "Screen Helper Needed")
+                } else {
+                    val outcome = JarvisAccessibilityClient.tripleTapNodeOrRegion(context, command.primaryArg)
+                    SystemExecutionResult(true, outcome.message, "Triple Tap", outcome.success)
+                }
+            }
+            SystemIntentKind.DRAG_DROP -> {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can drag and drop items.", "Screen Helper Needed")
+                } else {
+                    val outcome = JarvisAccessibilityClient.performDragDrop(context, command.primaryArg, command.secondaryArg)
+                    SystemExecutionResult(true, outcome.message, "Drag & Drop", outcome.success)
+                }
+            }
+            SystemIntentKind.SLIDER_SCRUB -> {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can adjust sliders.", "Screen Helper Needed")
+                } else {
+                    val outcome = JarvisAccessibilityClient.performSliderScrub(context, command.primaryArg, command.secondaryArg)
+                    SystemExecutionResult(true, outcome.message, "Slider Control", outcome.success)
+                }
+            }
+            SystemIntentKind.PERFORM_GESTURE -> executeExtendedGesture(context, command.primaryArg, command.secondaryArg)
+            SystemIntentKind.QUICK_SETTINGS_TILE -> {
+                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                    SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can toggle Quick Settings tiles.", "Screen Helper Needed")
+                } else {
+                    val desiredOn = when (command.secondaryArg.lowercase(Locale.US)) {
+                        "on" -> true
+                        "off" -> false
+                        else -> null
+                    }
+                    val longPress = command.secondaryArg.equals("long_press", ignoreCase = true)
+                    val kws = resolveSettingKeywords(command.primaryArg)
+                    val outcome = JarvisAccessibilityClient.toggleQuickSettingsTile(context, kws, desiredOn, longPress)
+                    SystemExecutionResult(true, outcome.message, "Quick Settings", outcome.success)
                 }
             }
             else -> SystemExecutionResult(handled = false, replyText = "", actionLabel = "")
         }
     }
 
-    private fun handleCredentialAssist(
+    private suspend fun executeExtendedGesture(
+        context: Context,
+        mode: String,
+        arg: String
+    ): SystemExecutionResult {
+        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+            return SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can execute that gesture.", "Screen Helper Needed")
+        }
+        val parts = arg.split("|", limit = 2)
+        val p1 = parts.getOrElse(0) { "" }.trim()
+        val p2 = parts.getOrElse(1) { "" }.trim()
+        val outcome = when (mode.lowercase(Locale.US).trim()) {
+            "pull_refresh" -> JarvisAccessibilityClient.performPullToRefresh(context)
+            "fling" -> JarvisAccessibilityClient.performFlingGesture(context, p1.ifBlank { "down" }, p2)
+            "rotate_cw" -> JarvisAccessibilityClient.performTwoFingerRotate(context, clockwise = true, angleDegrees = p1.toFloatOrNull() ?: 90f)
+            "rotate_ccw" -> JarvisAccessibilityClient.performTwoFingerRotate(context, clockwise = false, angleDegrees = p1.toFloatOrNull() ?: 90f)
+            "three_finger_swipe" -> JarvisAccessibilityClient.performThreeFingerSwipe(context, p1.ifBlank { "down" })
+            "four_finger_spread" -> JarvisAccessibilityClient.performFourFingerPinch(context, spread = true)
+            "four_finger_pinch" -> JarvisAccessibilityClient.performFourFingerPinch(context, spread = false)
+            "edge_swipe" -> JarvisAccessibilityClient.performEdgeSwipe(context, p1.ifBlank { "left" })
+            "hold_and_drag" -> JarvisAccessibilityClient.performHoldAndDragSweep(context, p2, p1.ifBlank { "down" })
+            "shape" -> JarvisAccessibilityClient.performShapeGesture(context, p1.ifBlank { "circle_cw" }, p2)
+            else -> ScreenActionResult(false, "Unknown gesture mode \"$mode\", Sir.")
+        }
+        return SystemExecutionResult(true, outcome.message, "Gesture Control", outcome.success)
+    }
+
+    private suspend fun handleCredentialAssist(
         context: Context,
         target: String,
         permissionArg: String,
@@ -2336,9 +2766,9 @@ object JarvisSystemAssistant {
     ): SystemExecutionResult {
         val store = SecureCredentialStore(context)
         val profile = store.getSignupProfile()
-        val svc = JarvisAccessibilityService.activeInstance()
-        val activeScreenHint = svc?.readScreenSummary().orEmpty()
-        val hasRealFormOnScreen = svc?.hasFormFieldsOnScreen() == true
+        val helperConnected = JarvisAccessibilityClient.isConnectedFast(context)
+        val activeScreenHint = if (helperConnected) JarvisAccessibilityClient.readScreenSummary(context).orEmpty() else ""
+        val hasRealFormOnScreen = if (helperConnected) JarvisAccessibilityClient.hasFormFieldsOnScreen(context) else false
         val savedList = store.getSavedCredentials()
         val matchedCred = store.findCredentialForTarget(target, activeScreenHint)
             ?: if (!hasRealFormOnScreen && (target.isBlank() || target.equals("autofill", ignoreCase = true)) && savedList.size == 1) {
@@ -2389,7 +2819,7 @@ object JarvisSystemAssistant {
             )
         }
 
-        if (svc == null) {
+        if (!helperConnected) {
             if (Settings.canDrawOverlays(context)) {
                 JarvisFloatingOrbService.start(context, expandBubble = true)
             }
@@ -2418,7 +2848,8 @@ object JarvisSystemAssistant {
         }
 
         val generatedPass = if (!isSignIn) store.generateStrongPassword() else null
-        val outcome = svc.fillFormFromVault(
+        val outcome = JarvisAccessibilityClient.fillFormFromVault(
+            context = context,
             profile = profile,
             savedCredential = matchedCred,
             generatedPassword = generatedPass,
@@ -2667,18 +3098,19 @@ object JarvisSystemAssistant {
 
     fun resolveSettingKeywords(setting: String): List<String> {
         return when (normalizeSettingName(setting)) {
-            "wifi" -> listOf("wi-fi", "wifi", "use wi-fi", "wlan")
+            "wifi" -> listOf("wi-fi", "wifi", "use wi-fi", "wlan", "internet")
             "bluetooth" -> listOf("bluetooth", "use bluetooth")
             "mobile data" -> listOf("mobile data", "cellular data", "sim", "data")
-            "hotspot" -> listOf("hotspot", "wi-fi hotspot", "tethering")
+            "hotspot" -> listOf("hotspot", "wi-fi hotspot", "mobile hotspot", "tethering")
             "dark theme" -> listOf("dark theme", "dark mode", "dark")
             "battery" -> listOf("battery saver", "use battery saver", "power saving")
             "airplane mode" -> listOf("airplane mode", "flight mode")
             "location" -> listOf("use location", "location")
             "nfc" -> listOf("nfc", "use nfc")
-            "auto rotate" -> listOf("auto-rotate screen", "auto-rotate", "auto rotate")
+            "auto rotate" -> listOf("auto-rotate screen", "auto-rotate", "auto rotate", "portrait")
             "do not disturb" -> listOf("do not disturb", "dnd")
-            else -> listOf(setting.lowercase(Locale.US))
+            "flashlight" -> listOf("flashlight", "torch")
+            else -> listOf(setting.lowercase(Locale.US).trim())
         }
     }
 
@@ -2760,7 +3192,8 @@ object JarvisSystemAssistant {
             "${(cur * 100) / max}%"
         } ?: "Unknown"
 
-        val screenHelper = AccessibilityDiagnostics.healthState.value.label
+        val accSnapshot = JarvisAccessibilityClient.syncDiagnosticsBlocking(context)
+        val screenHelper = accSnapshot.state.label
         val timeStr = SimpleDateFormat("h:mm a, EEE MMM d", Locale.getDefault()).format(Date())
         val batText = batteryPct?.let { "$it%${if (isCharging) " (Charging)" else ""}" } ?: "Unavailable"
         return "System telemetry, Sir: Battery $batText, Network $networkLabel, Media Volume $mediaVol, Screen Helper $screenHelper, Local Time $timeStr."
@@ -2785,17 +3218,9 @@ object JarvisSystemAssistant {
             )
         }
 
-        val accInstance = JarvisAccessibilityService.activeInstance()
-        // AccessibilityService or an active Activity bypasses Android 10-16 BAL restrictions directly
-        val starterContext = when {
-            context is android.app.Activity -> context
-            accInstance != null -> accInstance
-            else -> context
-        }
-
-        if (starterContext === accInstance || starterContext is android.app.Activity) {
+        if (context is android.app.Activity) {
             val directOk = runCatching {
-                starterContext.startActivity(intent)
+                context.startActivity(intent)
                 true
             }.getOrDefault(false)
             if (directOk) {
@@ -2806,6 +3231,13 @@ object JarvisSystemAssistant {
                     launchedTarget = true
                 )
             }
+        } else if (JarvisAccessibilityClient.launchIntentViaServiceSync(context, intent)) {
+            return SystemExecutionResult(
+                handled = true,
+                replyText = successReply,
+                actionLabel = actionLabel,
+                launchedTarget = true
+            )
         }
 
         // On Android 14+ (API 34+) without AccessibilityService, PendingIntent + BAL opt-in honors SYSTEM_ALERT_WINDOW exemption

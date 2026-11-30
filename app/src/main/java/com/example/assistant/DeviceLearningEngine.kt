@@ -116,11 +116,11 @@ class DeviceLearningEngine(
         }
 
         // Study active foreground app buttons/fields if Accessibility Screen Helper is enabled
-        JarvisAccessibilityService.activeInstance()?.let { svc ->
-            val fgPkg = svc.activeForegroundPackage()
+        if (JarvisAccessibilityClient.isConnectedFast(context)) {
+            val fgPkg = JarvisAccessibilityClient.activeForegroundPackage(context)
             if (!fgPkg.isNullOrBlank() && fgPkg != context.packageName) {
                 val matched = localRepo.getAllDeviceAppsSnapshot().firstOrNull { it.packageName == fgPkg }
-                val screenText = svc.readScreenSummary().take(240)
+                val screenText = JarvisAccessibilityClient.readScreenSummary(context).orEmpty().take(240)
                 if (matched != null && screenText.isNotBlank()) {
                     val combinedSummary = if (matched.discoveredScreensSummary.startsWith("[Online]")) {
                         "${matched.discoveredScreensSummary.take(200)} | UI: ${screenText.take(120)}"
@@ -370,7 +370,16 @@ class DeviceLearningEngine(
             }
             if (workflows.isNotEmpty()) {
                 appendLine("Learned App Workflows:")
-                workflows.take(5).forEach {
+                val rankedWorkflows = if (hintTokens.isEmpty()) {
+                    workflows
+                } else {
+                    val matchedWf = workflows.filter { wf ->
+                        val sig = "${wf.targetPackageOrSite} ${wf.goalPhrase} ${wf.stepsSummary}".lowercase(Locale.US)
+                        hintTokens.any { sig.contains(it) }
+                    }
+                    (matchedWf + workflows).distinctBy { "${it.targetPackageOrSite}|${it.goalPhrase}" }
+                }
+                rankedWorkflows.take(5).forEach {
                     appendLine("- ${it.targetPackageOrSite}: \"${it.goalPhrase}\" -> ${it.stepsSummary.take(90)}")
                 }
             }

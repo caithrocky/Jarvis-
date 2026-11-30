@@ -254,4 +254,43 @@ class AssistantModeBehaviorTest {
         assertEquals("com.spotify.lite", parsed[1].packageId)
         assertTrue(parsed.none { it.packageId?.startsWith("com.google.android.gms") == true })
     }
+
+    @Test
+    fun `expanded wakeup phrases and short nicknames trigger reliably without casual false wakes`() {
+        // Time-of-day and conversational wakeup phrases
+        val morningWake = ContextualWakeDetector.evaluate("Good morning ZYRAX")
+        assertEquals(WakeIntent.DIRECT_WAKE, morningWake.intent)
+        assertEquals("", morningWake.remainder)
+
+        val yoZyCmd = ContextualWakeDetector.evaluate("Yo Zy, open WhatsApp")
+        assertEquals(WakeIntent.DIRECT_WAKE, yoZyCmd.intent)
+        assertEquals("open WhatsApp", yoZyCmd.remainder)
+
+        val standaloneRax = ContextualWakeDetector.evaluate("Rax")
+        assertEquals(WakeIntent.DIRECT_WAKE, standaloneRax.intent)
+
+        val raxCmd = ContextualWakeDetector.evaluate("Rax check my notifications")
+        assertEquals(WakeIntent.DIRECT_WAKE, raxCmd.intent)
+        assertEquals("check my notifications", raxCmd.remainder)
+
+        val bossPunctuated = ContextualWakeDetector.evaluate("Boss, lock my screen")
+        assertEquals(WakeIntent.DIRECT_WAKE, bossPunctuated.intent)
+        assertEquals("lock my screen", bossPunctuated.remainder)
+
+        val suffixZax = ContextualWakeDetector.evaluate("Open Clock, Zax")
+        assertEquals(WakeIntent.DIRECT_WAKE, suffixZax.intent)
+        assertEquals("Open Clock", suffixZax.remainder)
+
+        val zeeWake = ContextualWakeDetector.evaluate("Hey Zee")
+        assertEquals(WakeIntent.DIRECT_WAKE, zeeWake.intent)
+
+        // Casual mid-sentence mentions of guarded nicknames must NEVER false-trigger
+        assertEquals(WakeIntent.NONE, ContextualWakeDetector.evaluate("My buddy told me to call the boss tomorrow").intent)
+        assertEquals(WakeIntent.NONE, ContextualWakeDetector.evaluate("Press the Z key on the keyboard").intent)
+
+        // Nickname barge-in commands
+        assertTrue(ContextualWakeDetector.isBargeInCommand("Stop Rax"))
+        assertTrue(ContextualWakeDetector.isBargeInCommand("Wait Zy"))
+        assertTrue(ContextualWakeDetector.isBargeInCommand("Quiet Boss"))
+    }
 }

@@ -31,7 +31,7 @@ import android.widget.TextView
 import com.example.JarvisApplication
 import com.example.MainActivity
 import com.example.assistant.AccessibilityDiagnostics
-import com.example.assistant.JarvisAccessibilityService
+import com.example.assistant.JarvisAccessibilityClient
 import com.example.assistant.MiniOrbStateMapper
 import com.example.domain.model.MiniOrbVisualState
 import com.example.domain.model.TaskExecutionProgress
@@ -58,7 +58,7 @@ class JarvisFloatingOrbService : Service() {
     private val serviceScope = CoroutineScope(
         SupervisorJob() +
             Dispatchers.Main.immediate +
-            AccessibilityDiagnostics.coroutineExceptionHandler("JarvisFloatingOrbService")
+            AccessibilityDiagnostics.coroutineExceptionHandler("JarvisFloatingOrbService", affectsAccessibilityHealth = false)
     )
 
     private var rootContainer: LinearLayout? = null
@@ -100,7 +100,7 @@ class JarvisFloatingOrbService : Service() {
         val expandOnStart = intent?.getBooleanExtra(EXTRA_EXPAND, false) == true
         if (rootContainer == null) {
             val created = runCatching { createOverlayViews() }
-                .onFailure { AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.createOverlayViews", it, this) }
+                .onFailure { AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.createOverlayViews", it, this, affectsAccessibilityHealth = false) }
                 .getOrDefault(false)
             if (!created) {
                 stopSelf()
@@ -249,7 +249,7 @@ class JarvisFloatingOrbService : Service() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             runCatching { startActivity(launch) }
-                .onFailure { AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.openApp", it, this@JarvisFloatingOrbService) }
+                .onFailure { AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.openApp", it, this@JarvisFloatingOrbService, affectsAccessibilityHealth = false) }
             app.commandCoordinator.manualOrbPinned = false
             setExpanded(false)
             stopSelf()
@@ -372,8 +372,12 @@ class JarvisFloatingOrbService : Service() {
         }
         val backBtn = createMiniButton("Back") {
             app.commandCoordinator.orbLifecycle.touchActivity()
-            JarvisAccessibilityService.activeInstance()?.performGlobalNavigation("back")
-                ?: app.commandCoordinator.submitQuery("Go back", fromVoice = false)
+            serviceScope.launch {
+                val nav = JarvisAccessibilityClient.performGlobalNavigation(this@JarvisFloatingOrbService, "back")
+                if (!nav.success) {
+                    app.commandCoordinator.submitQuery("Go back", fromVoice = false)
+                }
+            }
         }
         val stayBtn = createMiniButton("Stay") {
             app.commandCoordinator.orbLifecycle.touchActivity()
@@ -412,7 +416,7 @@ class JarvisFloatingOrbService : Service() {
             wm.addView(container, params)
             true
         }.onFailure { err ->
-            AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.addView", err, this)
+            AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.addView", err, this, affectsAccessibilityHealth = false)
         }.getOrDefault(false)
         if (!added) {
             rootContainer = null
@@ -961,7 +965,7 @@ class JarvisFloatingOrbService : Service() {
             }
             runCatching { context.startService(intent) }
                 .onFailure { err ->
-                    AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.start", err, context)
+                    AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.start", err, context, affectsAccessibilityHealth = false)
                 }
         }
 
@@ -969,7 +973,7 @@ class JarvisFloatingOrbService : Service() {
             val intent = Intent(context, JarvisFloatingOrbService::class.java)
             runCatching { context.stopService(intent) }
                 .onFailure { err ->
-                    AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.stop", err, context)
+                    AccessibilityDiagnostics.recordNonFatalError("FloatingOrb.stop", err, context, affectsAccessibilityHealth = false)
                 }
         }
     }

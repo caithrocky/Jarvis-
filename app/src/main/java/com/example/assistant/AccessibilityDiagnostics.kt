@@ -134,9 +134,16 @@ object AccessibilityDiagnostics {
         logInfo("UncaughtExceptionReporter installed for pid=${Process.myPid()}")
     }
 
-    fun coroutineExceptionHandler(component: String): CoroutineExceptionHandler {
+    fun coroutineExceptionHandler(
+        component: String,
+        affectsAccessibilityHealth: Boolean = true
+    ): CoroutineExceptionHandler {
         return CoroutineExceptionHandler { _, throwable ->
-            recordNonFatalError("Coroutine($component)", throwable)
+            recordNonFatalError(
+                operation = "Coroutine($component)",
+                throwable = throwable,
+                affectsAccessibilityHealth = affectsAccessibilityHealth
+            )
         }
     }
 
@@ -516,13 +523,20 @@ object AccessibilityDiagnostics {
                     (throwable.message?.take(120) ?: "no message")
                 val trace = throwable.stackTraceToString().lineSequence().take(18).joinToString("\n")
                 runCatching { Log.e(TAG, "UNCAUGHT_EXCEPTION: $summary", throwable) }
-                runCatching {
-                    appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-                        .putBoolean(KEY_MALFUNCTION, true)
-                        .putString(KEY_LAST_FAILURE, summary)
-                        .putString(KEY_LAST_STACK, trace)
-                        .putLong(KEY_LAST_FAILURE_TS, System.currentTimeMillis())
-                        .commit()
+                val isA11yProcess = runCatching {
+                    com.example.JarvisApplication.isAccessibilitySubprocess(
+                        com.example.JarvisApplication.resolveProcessName(appContext)
+                    )
+                }.getOrDefault(false)
+                if (isA11yProcess) {
+                    runCatching {
+                        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                            .putBoolean(KEY_MALFUNCTION, true)
+                            .putString(KEY_LAST_FAILURE, summary)
+                            .putString(KEY_LAST_STACK, trace)
+                            .putLong(KEY_LAST_FAILURE_TS, System.currentTimeMillis())
+                            .commit()
+                    }
                 }
             } catch (_: Throwable) {
                 // Never mask or replace Android's crash dispatch
