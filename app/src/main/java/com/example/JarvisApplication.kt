@@ -102,8 +102,8 @@ class JarvisApplication : Application() {
     }
 
     override fun onCreate() {
-        AccessibilityDiagnostics.installUncaughtExceptionReporter(this)
         super.onCreate()
+        AccessibilityDiagnostics.installUncaughtExceptionReporter(this)
         if (isAccessibilitySubprocess(resolveProcessName(this))) {
             // Keep the :a11y process ultra-lean: skip Room, DataStore, WorkManager, Keystore, and VoiceEngine
             return

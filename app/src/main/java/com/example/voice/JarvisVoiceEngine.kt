@@ -144,6 +144,8 @@ class JarvisVoiceEngine(
     private var alwaysOnEnabled = false
     private var continuousSession = false
     private var useNeuralNimTts = true
+    @Volatile
+    private var magpieBlockedUntilMs = 0L
     private var currentPersonality = VoicePersonality.JARVIS_CLASSIC
     private var currentSpeed = VoicePersonality.JARVIS_CLASSIC.rate
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -277,6 +279,9 @@ class JarvisVoiceEngine(
     fun configureVoice(personality: VoicePersonality, speed: Float, useNvidiaMagpie: Boolean = true) {
         currentPersonality = personality
         currentSpeed = speed
+        if (useNvidiaMagpie && !useNeuralNimTts) {
+            magpieBlockedUntilMs = 0L
+        }
         useNeuralNimTts = useNvidiaMagpie
     }
 
@@ -815,7 +820,7 @@ class JarvisVoiceEngine(
             VoicePersonality.MIA_BRIGHT -> 1.05f
         }
         runCatching {
-            tts.setSpeechRate(currentSpeed.coerceIn(0.6f, 1.8f))
+            tts.setSpeechRate((currentSpeed * 1.04f).coerceIn(0.75f, 1.65f))
             tts.setPitch(pitch)
         }
 
@@ -871,11 +876,17 @@ class JarvisVoiceEngine(
     private suspend fun synthesizeWithMagpieRetry(sentence: String, token: Int): SynthesizedAudio? {
         val client = magpieTtsClient ?: return null
         if (speechGeneration.get() != token) return null
-        // Fast single 2.5s budget so slow Magpie endpoints seamlessly fall back to instant on-device TTS
-        val audio = withTimeoutOrNull(2_500L) {
+        val now = System.currentTimeMillis()
+        if (now < magpieBlockedUntilMs) return null
+        // Tight 1.8s budget + 90s circuit breaker so stalled/failing cloud TTS never delays spoken sentences
+        val audio = withTimeoutOrNull(1_800L) {
             client.synthesize(sentence, currentPersonality).getOrNull()
         }
-        return audio?.takeIf { it.pcmBytes.isNotEmpty() && speechGeneration.get() == token }
+        val valid = audio?.takeIf { it.pcmBytes.isNotEmpty() && speechGeneration.get() == token }
+        if (valid == null && speechGeneration.get() == token) {
+            magpieBlockedUntilMs = System.currentTimeMillis() + 90_000L
+        }
+        return valid
     }
 
     private fun splitIntoSpeechSentences(text: String): List<String> {

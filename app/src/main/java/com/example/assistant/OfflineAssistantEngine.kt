@@ -34,7 +34,7 @@ object OfflineAssistantEngine {
     ): Boolean {
         val lower = prompt.trim().lowercase(Locale.US)
         if (lower.isBlank()) return false
-        if (isGreetingOrIdentity(lower)) return true
+        if (isGreetingOrIdentity(lower) || isFastSocialBanter(prompt)) return true
         if (tryEvaluateMath(lower) != null) return true
         if (isMemoryQuery(lower)) return true
         if (isLearnedAppsQuery(lower)) return true
@@ -56,15 +56,31 @@ object OfflineAssistantEngine {
         val lower = trimmed.lowercase(Locale.US)
 
         // 1. Conversational greetings / identity / readiness
-        if (isGreetingOrIdentity(lower)) {
+        if (isGreetingOrIdentity(lower) || isFastSocialBanter(trimmed)) {
+            val cleanLower = lower.replace(Regex("[!?.,:;]+"), " ").replace(Regex("\\s+"), " ").trim()
             return when {
-                lower.contains("how are you") || lower.contains("how's it going") || lower.contains("hows it going") ->
-                    "Doing well and running right on your device, Sir — ready whenever you are." to "Local Assistant"
-                lower.contains("who are you") ->
+                cleanLower.contains("how are you") ||
+                    cleanLower.contains("how's it going") ||
+                    cleanLower.contains("hows it going") ||
+                    cleanLower.contains("how is it going") ||
+                    cleanLower.contains("how you doing") ||
+                    cleanLower.contains("how are things") ->
+                    "Doing great and running smoothly, Sir — what would you like to do?" to "Local Assistant"
+                cleanLower.contains("what's up") || cleanLower.contains("whats up") ->
+                    "Right here and ready, Sir. What are we working on?" to "Local Assistant"
+                cleanLower.contains("are you there") ||
+                    cleanLower.contains("are you listening") ||
+                    cleanLower.contains("you there") ||
+                    cleanLower.contains("you awake") ->
+                    "Right here and listening, Sir. Go ahead." to "Local Assistant"
+                cleanLower.contains("who are you") ||
+                    cleanLower.contains("what is your name") ||
+                    cleanLower.contains("what's your name") ||
+                    cleanLower.contains("whats your name") ->
                     "I'm ZYRAX, your personal AI and phone co-pilot, Sir. You can also call me Zy, Rax, Zee, or Zax anytime." to "Local Assistant"
-                lower.contains("thank") ->
+                cleanLower.contains("thank") ->
                     "Anytime, Sir." to "Local Assistant"
-                lower.contains("what can you do") || lower.contains("how can you help") ->
+                cleanLower.contains("what can you do") || cleanLower.contains("how can you help") ->
                     "I can open and navigate your apps, take screenshots, tap or scroll anywhere on screen, toggle Quick Settings, read notifications, manage schedules, recall memories, and search online via NVIDIA NIM, Sir." to "Local Assistant"
                 else -> {
                     val cal = java.util.Calendar.getInstance()
@@ -264,6 +280,42 @@ object OfflineAssistantEngine {
             "hi", "hello", "hey", "yo", "sup",
             "good morning", "morning", "good afternoon", "good evening", "good night",
             "morning report", "morning ideas"
+        )
+    }
+
+    fun isFastSocialBanter(rawPrompt: String): Boolean {
+        val clean = rawPrompt.lowercase(Locale.US)
+            .replace(Regex("[!?.,:;]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isBlank()) return false
+        val stripped = clean.replace(
+            Regex("\\b(zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zy|zee|rax|zax|zyx|raxxy|boss|chief|buddy|copilot|please|hey|yo)\\b"),
+            ""
+        ).replace(Regex("\\s+"), " ").trim()
+        return stripped in setOf(
+            "how are you",
+            "how are you doing",
+            "how you doing",
+            "how's it going",
+            "hows it going",
+            "how is it going",
+            "how are things",
+            "what's up",
+            "whats up",
+            "thank you",
+            "thanks",
+            "thank you so much",
+            "thanks a lot",
+            "who are you",
+            "what are you",
+            "what is your name",
+            "what's your name",
+            "whats your name",
+            "are you there",
+            "are you listening",
+            "you there",
+            "you awake"
         )
     }
 

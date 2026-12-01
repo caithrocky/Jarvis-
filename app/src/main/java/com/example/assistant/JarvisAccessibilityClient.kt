@@ -59,7 +59,7 @@ object JarvisAccessibilityClient {
         return runCatching {
             syncIpcExecutor.submit(Callable {
                 callIpcBlocking(context, method, extras)
-            }).get(650L, TimeUnit.MILLISECONDS)
+            }).get(380L, TimeUnit.MILLISECONDS)
         }.getOrNull()
     }
 
@@ -68,6 +68,15 @@ object JarvisAccessibilityClient {
         if (local != null && JarvisAccessibilityService.isConnected.value) {
             _isConnected.value = true
             return true
+        }
+        if (!AccessibilityDiagnostics.isServiceEnabledInSettings(context)) {
+            _isConnected.value = false
+            return false
+        }
+        if (AccessibilityDiagnostics.isBoundInSystemServiceList(context) == false) {
+            _isConnected.value = false
+            bgScope.launch { syncDiagnostics(context) }
+            return false
         }
         if (_isConnected.value) return true
         val res = runShortBlockingIpc(context, JarvisA11yBridgeContract.METHOD_GET_HEALTH)
@@ -150,6 +159,9 @@ object JarvisAccessibilityClient {
         val local = JarvisAccessibilityService.activeInstance()
         if (local != null) {
             local.applyVisualFeedbackSettings(showTap, showHighlight, showScroll)
+            return
+        }
+        if (!AccessibilityDiagnostics.isServiceEnabledInSettings(context)) {
             return
         }
         val args = Bundle().apply {
@@ -814,10 +826,19 @@ object JarvisAccessibilityClient {
     }
 
     suspend fun takeScreenshotSmart(context: Context): ScreenActionResult {
-        val local = JarvisAccessibilityService.activeInstance()
-        if (local != null) return local.takeScreenshotSmart()
-        return with(JarvisA11yBridgeContract) {
-            callIpc(context, METHOD_TAKE_SCREENSHOT).toScreenActionResult()
+        com.example.voice.JarvisFloatingOrbService.temporarilyHideForCapture(true)
+        return try {
+            kotlinx.coroutines.delay(90L)
+            val local = JarvisAccessibilityService.activeInstance()
+            if (local != null) {
+                local.takeScreenshotSmart()
+            } else {
+                with(JarvisA11yBridgeContract) {
+                    callIpc(context, METHOD_TAKE_SCREENSHOT).toScreenActionResult()
+                }
+            }
+        } finally {
+            com.example.voice.JarvisFloatingOrbService.temporarilyHideForCapture(false)
         }
     }
 

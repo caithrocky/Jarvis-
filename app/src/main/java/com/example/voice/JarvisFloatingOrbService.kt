@@ -77,6 +77,7 @@ class JarvisFloatingOrbService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeServiceRef = java.lang.ref.WeakReference(this)
         AccessibilityDiagnostics.installUncaughtExceptionReporter(applicationContext ?: this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
     }
@@ -118,6 +119,7 @@ class JarvisFloatingOrbService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeServiceRef?.get() === this) activeServiceRef = null
         serviceScope.cancel()
         orbView?.stopAnim()
         rootContainer?.let { view ->
@@ -955,6 +957,16 @@ class JarvisFloatingOrbService : Service() {
         const val ACTION_STOP = "com.example.voice.FLOATING_ORB_STOP"
         const val EXTRA_EXPAND = "extra_expand"
         const val EXTRA_START_LISTEN = "extra_start_listen"
+
+        @Volatile
+        private var activeServiceRef: java.lang.ref.WeakReference<JarvisFloatingOrbService>? = null
+
+        fun temporarilyHideForCapture(hide: Boolean) {
+            val svc = activeServiceRef?.get() ?: return
+            svc.rootContainer?.post {
+                svc.rootContainer?.visibility = if (hide) View.INVISIBLE else View.VISIBLE
+            }
+        }
 
         fun start(context: Context, expandBubble: Boolean = false, startListening: Boolean = false) {
             if (!Settings.canDrawOverlays(context)) return

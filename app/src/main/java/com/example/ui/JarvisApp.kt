@@ -94,6 +94,7 @@ import com.example.assistant.AccessibilityHealthState
 import com.example.data.local.JarvisUserSettings
 import com.example.domain.model.AssistantUiMode
 import com.example.ui.components.HudGlassCard
+import com.example.ui.components.ScreenHelperDisclosureDialog
 import com.example.ui.components.StatusBadge
 import com.example.ui.screens.CredentialsVaultScreen
 import com.example.ui.screens.HistoryScreen
@@ -330,7 +331,8 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                 onCycleHudHeadline = viewModel::cycleHudHeadline,
                                 onTriggerSuggestion = viewModel::triggerOrScheduleSuggestion,
                                 onRunAutomationNow = viewModel::runAutomationNow,
-                                onDeleteAutomation = viewModel::deleteAutomation
+                                onDeleteAutomation = viewModel::deleteAutomation,
+                                onOpenScreenHelperDialog = { showScreenHelperDisclosure = true }
                             )
                         } else {
                             Column(
@@ -447,27 +449,11 @@ fun JarvisApp(viewModel: JarvisViewModel) {
         }
 
         if (showScreenHelperDisclosure) {
-            AlertDialog(
-                onDismissRequest = { showScreenHelperDisclosure = false },
-                title = { Text("Enable ZYRAX Screen Helper?") },
-                text = {
-                    Text(
-                        "Turning on ZYRAX in Android Accessibility Settings lets ZYRAX read visible screen elements, analyze open websites or apps, fill your encrypted credentials on command, guide ID photo or OTP steps, and navigate Back/Home/Settings. Passwords remain on your device and are never logged."
-                    )
-                },
-                confirmButton = {
-                    Button(onClick = {
-                        showScreenHelperDisclosure = false
-                        openAccessibilitySettings()
-                    }) {
-                        Text("Open Accessibility Settings")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showScreenHelperDisclosure = false }) {
-                        Text("Cancel")
-                    }
-                }
+            ScreenHelperDisclosureDialog(
+                healthState = uiState.accessibilityHealthState,
+                lastFailure = uiState.accessibilityLastFailure,
+                onDismiss = { showScreenHelperDisclosure = false },
+                onOpenAccessibilitySettings = openAccessibilitySettings
             )
         }
 

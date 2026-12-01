@@ -328,12 +328,12 @@ object JarvisSystemAssistant {
     )
 
     private val conversationalLeadRegex = Regex(
-        "^(?:can\\s+you\\s+please|can\\s+you|could\\s+you\\s+please|could\\s+you|would\\s+you\\s+please|would\\s+you|will\\s+you\\s+please|will\\s+you|i\\s+need\\s+you\\s+to|i\\s+want\\s+you\\s+to|kindly|please\\s+just|just)\\s+",
+        "^(?:hey\\s+can\\s+you|yo\\s+can\\s+you|can\\s+you\\s+please|can\\s+you|could\\s+you\\s+kindly|could\\s+you\\s+please|could\\s+you|would\\s+you\\s+mind|would\\s+you\\s+please|would\\s+you|will\\s+you\\s+please|will\\s+you|please\\s+go\\s+ahead\\s+and|go\\s+ahead\\s+and|help\\s+me\\s+to|help\\s+me|i\\s+need\\s+you\\s+to|i\\s+want\\s+you\\s+to|kindly|please\\s+just|quickly|just)\\s+",
         RegexOption.IGNORE_CASE
     )
 
     private val conversationalTailRegex = Regex(
-        "\\s+(?:for\\s+me(?:\\s+right\\s+now|\\s+now)?|right\\s+now)$",
+        "\\s+(?:for\\s+me(?:\\s+right\\s+now|\\s+now|\\s+please)?|right\\s+now|right\\s+away|please|quickly|asap)$",
         RegexOption.IGNORE_CASE
     )
 
@@ -460,6 +460,16 @@ object JarvisSystemAssistant {
                             } else {
                                 refined.add(cmd)
                             }
+                        }
+                        SystemIntentKind.GLOBAL_NAV -> {
+                            val prev = refined.lastOrNull()
+                            if (cmd.primaryArg == "screenshot" &&
+                                prev?.kind == SystemIntentKind.GLOBAL_NAV &&
+                                prev.primaryArg == "quick_settings"
+                            ) {
+                                refined.removeAt(refined.lastIndex)
+                            }
+                            refined.add(cmd)
                         }
                         else -> refined.add(cmd)
                     }
@@ -739,7 +749,13 @@ object JarvisSystemAssistant {
         }
 
         when {
-            lower == "go back" || lower == "navigate back" || lower == "press back" ->
+            lower == "go back" ||
+                lower == "go back a page" ||
+                lower == "go back one page" ||
+                lower == "back one page" ||
+                lower == "navigate back" ||
+                lower == "press back" ||
+                lower == "back a page" ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "back")
             lower == "go home" || lower == "go to phone home" || lower == "home screen" || lower == "exit to home" ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "home")
@@ -749,7 +765,8 @@ object JarvisSystemAssistant {
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "notifications")
             lower == "close notifications" || lower == "dismiss notifications" || lower == "hide notifications" ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "dismiss_notifications")
-            lower == "open quick settings" || lower == "show quick settings" || lower == "control center" ->
+            lower == "open quick settings" || lower == "show quick settings" || lower == "control center" ||
+                lower == "pull down quick settings" || lower == "swipe down quick settings" ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "quick_settings")
             lower == "split screen" || lower == "toggle split screen" || lower == "open split screen" || lower == "enter split screen" ->
                 return ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, "split_screen")
@@ -1686,13 +1703,18 @@ object JarvisSystemAssistant {
 
     private fun isScreenshotPhrase(lower: String): Boolean {
         if (lower in setOf(
+                "ss", "take ss", "take a ss", "shoot screen", "shoot the screen",
                 "screenshot", "screen shot", "screenshot this", "screenshot now",
                 "screenshot the screen", "screenshot my screen", "screenshot this screen",
                 "take a screenshot", "take screenshot", "take a screen shot", "take screen shot",
-                "capture screen", "capture the screen", "capture a screenshot", "capture screenshot",
+                "take a picture of my screen", "take picture of screen", "take photo of screen",
+                "capture screen", "capture the screen", "capture my screen", "capture a screenshot", "capture screenshot",
                 "screen capture", "grab a screenshot", "grab screenshot",
                 "snap a screenshot", "snap screenshot", "snap the screen",
-                "save a screenshot", "save screenshot"
+                "save a screenshot", "save screenshot", "save this screen",
+                "i need a screenshot", "i want a screenshot", "can you screenshot",
+                "screenshot via quick settings", "screenshot using quick settings",
+                "use quick settings to take a screenshot", "open quick settings to take a screenshot"
             )
         ) {
             return true
@@ -1706,7 +1728,9 @@ object JarvisSystemAssistant {
             lower.contains("capture screenshot") ||
             lower.contains("grab a screenshot") ||
             lower.contains("screenshot of this") ||
-            lower.contains("screenshot this screen")
+            lower.contains("screenshot this screen") ||
+            lower.contains("screenshot via quick settings") ||
+            lower.contains("screenshot using quick settings")
     }
 
     private fun mapQuickSettingsVerb(verb: String): String = when {
@@ -1760,13 +1784,13 @@ object JarvisSystemAssistant {
             lower.contains("continuous scroll") || lower.contains("auto scroll") || lower.contains("autoscroll")
         val modifier = when {
             continuous -> "continuous"
-            lower.contains("fast") || lower.contains("far") || lower.contains("a lot") -> "fast"
-            lower.contains("slow") || lower.contains("slightly") || lower.contains("little") -> "slow"
+            lower.contains("fast") || lower.contains("far") || lower.contains("a lot") || lower.contains("more") -> "fast"
+            lower.contains("slow") || lower.contains("slightly") || lower.contains("little") || lower.contains("a bit") -> "slow"
             else -> "single"
         }
 
         val dirMatch = Regex(
-            "^(?:please\\s+)?(?:keep\\s+scrolling|continuously\\s+scroll|continuous\\s+scroll|auto[- ]?scroll|free[- ]?roam\\s+scroll|scroll|pan)(?:\\s+diagonally)?\\s+(up[- ]?left|up\\s+and\\s+left|up[- ]?right|up\\s+and\\s+right|down[- ]?left|down\\s+and\\s+left|down[- ]?right|down\\s+and\\s+right|left|right|up|down)(?:\\s+(?:slowly|fast|a\\s+lot|far|slightly|a\\s+little|continuously))?$",
+            "^(?:please\\s+)?(?:keep\\s+scrolling|continuously\\s+scroll|continuous\\s+scroll|auto[- ]?scroll|free[- ]?roam\\s+scroll|scroll|pan)(?:\\s+diagonally)?\\s+(up[- ]?left|up\\s+and\\s+left|up[- ]?right|up\\s+and\\s+right|down[- ]?left|down\\s+and\\s+left|down[- ]?right|down\\s+and\\s+right|left|right|up|down)(?:\\s+(?:slowly|fast|a\\s+lot|far|more|slightly|a\\s+little|a\\s+bit|continuously))?$",
             RegexOption.IGNORE_CASE
         ).find(lower) ?: return null
 

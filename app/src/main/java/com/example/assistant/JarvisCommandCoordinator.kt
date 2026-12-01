@@ -19,6 +19,7 @@ import com.example.data.remote.JarvisAiResult
 import com.example.data.remote.NewsAndResearchEngine
 import com.example.data.remote.NvidiaNimClient
 import com.example.data.remote.WebKnowledgeClient
+import com.example.domain.model.AiModelOption
 import com.example.domain.model.JarvisChoiceActivity
 import com.example.domain.model.TaskExecutionProgress
 import com.example.domain.model.TaskStage
@@ -501,17 +502,23 @@ class JarvisCommandCoordinator(
             _streamingReply.value = ""
             updateTaskProgress(TaskStage.PLANNING, "Thinking", "Consulting AI & live context...")
 
+            val looksLikeTask = looksLikeDeviceTaskRequest(prompt)
+            val needsLiveScreen = promptNeedsLiveScreen(prompt, looksLikeTask)
             val a11yFastConnected = JarvisAccessibilityClient.isConnectedFast(context)
             val isOnline = OfflineAssistantEngine.isNetworkConnected(context)
             val lfmInstalled = offlineModelManager?.isLfmModelInstalled() == true
             val canUseLfmOffline = currentSettings.autoOfflineSwitchEnabled && lfmInstalled && localLfmEngine != null
 
             val contextBundle = coroutineScope {
-                val diagJob = async(Dispatchers.IO) { JarvisAccessibilityClient.syncDiagnostics(context) }
+                val diagJob = if (needsLiveScreen) async(Dispatchers.IO) { JarvisAccessibilityClient.syncDiagnostics(context) } else null
                 val mapJob = async(Dispatchers.IO) {
-                    if (a11yFastConnected) JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 72) else ""
+                    if (needsLiveScreen && a11yFastConnected) {
+                        JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 72)
+                    } else ""
                 }
-                val learnedJob = async(Dispatchers.IO) { deviceLearningEngine.buildCompactKnowledgeContext(prompt) }
+                val learnedJob = async(Dispatchers.IO) {
+                    if (looksLikeTask) deviceLearningEngine.buildCompactKnowledgeContext(prompt) else null
+                }
                 val webJob = async(Dispatchers.IO) {
                     if (isOnline && shouldLookupOnline(prompt)) {
                         withTimeoutOrNull(1800L) { webClient.searchInternet(prompt) }
@@ -521,19 +528,25 @@ class JarvisCommandCoordinator(
                 val memJob = async(Dispatchers.IO) {
                     if (currentSettings.memoryEnabled) localRepo.getRecentMemories() else emptyList()
                 }
-                val diag = diagJob.await()
+                val diag = diagJob?.await()
                 val connectedNow = a11yFastConnected ||
                     JarvisAccessibilityClient.isConnected.value ||
-                    diag.state == AccessibilityHealthState.CONNECTED ||
-                    diag.state == AccessibilityHealthState.OPERATIONAL
-                val rawMap = mapJob.await().let { initial ->
-                    if (initial.isBlank() && !a11yFastConnected && connectedNow) {
-                        JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 72)
-                    } else {
-                        initial
+                    diag?.state == AccessibilityHealthState.CONNECTED ||
+                    diag?.state == AccessibilityHealthState.OPERATIONAL
+                val rawMap = if (!needsLiveScreen) {
+                    ""
+                } else {
+                    mapJob.await().let { initial ->
+                        if (initial.isBlank() && !a11yFastConnected && connectedNow) {
+                            JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 72)
+                        } else {
+                            initial
+                        }
                     }
                 }
-                val summary = if (rawMap.isNotBlank()) {
+                val summary = if (!needsLiveScreen) {
+                    null
+                } else if (rawMap.isNotBlank()) {
                     null
                 } else if (connectedNow) {
                     JarvisAccessibilityClient.readScreenSummary(context)
@@ -587,10 +600,14 @@ class JarvisCommandCoordinator(
             )
 
             // Prepare sentence-by-sentence streaming voice pipeline for non-task conversational replies;
-            // device-task prompts must execute & verify real results BEFORE JARVIS speaks confirmation.
-            val looksLikeTask = looksLikeDeviceTaskRequest(prompt)
+            // device-task prompts must execute & verify real results BEFORE ZYRAX speaks confirmation.
             val allowStreamingVoice = currentSettings.voiceOutputEnabled && !voiceEngine.isMuted.value
             val allowStreamingProse = isOnline && allowStreamingVoice && !looksLikeTask
+            val looksLikeDeepRequest = Regex(
+                "\\b(explain|detailed|detail|step by step|guide|compare|analyze|analysis|write|essay|code|summarize|summary|list all|why)\\b",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(prompt)
+            val chatMaxTokens = if (!looksLikeTask && !looksLikeDeepRequest) 640 else 2048
             var streamSpeechToken = -1
             var streamedSentenceCursor = 0
             var sawBracketInStream = false
@@ -607,38 +624,49 @@ class JarvisCommandCoordinator(
                     )
                 } ?: JarvisAiResult.Error("On-device LFM2.5 model took too long, Sir.")
             } else {
-                withTimeoutOrNull(24_000L) {
-                    nimClient.chatWithStreaming(
-                        userPrompt = prompt,
-                        modelId = currentSettings.selectedModelId,
-                        history = history,
-                        memories = memories,
-                        snapshot = snapshot,
-                        onPartialToken = { partial ->
-                            val (visiblePartial, _) = JarvisSystemAssistant.extractAndStripAiActions(partial)
-                            _streamingReply.value = visiblePartial
+                callNimWithFastFallback(
+                    userPrompt = prompt,
+                    primaryModelId = currentSettings.selectedModelId,
+                    history = history,
+                    memories = memories,
+                    snapshot = snapshot,
+                    maxTokens = chatMaxTokens,
+                    compactPrompt = false,
+                    fastConversational = !looksLikeTask,
+                    primaryFirstTokenWaitMs = 5_500L,
+                    primaryTotalWaitMs = if (looksLikeTask) 22_000L else 18_000L,
+                    fallbackTotalWaitMs = 9_500L,
+                    onFallbackTriggered = {
+                        streamSpeechToken = -1
+                        streamedSentenceCursor = 0
+                        sawBracketInStream = false
+                        _streamingReply.value = ""
+                        updateTaskProgress(TaskStage.PLANNING, "Fast AI Fallback", "Switching to fast Nemotron 4B...")
+                    },
+                    onPartialToken = { partial ->
+                        val (visiblePartial, _) = JarvisSystemAssistant.extractAndStripAiActions(partial)
+                        _streamingReply.value = visiblePartial
 
-                            if (allowStreamingProse && !sawBracketInStream) {
-                                if (partial.contains('[')) {
-                                    sawBracketInStream = true
-                                } else if (visiblePartial.length > streamedSentenceCursor) {
-                                    val unseen = visiblePartial.substring(streamedSentenceCursor)
-                                    val sentenceBreak = findSentenceBoundary(unseen)
-                                    if (sentenceBreak > 0) {
-                                        val sentence = unseen.substring(0, sentenceBreak).trim()
-                                        streamedSentenceCursor += sentenceBreak
-                                        if (sentence.length >= 6) {
-                                            if (streamSpeechToken == -1) {
-                                                streamSpeechToken = voiceEngine.beginStreamingSpeechSession()
-                                            }
-                                            voiceEngine.enqueueStreamingSpeechSentence(streamSpeechToken, sentence)
+                        if (allowStreamingProse && !sawBracketInStream) {
+                            if (partial.contains('[')) {
+                                sawBracketInStream = true
+                            } else if (visiblePartial.length > streamedSentenceCursor) {
+                                val unseen = visiblePartial.substring(streamedSentenceCursor)
+                                val sentenceBreak = findSentenceBoundary(unseen)
+                                if (sentenceBreak > 0) {
+                                    val sentence = unseen.substring(0, sentenceBreak).trim()
+                                    streamedSentenceCursor += sentenceBreak
+                                    if (sentence.length >= 6) {
+                                        if (streamSpeechToken == -1) {
+                                            streamSpeechToken = voiceEngine.beginStreamingSpeechSession()
                                         }
+                                        voiceEngine.enqueueStreamingSpeechSentence(streamSpeechToken, sentence)
                                     }
                                 }
                             }
                         }
-                    )
-                } ?: JarvisAiResult.Error("Cloud response timed out, Sir — please try again.")
+                    }
+                )
             }
 
             // Automatic seamless fallback to LFM2.5 1.2B if NIM fails/unconfigured (when not handled by simple local shortcut)
@@ -1631,18 +1659,20 @@ class JarvisCommandCoordinator(
                     )
                 } ?: JarvisAiResult.Error("On-device step planner took too long, Sir.")
             } else {
-                val nimRes = withTimeoutOrNull(11_000L) {
-                    nimClient.chatWithStreaming(
-                        userPrompt = promptForAgent,
-                        modelId = settings.selectedModelId,
-                        history = emptyList(),
-                        memories = emptyList(),
-                        snapshot = snapshot,
-                        maxTokens = 260,
-                        compactPrompt = true,
-                        onPartialToken = {}
-                    )
-                } ?: JarvisAiResult.Error("Cloud step planner timed out, Sir.")
+                val nimRes = callNimWithFastFallback(
+                    userPrompt = promptForAgent,
+                    primaryModelId = settings.selectedModelId,
+                    history = emptyList(),
+                    memories = emptyList(),
+                    snapshot = snapshot,
+                    maxTokens = 260,
+                    compactPrompt = true,
+                    fastConversational = false,
+                    primaryFirstTokenWaitMs = 4_800L,
+                    primaryTotalWaitMs = 9_500L,
+                    fallbackTotalWaitMs = 7_500L,
+                    onPartialToken = {}
+                )
                 if (nimRes !is JarvisAiResult.Success && canUseLfmOffline) {
                     withTimeoutOrNull(14_000L) {
                         localLfmEngine!!.generateReply(
@@ -1795,6 +1825,17 @@ class JarvisCommandCoordinator(
         if (commands.isEmpty()) {
             if (OfflineAssistantEngine.isConversationalGreeting(prompt)) {
                 return DirectCommandOutcome(buildFreshGreetingBrief(), "Daily Greeting & Brief", true)
+            }
+            if (OfflineAssistantEngine.isFastSocialBanter(prompt)) {
+                val (banterReply, banterTag) = OfflineAssistantEngine.answerOffline(
+                    context = context,
+                    prompt = prompt,
+                    memories = emptyList(),
+                    learnedApps = emptyList(),
+                    learnedWorkflows = emptyList(),
+                    screenSummary = null
+                )
+                return DirectCommandOutcome(banterReply, banterTag, true)
             }
             return trySmartForegroundShortcut(prompt)
         }
@@ -2101,6 +2142,105 @@ class JarvisCommandCoordinator(
             }
         }
         return null
+    }
+
+    private fun promptNeedsLiveScreen(prompt: String, looksLikeTask: Boolean): Boolean {
+        if (looksLikeTask) return true
+        val lower = prompt.lowercase(Locale.US)
+        return Regex(
+            "\\b(screen|this|here|page|visible|showing|see on|what'?s on|whats on|read|app|chat|message|button|menu|setting|whatsapp|instagram|tiktok|youtube|chrome|alarm|clock|battery|status)\\b"
+        ).containsMatchIn(lower)
+    }
+
+    private suspend fun callNimWithFastFallback(
+        userPrompt: String,
+        primaryModelId: String,
+        history: List<com.example.data.local.ConversationMessageEntity>,
+        memories: List<com.example.data.local.MemoryFactEntity>,
+        snapshot: NvidiaNimClient.LiveContextSnapshot,
+        maxTokens: Int,
+        compactPrompt: Boolean,
+        fastConversational: Boolean,
+        primaryFirstTokenWaitMs: Long,
+        primaryTotalWaitMs: Long,
+        fallbackTotalWaitMs: Long,
+        onFallbackTriggered: () -> Unit = {},
+        onPartialToken: (String) -> Unit
+    ): JarvisAiResult {
+        val resolvedPrimary = AiModelOption.normalizeModelId(primaryModelId)
+        val fastModelId = "nvidia/nemotron-mini-4b-instruct"
+        if (resolvedPrimary == fastModelId) {
+            return withTimeoutOrNull(primaryTotalWaitMs) {
+                nimClient.chatWithStreaming(
+                    userPrompt = userPrompt,
+                    modelId = resolvedPrimary,
+                    history = history,
+                    memories = memories,
+                    snapshot = snapshot,
+                    maxTokens = maxTokens,
+                    compactPrompt = compactPrompt,
+                    fastConversational = fastConversational,
+                    onPartialToken = onPartialToken
+                )
+            } ?: JarvisAiResult.Error("Cloud response timed out, Sir — please try again.")
+        }
+
+        val firstTokenArrived = java.util.concurrent.atomic.AtomicBoolean(false)
+        val primaryResult: JarvisAiResult = coroutineScope {
+            val primaryJob = async {
+                withTimeoutOrNull(primaryTotalWaitMs) {
+                    nimClient.chatWithStreaming(
+                        userPrompt = userPrompt,
+                        modelId = resolvedPrimary,
+                        history = history,
+                        memories = memories,
+                        snapshot = snapshot,
+                        maxTokens = maxTokens,
+                        compactPrompt = compactPrompt,
+                        fastConversational = fastConversational,
+                        onPartialToken = { partial ->
+                            if (partial.isNotBlank()) firstTokenArrived.set(true)
+                            onPartialToken(partial)
+                        }
+                    )
+                } ?: JarvisAiResult.Error("Primary cloud model timed out, Sir.")
+            }
+            val watchdogJob = launch {
+                delay(primaryFirstTokenWaitMs)
+                if (!firstTokenArrived.get() && primaryJob.isActive) {
+                    primaryJob.cancel()
+                }
+            }
+            val awaited = runCatching { primaryJob.await() }.getOrElse {
+                JarvisAiResult.Error("Primary cloud model stalled before first token.")
+            }
+            watchdogJob.cancel()
+            awaited
+        }
+
+        if (primaryResult is JarvisAiResult.Success || primaryResult is JarvisAiResult.ConfigurationRequired) {
+            return primaryResult
+        }
+
+        if (!OfflineAssistantEngine.isNetworkConnected(context)) {
+            return primaryResult
+        }
+
+        onFallbackTriggered()
+        val fallbackAttempt = withTimeoutOrNull(fallbackTotalWaitMs) {
+            nimClient.chatWithStreaming(
+                userPrompt = userPrompt,
+                modelId = fastModelId,
+                history = history,
+                memories = memories,
+                snapshot = snapshot,
+                maxTokens = minOf(maxTokens, 768),
+                compactPrompt = compactPrompt,
+                fastConversational = fastConversational,
+                onPartialToken = onPartialToken
+            )
+        }
+        return if (fallbackAttempt is JarvisAiResult.Success) fallbackAttempt else primaryResult
     }
 
     private fun looksLikeDeviceTaskRequest(prompt: String): Boolean {

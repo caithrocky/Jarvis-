@@ -6,16 +6,21 @@ import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.DeadObjectException
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.text.InputType
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -33,6 +38,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.Normalizer
 import java.util.Locale
 import kotlin.coroutines.resume
@@ -319,7 +325,13 @@ class JarvisAccessibilityService : AccessibilityService() {
             }.getOrNull()
 
             AccessibilityDiagnostics.onServiceConnected(appCtx, info)
-            runHealthProbe()
+            // Return from onServiceConnected() immediately; probe live windows cleanly right after system bind completes.
+            serviceScope.launch {
+                delay(280L)
+                if (instance === this@JarvisAccessibilityService && _isConnected.value) {
+                    runHealthProbe()
+                }
+            }
         } catch (t: Throwable) {
             AccessibilityDiagnostics.markMalfunction(applicationContext ?: this, "onServiceConnected", t)
         }
@@ -393,6 +405,11 @@ class JarvisAccessibilityService : AccessibilityService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Running inside :a11y keeps this service isolated when MainActivity task is swiped away.
         runCatching { super.onTaskRemoved(rootIntent) }
+    }
+
+    override fun onLowMemory() {
+        lastIndexedNodes = emptyList()
+        super.onLowMemory()
     }
 
     override fun onDestroy() {
@@ -2704,7 +2721,9 @@ class JarvisAccessibilityService : AccessibilityService() {
                                 AccessibilityDiagnostics.onGestureResult(appCtx, actionName, accepted = true, completed = true)
                                 serviceScope.launch {
                                     delay(90L)
-                                    safeDispatchGesture(buildPinchGesture(), "${actionName}_step2")
+                                    if (instance === this@JarvisAccessibilityService && _isConnected.value) {
+                                        safeDispatchGesture(buildPinchGesture(), "${actionName}_step2")
+                                    }
                                 }
                             }
 
@@ -3401,33 +3420,36 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Multi-strategy screenshot capture:
-     * 1) Direct GLOBAL_ACTION_TAKE_SCREENSHOT
-     * 2) Clear active overlays & retry GLOBAL_ACTION_TAKE_SCREENSHOT (fixes OEM overlay blocks)
-     * 3) Open Android Quick Settings (scanning pages) & tap Screenshot / Screen capture tile
-     * 4) Perform OEM 3-finger downward swipe gesture after closing shade
+     * Multi-strategy screenshot capture across all OEM Android ROMs:
+     * 1) Clear overlays + GLOBAL_ACTION_TAKE_SCREENSHOT (API 28+)
+     * 2) Open Quick Settings / OEM Control Center & tap Screenshot / S-capture tile
+     * 3) Android 11+ AccessibilityService.takeScreenshot(Display.DEFAULT_DISPLAY) -> MediaStore Screenshots PNG
+     * 4) Pre-Android 11 fallback: 3-finger downward swipe
      */
     suspend fun takeScreenshotSmart(): ScreenActionResult {
         return try {
+            runCatching { overlayManager?.clearOverlays() }
+            delay(60L)
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 if (performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)) {
-                    return ScreenActionResult(true, "Screenshot taken.")
+                    return ScreenActionResult(true, "Screenshot saved, Sir.")
                 }
-                // Clear floating highlight overlays that can block screenshot calls on some OEM ROMs
-                runCatching { overlayManager?.clearOverlays() }
                 delay(150L)
                 if (performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)) {
-                    return ScreenActionResult(true, "Screenshot taken.")
+                    return ScreenActionResult(true, "Screenshot saved, Sir.")
                 }
             }
 
-            // Fallback: Open Quick Settings & tap the Screenshot / Screen capture tile
+            // Fallback 1: Open Quick Settings / Control Center & tap Screenshot / S-capture tile
             val qsKeywords = listOf(
                 "screenshot",
                 "screen shot",
                 "screen capture",
                 "capture screen",
                 "take screenshot",
+                "s-capture",
+                "partial screenshot",
                 "snip"
             )
             val qsResult = toggleQuickSettingsTile(
@@ -3436,37 +3458,114 @@ class JarvisAccessibilityService : AccessibilityService() {
                 longPress = false
             )
             if (qsResult.success) {
-                return ScreenActionResult(true, "Screenshot taken via Quick Settings.")
+                return ScreenActionResult(true, "Screenshot captured via Quick Settings, Sir.")
             }
 
-            // Close Quick Settings before attempting hardware/OEM 3-finger gesture fallback
+            // Close shade cleanly before direct pixel capture or 3-finger fallback
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
             } else {
                 performGlobalAction(GLOBAL_ACTION_BACK)
+                delay(180L)
+                performGlobalAction(GLOBAL_ACTION_BACK)
             }
-            delay(260L)
+            delay(420L)
 
-            val threeFingerOk = performThreeFingerSwipe("down")
-            if (threeFingerOk.success) {
-                return ScreenActionResult(true, "Triggered screenshot with a three-finger swipe.")
+            // Fallback 2 (Android 11+ / API 30+): Native Accessibility pixel capture -> MediaStore Screenshots
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val directSave = captureAndSaveScreenshotViaAccessibilityApi()
+                if (directSave.success) {
+                    return directSave
+                }
+            }
+
+            // Fallback 3 (Android 9-10 only, where API 30 pixel capture is unavailable)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                val threeFingerOk = performThreeFingerSwipe("down")
+                if (threeFingerOk.success) {
+                    return ScreenActionResult(true, "Triggered screenshot with a three-finger swipe, Sir.")
+                }
             }
 
             ScreenActionResult(
                 false,
-                "I tried the screenshot shortcut, Quick Settings, and a three-finger swipe, but this screen blocks captures right now."
+                "I tried the screenshot shortcut, Quick Settings, and direct capture, but this screen restricts screenshots right now."
             )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             AccessibilityDiagnostics.recordNonFatalError("takeScreenshotSmart", t, applicationContext ?: this)
-            ScreenActionResult(false, "I ran into an issue trying to capture the screenshot.")
+            ScreenActionResult(false, "I ran into an issue trying to capture the screenshot, Sir.")
+        }
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureAndSaveScreenshotViaAccessibilityApi(): ScreenActionResult {
+        val appCtx = applicationContext ?: this
+        val capturedBitmap: Bitmap? = withTimeoutOrNull(4_000L) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    takeScreenshot(
+                        Display.DEFAULT_DISPLAY,
+                        mainExecutor,
+                        object : TakeScreenshotCallback {
+                            override fun onSuccess(screenshot: ScreenshotResult) {
+                                val bmp = runCatching {
+                                    val hw = screenshot.hardwareBuffer
+                                    try {
+                                        val wrapped = Bitmap.wrapHardwareBuffer(hw, screenshot.colorSpace)
+                                        val soft = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                                        wrapped?.recycle()
+                                        soft
+                                    } finally {
+                                        hw.close()
+                                    }
+                                }.getOrNull()
+                                if (cont.isActive) cont.resume(bmp) else bmp?.recycle()
+                            }
+
+                            override fun onFailure(errorCode: Int) {
+                                if (cont.isActive) cont.resume(null)
+                            }
+                        }
+                    )
+                } catch (_: Throwable) {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        }
+        val bmp = capturedBitmap ?: return ScreenActionResult(false, "Hardware screen capture unavailable here.")
+        val savedOk = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching {
+                val fileName = "ZYRAX_Screenshot_${System.currentTimeMillis()}.png"
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Screenshots")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = appCtx.contentResolver
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching false
+                resolver.openOutputStream(uri)?.use { out ->
+                    if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) return@runCatching false
+                } ?: return@runCatching false
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                true
+            }.getOrDefault(false)
+        }
+        bmp.recycle()
+        return if (savedOk) {
+            ScreenActionResult(true, "Screenshot captured and saved to Screenshots, Sir.")
+        } else {
+            ScreenActionResult(false, "Couldn't write the screenshot to Gallery right now.")
         }
     }
 
     /**
-     * Opens Android Quick Settings, flips across QS pages if needed, and taps or long-presses
-     * any Quick Settings tile (Wi-Fi, Bluetooth, Flashlight, Mobile Data, Hotspot, DND, Auto-Rotate, Battery Saver, Dark Theme, Screenshot, etc.).
+     * Opens Android Quick Settings / OEM Control Center, expands split shades & flips across QS pages if needed,
+     * and taps or long-presses any Quick Settings tile.
      */
     suspend fun toggleQuickSettingsTile(
         keywords: List<String>,
@@ -3482,14 +3581,13 @@ class JarvisAccessibilityService : AccessibilityService() {
 
             var opened = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
             if (!opened) {
-                // Fallback for OEM ROMs that occasionally reject GLOBAL_ACTION_QUICK_SETTINGS: pull from top-right edge
                 val edgeTry = performEdgeSwipe("top_right")
                 if (!edgeTry.success) {
                     return ScreenActionResult(false, "Android blocked opening Quick Settings right now.")
                 }
                 opened = true
             }
-            delay(460L)
+            delay(420L)
 
             suspend fun findTileInSystemUi(): AccessibilityNodeInfo? {
                 val roots = allInteractiveRoots(includeInputMethod = false, includeSystem = true)
@@ -3498,14 +3596,20 @@ class JarvisAccessibilityService : AccessibilityService() {
                     traverseNodes(root) { node ->
                         if (bestNode != null || !safeIsVisible(node)) return@traverseNodes
                         val pkg = safePackageName(node).lowercase(Locale.US)
-                        if (pkg.isNotBlank() && !pkg.contains("systemui") && !pkg.contains("android")) return@traverseNodes
+                        if (pkg == packageName.lowercase(Locale.US)) return@traverseNodes
                         val text = safeText(node).lowercase(Locale.US)
                         val desc = safeContentDesc(node).lowercase(Locale.US)
                         val res = safeResName(node).lowercase(Locale.US)
                         val combined = "$text $desc $res"
                         val matched = cleanKeywords.any { kw -> combined.contains(kw) }
-                        if (matched && (safeIsClickable(node) || safeIsCheckable(node) || findClickableAncestorBounds(node, 4) != null)) {
-                            bestNode = node
+                        if (matched) {
+                            val hasBounds = findClickableAncestorBounds(node, 6) != null ||
+                                safeIsClickable(node) ||
+                                safeIsCheckable(node) ||
+                                (safeBounds(node).let { it.width() > 16 && it.height() > 16 })
+                            if (hasBounds) {
+                                bestNode = node
+                            }
                         }
                     }
                     if (bestNode != null) return bestNode
@@ -3518,11 +3622,18 @@ class JarvisAccessibilityService : AccessibilityService() {
                 // On two-stage notification shades, a second downward pull expands the full Quick Settings grid
                 val dm = resources.displayMetrics
                 val expandPath = Path().apply {
-                    moveTo(dm.widthPixels * 0.50f, dm.heightPixels * 0.22f)
-                    lineTo(dm.widthPixels * 0.50f, dm.heightPixels * 0.62f)
+                    moveTo(dm.widthPixels * 0.50f, dm.heightPixels * 0.16f)
+                    lineTo(dm.widthPixels * 0.50f, dm.heightPixels * 0.66f)
                 }
                 dispatchGestureSuspend(GestureDescription.StrokeDescription(expandPath, 0L, 220L), "qs_expand_panel")
                 delay(320L)
+                matchedTile = findTileInSystemUi()
+            }
+
+            if (matchedTile == null) {
+                // On split-shade OEM ROMs (HiOS/XOS/HyperOS), swipe from top-right corner to reveal Control Center tiles
+                performEdgeSwipe("top_right")
+                delay(360L)
                 matchedTile = findTileInSystemUi()
             }
 
@@ -3564,7 +3675,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                 }
             }
 
-            val rect = findClickableAncestorBounds(tileNode, maxDepth = 4) ?: safeBounds(tileNode)
+            val rect = findClickableAncestorBounds(tileNode, maxDepth = 6) ?: safeBounds(tileNode)
             if (longPress) {
                 return if (rect.width() > 6 && rect.height() > 6) {
                     longPressBoundsCenter(rect, tileLabel, tileNode)
@@ -4070,44 +4181,58 @@ class JarvisAccessibilityService : AccessibilityService() {
     ): Boolean {
         val appCtx = applicationContext ?: this
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return suspendCancellableCoroutine { cont ->
-            try {
-                val accepted = dispatchGesture(
-                    gesture,
-                    object : GestureResultCallback() {
-                        override fun onCompleted(gestureDescription: GestureDescription?) {
-                            AccessibilityDiagnostics.onGestureResult(appCtx, actionName, accepted = true, completed = true)
-                            if (cont.isActive) cont.resume(true)
-                        }
+        val timeoutMs = (stroke.duration + 3_500L).coerceIn(4_000L, 6_500L)
+        val completedResult = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    val accepted = dispatchGesture(
+                        gesture,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                AccessibilityDiagnostics.onGestureResult(appCtx, actionName, accepted = true, completed = true)
+                                if (cont.isActive) cont.resume(true)
+                            }
 
-                        override fun onCancelled(gestureDescription: GestureDescription?) {
-                            AccessibilityDiagnostics.onGestureResult(
-                                appCtx,
-                                actionName,
-                                accepted = true,
-                                completed = false,
-                                reason = "cancelled"
-                            )
-                            if (cont.isActive) cont.resume(false)
-                        }
-                    },
-                    null
-                )
-                if (!accepted && cont.isActive) {
-                    AccessibilityDiagnostics.onGestureResult(
-                        appCtx,
-                        actionName,
-                        accepted = false,
-                        completed = false,
-                        reason = "rejected synchronously"
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                AccessibilityDiagnostics.onGestureResult(
+                                    appCtx,
+                                    actionName,
+                                    accepted = true,
+                                    completed = false,
+                                    reason = "cancelled"
+                                )
+                                if (cont.isActive) cont.resume(false)
+                            }
+                        },
+                        null
                     )
-                    cont.resume(false)
+                    if (!accepted && cont.isActive) {
+                        AccessibilityDiagnostics.onGestureResult(
+                            appCtx,
+                            actionName,
+                            accepted = false,
+                            completed = false,
+                            reason = "rejected synchronously"
+                        )
+                        cont.resume(false)
+                    }
+                } catch (t: Throwable) {
+                    AccessibilityDiagnostics.recordNonFatalError("dispatchGestureSuspend[$actionName]", t, appCtx)
+                    if (cont.isActive) cont.resume(false)
                 }
-            } catch (t: Throwable) {
-                AccessibilityDiagnostics.recordNonFatalError("dispatchGestureSuspend[$actionName]", t, appCtx)
-                if (cont.isActive) cont.resume(false)
             }
         }
+        if (completedResult == null) {
+            AccessibilityDiagnostics.onGestureResult(
+                appCtx,
+                actionName,
+                accepted = true,
+                completed = false,
+                reason = "timed out after ${timeoutMs}ms"
+            )
+            return false
+        }
+        return completedResult
     }
 
     /**

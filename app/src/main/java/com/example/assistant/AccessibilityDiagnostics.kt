@@ -7,6 +7,7 @@ import android.os.Process
 import android.provider.Settings
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -170,6 +171,27 @@ object AccessibilityDiagnostics {
         }.getOrDefault(false)
     }
 
+    /**
+     * Checks Android's live [AccessibilityManager] active-service list.
+     * Returns `false` when `Use ZYRAX` is ON in Settings.Secure yet Android stopped or flagged
+     * the service as malfunctioning (`mCrashedServices`), or `null` if unavailable.
+     */
+    fun isBoundInSystemServiceList(context: Context): Boolean? {
+        return runCatching {
+            val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                ?: return@runCatching null
+            val enabledList = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                ?: return@runCatching null
+            val expected = ComponentName(context, JarvisAccessibilityService::class.java)
+            enabledList.any { info ->
+                val si = info.resolveInfo?.serviceInfo
+                val parsedId = ComponentName.unflattenFromString(info.id.orEmpty())
+                (si != null && si.packageName == expected.packageName && si.name == expected.className) ||
+                    (parsedId != null && parsedId.packageName == expected.packageName && parsedId.className == expected.className)
+            }
+        }.getOrNull()
+    }
+
     fun onServiceCreate(context: Context) {
         val appContext = context.applicationContext ?: context
         loadPersistedState(appContext)
@@ -328,21 +350,31 @@ object AccessibilityDiagnostics {
         if (actuallyConnected) {
             isConnectingFlag = false
         }
+        val systemBound = if (permEnabled && !actuallyConnected && !isConnectingFlag) {
+            isBoundInSystemServiceList(appContext)
+        } else {
+            null
+        }
+        val killedOrFlaggedBySystem = permEnabled && !actuallyConnected && !isConnectingFlag && (systemBound == false)
 
         val state = resolveHealthState(
             permissionEnabledInSettings = permEnabled,
             isConnecting = isConnectingFlag,
             isServiceConnected = actuallyConnected,
             hasOperationalProof = hasOperationalProofFlag,
-            malfunctionRecorded = malfunctionFlag
+            malfunctionRecorded = malfunctionFlag || killedOrFlaggedBySystem
         )
 
-        val lastFail = _lastFailureReason.value
+        val lastFail = _lastFailureReason.value ?: if (killedOrFlaggedBySystem) {
+            "Stopped by Android/OEM after closing app (toggle Use ZYRAX Off -> On & Lock ZYRAX in Recents)"
+        } else {
+            null
+        }
         val detail = when (state) {
             AccessibilityHealthState.PERMISSION_DISABLED ->
                 "Permission disabled in Android Accessibility Settings"
             AccessibilityHealthState.PERMISSION_ENABLED_NOT_CONNECTED ->
-                "Permission enabled, waiting for Android to bind JarvisAccessibilityService"
+                "Permission enabled, waiting for Android to bind ZYRAX Screen Helper"
             AccessibilityHealthState.CONNECTING ->
                 "Binding to Android accessibility framework..."
             AccessibilityHealthState.CONNECTED ->
@@ -350,8 +382,12 @@ object AccessibilityDiagnostics {
             AccessibilityHealthState.OPERATIONAL ->
                 "Operational: window inspection, node actions & gestures verified"
             AccessibilityHealthState.MALFUNCTION_DETECTED ->
-                lastFail?.let { "Malfunction detected: $it" }
-                    ?: "Service disconnected unexpectedly while enabled in Settings"
+                if (killedOrFlaggedBySystem && !malfunctionFlag) {
+                    "Stopped by Android/OEM after app close — tap Repair to toggle Off/On & Lock in Recents"
+                } else {
+                    lastFail?.let { "Malfunction detected: $it" }
+                        ?: "Service disconnected unexpectedly while enabled in Settings"
+                }
         }
 
         _healthState.value = state

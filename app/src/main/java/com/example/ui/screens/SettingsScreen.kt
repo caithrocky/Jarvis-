@@ -73,6 +73,7 @@ import com.example.domain.model.AiModelOption
 import com.example.domain.model.VoicePersonality
 import com.example.ui.JarvisUiState
 import com.example.ui.components.HudGlassCard
+import com.example.ui.components.ScreenHelperDisclosureDialog
 import com.example.ui.components.StatusBadge
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.ElectricBlue
@@ -962,23 +963,11 @@ fun SettingsScreen(
     }
 
     if (showScreenDisclosure) {
-        AlertDialog(
-            onDismissRequest = { showScreenDisclosure = false },
-            title = { Text("Enable ZYRAX Screen Helper?") },
-            text = {
-                Text(
-                    "Enabling Accessibility lets ZYRAX read visible screen items, analyze open websites or apps, fill saved credentials when permitted, guide ID/OTP steps, tap buttons, scroll, and perform Back/Home navigation."
-                )
-            },
-            confirmButton = {
-                Button(onClick = {
-                    showScreenDisclosure = false
-                    onOpenAccessibilitySettings()
-                }) { Text("Open Accessibility Settings") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showScreenDisclosure = false }) { Text("Cancel") }
-            }
+        ScreenHelperDisclosureDialog(
+            healthState = uiState.accessibilityHealthState,
+            lastFailure = uiState.accessibilityLastFailure,
+            onDismiss = { showScreenDisclosure = false },
+            onOpenAccessibilitySettings = onOpenAccessibilitySettings
         )
     }
 }

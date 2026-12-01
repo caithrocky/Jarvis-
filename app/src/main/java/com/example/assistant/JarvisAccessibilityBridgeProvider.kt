@@ -13,6 +13,7 @@ import android.os.Bundle
 import com.example.security.SecureCredentialStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal object JarvisA11yBridgeContract {
     fun uri(context: Context): Uri = Uri.parse("content://${context.packageName}.a11ybridge")
@@ -238,7 +239,8 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
         val params = extras ?: Bundle.EMPTY
         val svc = JarvisAccessibilityService.activeInstance()
 
-        return when (method) {
+        return try {
+            when (method) {
             JarvisA11yBridgeContract.METHOD_GET_HEALTH -> buildHealthBundle(appCtx, svc)
 
             JarvisA11yBridgeContract.METHOD_RUN_HEALTH_PROBE -> {
@@ -497,7 +499,7 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 val res = if (svc == null) {
                     disconnectedResult()
                 } else {
-                    runBlocking(Dispatchers.Main.immediate) { svc.clickNodeByTextSmart(target, autoScroll) }
+                    runSuspendBridgeAction(method, appCtx) { svc.clickNodeByTextSmart(target, autoScroll) }
                 }
                 with(JarvisA11yBridgeContract) { res.toBundle() }
             }
@@ -508,7 +510,7 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 val res = if (svc == null) {
                     disconnectedResult()
                 } else {
-                    runBlocking(Dispatchers.Main.immediate) { svc.scrollAndFindText(target, maxScrolls) }
+                    runSuspendBridgeAction(method, appCtx) { svc.scrollAndFindText(target, maxScrolls) }
                 }
                 with(JarvisA11yBridgeContract) { res.toBundle() }
             }
@@ -519,7 +521,7 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 val res = if (svc == null) {
                     disconnectedResult()
                 } else {
-                    runBlocking(Dispatchers.Main.immediate) { svc.longPressNodeByTextSmart(target, autoScroll) }
+                    runSuspendBridgeAction(method, appCtx) { svc.longPressNodeByTextSmart(target, autoScroll) }
                 }
                 with(JarvisA11yBridgeContract) { res.toBundle() }
             }
@@ -659,7 +661,7 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 val res = if (svc == null) {
                     disconnectedResult()
                 } else {
-                    runBlocking(Dispatchers.Main.immediate) { svc.performHoldAndDragSweep(target, dir) }
+                    runSuspendBridgeAction(method, appCtx) { svc.performHoldAndDragSweep(target, dir) }
                 }
                 with(JarvisA11yBridgeContract) { res.toBundle() }
             }
@@ -680,7 +682,9 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 val res = if (svc == null) {
                     disconnectedResult()
                 } else {
-                    runBlocking(Dispatchers.Main.immediate) { svc.toggleQuickSettingsTile(keywords, desiredOn, lp) }
+                    runSuspendBridgeAction(method, appCtx, timeoutMs = 11_000L) {
+                        svc.toggleQuickSettingsTile(keywords, desiredOn, lp)
+                    }
                 }
                 with(JarvisA11yBridgeContract) { res.toBundle() }
             }
@@ -690,7 +694,7 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 val res = if (svc == null) {
                     disconnectedResult()
                 } else {
-                    runBlocking(Dispatchers.Main.immediate) { svc.closeCurrentSettingsScreen(setting) }
+                    runSuspendBridgeAction(method, appCtx) { svc.closeCurrentSettingsScreen(setting) }
                 }
                 with(JarvisA11yBridgeContract) { res.toBundle() }
             }
@@ -719,7 +723,7 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 val res = if (svc == null) {
                     disconnectedResult()
                 } else {
-                    runBlocking(Dispatchers.Main.immediate) { svc.takeScreenshotSmart() }
+                    runSuspendBridgeAction(method, appCtx, timeoutMs = 12_000L) { svc.takeScreenshotSmart() }
                 }
                 with(JarvisA11yBridgeContract) { res.toBundle() }
             }
@@ -735,7 +739,7 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 val res = if (svc == null) {
                     disconnectedResult()
                 } else {
-                    runBlocking(Dispatchers.Main.immediate) { svc.performPowerAction(mode) }
+                    runSuspendBridgeAction(method, appCtx) { svc.performPowerAction(mode) }
                 }
                 with(JarvisA11yBridgeContract) { res.toBundle() }
             }
@@ -745,7 +749,7 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 val res = if (svc == null) {
                     disconnectedResult()
                 } else {
-                    runBlocking(Dispatchers.Main.immediate) { svc.performPatternUnlock(dots) }
+                    runSuspendBridgeAction(method, appCtx) { svc.performPatternUnlock(dots) }
                 }
                 with(JarvisA11yBridgeContract) { res.toBundle() }
             }
@@ -767,6 +771,37 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
             }
 
             else -> Bundle().apply { putBoolean(JarvisA11yBridgeContract.KEY_OK, false) }
+            }
+        } catch (t: Throwable) {
+            AccessibilityDiagnostics.recordNonFatalError("Bridge.call[$method]", t, appCtx)
+            Bundle().apply {
+                putBoolean(JarvisA11yBridgeContract.KEY_OK, false)
+                putString(
+                    JarvisA11yBridgeContract.KEY_MSG,
+                    "ZYRAX recovered from a temporary Screen Helper hitch, Sir."
+                )
+            }
+        }
+    }
+
+    private fun runSuspendBridgeAction(
+        methodName: String,
+        appCtx: Context,
+        timeoutMs: Long = 10_000L,
+        block: suspend () -> ScreenActionResult
+    ): ScreenActionResult {
+        return runCatching {
+            runBlocking(Dispatchers.Default) {
+                withTimeoutOrNull(timeoutMs) {
+                    block()
+                } ?: ScreenActionResult(
+                    false,
+                    "That screen step timed out safely so ZYRAX Screen Helper stays responsive, Sir."
+                )
+            }
+        }.getOrElse { err ->
+            AccessibilityDiagnostics.recordNonFatalError("Bridge[$methodName]", err, appCtx)
+            ScreenActionResult(false, "ZYRAX recovered from a temporary Screen Helper hitch, Sir.")
         }
     }
 

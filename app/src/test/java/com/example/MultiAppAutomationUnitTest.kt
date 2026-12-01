@@ -707,5 +707,42 @@ class MultiAppAutomationUnitTest {
         assertEquals(SystemIntentKind.QUICK_SETTINGS_TILE, blueLightOff?.kind)
         assertEquals("blue light", blueLightOff?.primaryArg)
         assertEquals("off", blueLightOff?.secondaryArg)
+
+        // Expanded shorthand & Quick Settings screenshot routes + redundant quick_settings collapse
+        for (phrase in listOf(
+            "ss",
+            "take a ss",
+            "shoot screen",
+            "take a picture of my screen",
+            "i need a screenshot",
+            "screenshot via quick settings",
+            "screenshot using quick settings",
+            "save this screen",
+            "hey can you take a ss quickly"
+        )) {
+            val parsed = JarvisSystemAssistant.parseCommand(phrase)
+            assertEquals("Expected GLOBAL_NAV(screenshot) for '$phrase'", SystemIntentKind.GLOBAL_NAV, parsed?.kind)
+            assertEquals("screenshot", parsed?.primaryArg)
+        }
+
+        val qsAndShot = JarvisSystemAssistant.parseCommands("open quick settings and take a screenshot")
+        assertEquals(1, qsAndShot.size)
+        assertEquals(SystemIntentKind.GLOBAL_NAV, qsAndShot[0].kind)
+        assertEquals("screenshot", qsAndShot[0].primaryArg)
+
+        val scrollABit = JarvisSystemAssistant.parseCommand("scroll down a bit")
+        assertEquals(SystemIntentKind.FREE_ROAM_SCROLL, scrollABit?.kind)
+        assertEquals("down", scrollABit?.primaryArg)
+
+        val helpGoBack = JarvisSystemAssistant.parseCommand("help me go back a page")
+        assertEquals(SystemIntentKind.GLOBAL_NAV, helpGoBack?.kind)
+        assertEquals("back", helpGoBack?.primaryArg)
+
+        // Zero-latency conversational banter matching
+        assertTrue(com.example.assistant.OfflineAssistantEngine.isFastSocialBanter("how are you"))
+        assertTrue(com.example.assistant.OfflineAssistantEngine.isFastSocialBanter("Yo Zy, what's up?"))
+        assertTrue(com.example.assistant.OfflineAssistantEngine.isFastSocialBanter("thank you zyrax"))
+        assertFalse(com.example.assistant.OfflineAssistantEngine.isFastSocialBanter("what is the weather today"))
+        assertFalse(com.example.assistant.OfflineAssistantEngine.isFastSocialBanter("take a screenshot"))
     }
 }

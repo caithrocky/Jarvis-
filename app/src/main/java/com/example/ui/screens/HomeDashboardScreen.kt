@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,6 +59,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.assistant.AccessibilityHealthState
 import com.example.assistant.FuturisticMissionSuggestion
 import com.example.assistant.JarvisHudIntelligence
 import com.example.assistant.ScheduledAutomationEngine
@@ -92,7 +94,8 @@ fun HomeDashboardScreen(
     onCycleHudHeadline: () -> Unit,
     onTriggerSuggestion: (FuturisticMissionSuggestion) -> Unit,
     onRunAutomationNow: (ScheduledAutomationEntity) -> Unit,
-    onDeleteAutomation: (Long) -> Unit
+    onDeleteAutomation: (Long) -> Unit,
+    onOpenScreenHelperDialog: () -> Unit = {}
 ) {
     val triggerVoice = {
         if (!hasMicPermission) onRequestMicPermission() else onOrbTap()
@@ -566,6 +569,50 @@ fun HomeDashboardScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    val showHelperRepairBanner =
+                        uiState.accessibilityHealthState == AccessibilityHealthState.MALFUNCTION_DETECTED ||
+                            uiState.accessibilityHealthState == AccessibilityHealthState.PERMISSION_ENABLED_NOT_CONNECTED
+
+                    if (showHelperRepairBanner) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0x3DFF5E5E))
+                                .border(1.dp, Color(0x88FF7A7A), RoundedCornerShape(16.dp))
+                                .clickable(onClick = onOpenScreenHelperDialog)
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .testTag("home_repair_helper_banner"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = "Screen Helper needs repair",
+                                tint = WarningAmber,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Screen Helper stopped — Tap to repair",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Toggle ZYRAX Off -> On in Accessibility & set Battery Unrestricted",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFFFD6D6),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }

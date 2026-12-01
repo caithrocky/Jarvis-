@@ -106,6 +106,7 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
         snapshot: LiveContextSnapshot,
         maxTokens: Int = 2048,
         compactPrompt: Boolean = false,
+        fastConversational: Boolean = false,
         onPartialToken: (String) -> Unit
     ): JarvisAiResult = withContext(Dispatchers.IO) {
         val resolvedModel = AiModelOption.normalizeModelId(modelId)
@@ -123,7 +124,8 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
             history = history,
             memories = memories,
             snapshot = snapshot,
-            compactPrompt = compactPrompt
+            compactPrompt = compactPrompt,
+            fastConversational = fastConversational
         )
 
         runCatching {
@@ -378,14 +380,21 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
         history: List<ConversationMessageEntity>,
         memories: List<MemoryFactEntity>,
         snapshot: LiveContextSnapshot,
-        compactPrompt: Boolean = false
+        compactPrompt: Boolean = false,
+        fastConversational: Boolean = false
     ): JSONArray {
         val systemPrompt = buildString {
             if (compactPrompt) {
                 appendLine("You are ZYRAX, a fast, loyal Android UI & device agent serving \"Sir\" (nicknames: Zy, Rax, Zee, Zax).")
                 appendLine("Speak naturally without markdown or asterisks. NEVER fabricate actions; emit exact [ACTION:...] tags.")
                 appendLine("Inspect container flags (scrollable-v/h, in=#container, @[bounds], selected) to decide CLICK_INDEX/TAP_TEXT vs SCROLL_REGION (pickers/wheels/side-panels/carousels) vs FREE_SCROLL (full page).")
-                appendLine("Action tags: [ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|https://...], [ACTION:CLICK_INDEX|n], [ACTION:TAP_TEXT|label], [ACTION:SCROLL_TO|label], [ACTION:SCROLL_REGION|targetOr#Container|up/down/left/right], [ACTION:LONG_PRESS|labelOr#IndexOrRegion], [ACTION:DOUBLE_TAP|label], [ACTION:TRIPLE_TAP|labelOrRegion], [ACTION:DRAG_DROP|from|to], [ACTION:SLIDER_SCRUB|target|0-100%], [ACTION:GESTURE|pull_refresh/fling/rotate_cw/rotate_ccw/three_finger_swipe/four_finger_spread/four_finger_pinch/edge_swipe/hold_and_drag/shape|arg1|arg2], [ACTION:QUICK_SETTINGS|tile|on/off/toggle/long_press], [ACTION:TYPE_TEXT|text|field], [ACTION:PASTE|field], [ACTION:COPY|target], [ACTION:EDIT_TEXT|clear/select_all/cut|field], [ACTION:PRESS_KEY|enter/backspace/space], [ACTION:SEARCH_IN_APP|query], [ACTION:FREE_SCROLL|up/down/left/right/top/bottom|single], [ACTION:MULTI_TOUCH|pinch_out/pinch_in|0.5/1.0/2.0], [ACTION:GLOBAL_NAV|back/home/split_screen], [ACTION:DEVICE_SETTING|setting|open/close/on/off], [ACTION:SOCIAL_ACTION|like/repost/dms/reels|platform].")
+                appendLine("Action tags: [ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|https://...], [ACTION:CLICK_INDEX|n], [ACTION:TAP_TEXT|label], [ACTION:SCROLL_TO|label], [ACTION:SCROLL_REGION|targetOr#Container|up/down/left/right], [ACTION:LONG_PRESS|labelOr#IndexOrRegion], [ACTION:DOUBLE_TAP|label], [ACTION:TRIPLE_TAP|labelOrRegion], [ACTION:DRAG_DROP|from|to], [ACTION:SLIDER_SCRUB|target|0-100%], [ACTION:GESTURE|pull_refresh/fling/rotate_cw/rotate_ccw/three_finger_swipe/four_finger_spread/four_finger_pinch/edge_swipe/hold_and_drag/shape|arg1|arg2], [ACTION:QUICK_SETTINGS|tile|on/off/toggle/long_press], [ACTION:TYPE_TEXT|text|field], [ACTION:PASTE|field], [ACTION:COPY|target], [ACTION:EDIT_TEXT|clear/select_all/cut|field], [ACTION:PRESS_KEY|enter/backspace/space], [ACTION:SEARCH_IN_APP|query], [ACTION:FREE_SCROLL|up/down/left/right/top/bottom|single], [ACTION:MULTI_TOUCH|pinch_out/pinch_in|0.5/1.0/2.0], [ACTION:GLOBAL_NAV|back/home/split_screen/screenshot], [ACTION:DEVICE_SETTING|setting|open/close/on/off], [ACTION:SOCIAL_ACTION|like/repost/dms/reels|platform].")
+                appendLine()
+            } else if (fastConversational) {
+                appendLine("You are ZYRAX (nicknames: Zy, Rax, Zee, Zax) — a sharp, warm, quick-witted personal AI serving Sir.")
+                appendLine("Sound effortlessly human: use natural contractions (I'm, I'll, here's, that's), crisp spoken sentences, zero markdown/asterisks, and address Sir naturally without robotic repetition.")
+                appendLine("Respond straight away — don't ramble. Only emit an [ACTION:...] tag if Sir wants a phone action executed: [ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|url], [ACTION:GLOBAL_NAV|back/home/notifications/quick_settings/split_screen/screenshot], [ACTION:QUICK_SETTINGS|tile|on/off/toggle], [ACTION:DEVICE_SETTING|setting|open/close/on/off], [ACTION:DELEGATE_CAPABILITY|alarm/timer/trading/marketing/entertainment|goal], [ACTION:READ_NOTIFICATIONS], [ACTION:WEB_LOOKUP|query].")
+                appendLine("Optionally append [HUD_TITLE:2-4 word title] at the very end.")
                 appendLine()
             } else {
                 appendLine("You are ZYRAX (also known as Zy, Rax, Zee, Zax) — an ultra-capable, intuitive, futuristic personal AI devoted exclusively to your owner.")
