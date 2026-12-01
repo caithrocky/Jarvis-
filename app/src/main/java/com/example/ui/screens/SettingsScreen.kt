@@ -100,6 +100,7 @@ fun SettingsScreen(
     onUpdateVoiceSpeed: (Float) -> Unit,
     onToggleAlwaysOn: (Boolean) -> Unit,
     onToggleVoiceOutput: (Boolean) -> Unit,
+    onToggleRoboticFallback: (Boolean) -> Unit = {},
     onPreviewVoice: () -> Unit,
     onToggleMemory: (Boolean) -> Unit,
     onClearMemories: () -> Unit,
@@ -565,9 +566,16 @@ fun SettingsScreen(
                 )
                 SettingToggleRow(
                     title = "Spoken Neural Responses",
-                    subtitle = "Speaks with NVIDIA Magpie Neural Voice (zero robotic TTS)",
+                    subtitle = "Speaks strictly with your chosen NVIDIA Magpie Neural Voice (never switches to unlisted voices)",
                     checked = settings.voiceOutputEnabled,
                     onCheckedChange = onToggleVoiceOutput
+                )
+                SettingToggleRow(
+                    title = "Offline Device Voice Fallback",
+                    subtitle = "OFF by default so ZYRAX never switches to the phone's robotic voice if Magpie is slow or offline",
+                    checked = settings.allowRoboticLocalTtsFallback,
+                    onCheckedChange = onToggleRoboticFallback,
+                    testTag = "toggle_robotic_tts_fallback"
                 )
                 Spacer(Modifier.height(8.dp))
                 Text("NVIDIA Magpie Voice (${VoicePersonality.entries.size} Voices)", style = MaterialTheme.typography.labelLarge)

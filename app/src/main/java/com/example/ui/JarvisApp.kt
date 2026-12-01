@@ -404,6 +404,7 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onUpdateVoiceSpeed = viewModel::updateVoiceSpeed,
                                             onToggleAlwaysOn = viewModel::toggleAlwaysOnVoice,
                                             onToggleVoiceOutput = viewModel::setVoiceOutputEnabled,
+                                            onToggleRoboticFallback = viewModel::setAllowRoboticLocalTtsFallback,
                                             onPreviewVoice = viewModel::previewJarvisVoice,
                                             onToggleMemory = viewModel::setMemoryEnabled,
                                             onClearMemories = viewModel::clearAllMemories,

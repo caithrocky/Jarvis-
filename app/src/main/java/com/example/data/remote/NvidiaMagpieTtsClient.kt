@@ -11,6 +11,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 
 data class SynthesizedAudio(
     val pcmBytes: ByteArray,
@@ -24,6 +25,8 @@ data class SynthesizedAudio(
  * hosted on NVIDIA Cloud Functions (NVCF).
  */
 class NvidiaMagpieTtsClient(private val httpClient: OkHttpClient) {
+
+    private val rejectedEmotionVoices = ConcurrentHashMap.newKeySet<String>()
 
     suspend fun synthesize(
         text: String,
@@ -39,13 +42,22 @@ class NvidiaMagpieTtsClient(private val httpClient: OkHttpClient) {
 
         runCatching {
             val primaryVoice = personality.nimVoiceName
+            val segments = primaryVoice.split('.')
+            val baseVoice = if (segments.size > 3) segments.take(3).joinToString(".") else null
+
+            if (baseVoice != null && primaryVoice in rejectedEmotionVoices) {
+                return@runCatching executeSynthesizeCall(key, cleanText, baseVoice).getOrThrow()
+            }
+
             val firstTry = executeSynthesizeCall(key, cleanText, primaryVoice)
             if (firstTry.isSuccess) return@runCatching firstTry.getOrThrow()
 
-            // If an .Emotion suffix (4+ parts) was rejected by a container revision, retry base speaker name
-            val segments = primaryVoice.split('.')
-            if (segments.size > 3) {
-                val baseVoice = segments.take(3).joinToString(".")
+            // If an .Emotion suffix (4+ parts) was rejected by a container revision, cache and retry same speaker's base voice
+            if (baseVoice != null) {
+                val msg = firstTry.exceptionOrNull()?.message.orEmpty()
+                if ("HTTP 400" in msg || "HTTP 404" in msg || "HTTP 422" in msg) {
+                    rejectedEmotionVoices.add(primaryVoice)
+                }
                 val baseTry = executeSynthesizeCall(key, cleanText, baseVoice)
                 if (baseTry.isSuccess) return@runCatching baseTry.getOrThrow()
             }

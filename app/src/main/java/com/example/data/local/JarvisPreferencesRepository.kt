@@ -56,7 +56,8 @@ data class JarvisUserSettings(
     val orbInactivityTimeoutSeconds: Int = 45,
     val keepScreenAwakeWhileActive: Boolean = true,
     val deviceUnlockEnabled: Boolean = false,
-    val autoOfflineSwitchEnabled: Boolean = true
+    val autoOfflineSwitchEnabled: Boolean = true,
+    val allowRoboticLocalTtsFallback: Boolean = false
 ) {
     val operatingMode: TradingOperatingMode
         get() = when {
@@ -111,6 +112,7 @@ class JarvisPreferencesRepository(private val context: Context) {
         val KEEP_SCREEN_AWAKE = booleanPreferencesKey("keep_screen_awake_while_active")
         val DEVICE_UNLOCK_ENABLED = booleanPreferencesKey("device_unlock_enabled")
         val AUTO_OFFLINE_SWITCH_ENABLED = booleanPreferencesKey("auto_offline_switch_enabled")
+        val ALLOW_ROBOTIC_LOCAL_TTS_FALLBACK = booleanPreferencesKey("allow_robotic_local_tts_fallback")
     }
 
     val settingsFlow: Flow<JarvisUserSettings> = context.jarvisDataStore.data.map { prefs ->
@@ -185,7 +187,8 @@ class JarvisPreferencesRepository(private val context: Context) {
             orbInactivityTimeoutSeconds = (prefs[Keys.ORB_INACTIVITY_SECONDS] ?: 45).coerceIn(15, 300),
             keepScreenAwakeWhileActive = prefs[Keys.KEEP_SCREEN_AWAKE] ?: true,
             deviceUnlockEnabled = prefs[Keys.DEVICE_UNLOCK_ENABLED] ?: false,
-            autoOfflineSwitchEnabled = prefs[Keys.AUTO_OFFLINE_SWITCH_ENABLED] ?: true
+            autoOfflineSwitchEnabled = prefs[Keys.AUTO_OFFLINE_SWITCH_ENABLED] ?: true,
+            allowRoboticLocalTtsFallback = prefs[Keys.ALLOW_ROBOTIC_LOCAL_TTS_FALLBACK] ?: false
         )
     }
 
@@ -214,6 +217,10 @@ class JarvisPreferencesRepository(private val context: Context) {
 
     suspend fun setUseNvidiaMagpieVoice(enabled: Boolean) {
         context.jarvisDataStore.edit { it[Keys.USE_NVIDIA_MAGPIE_VOICE] = enabled }
+    }
+
+    suspend fun setAllowRoboticLocalTtsFallback(enabled: Boolean) {
+        context.jarvisDataStore.edit { it[Keys.ALLOW_ROBOTIC_LOCAL_TTS_FALLBACK] = enabled }
     }
 
     suspend fun setMemoryEnabled(enabled: Boolean) {

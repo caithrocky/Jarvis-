@@ -397,7 +397,8 @@ class JarvisCommandCoordinator(
             voiceEngine.configureVoice(
                 currentSettings.voicePersonality,
                 currentSettings.voiceSpeed,
-                currentSettings.useNvidiaMagpieVoice
+                currentSettings.useNvidiaMagpieVoice,
+                currentSettings.allowRoboticLocalTtsFallback
             )
             JarvisAccessibilityClient.applyVisualFeedbackSettingsAsync(
                 context = context,

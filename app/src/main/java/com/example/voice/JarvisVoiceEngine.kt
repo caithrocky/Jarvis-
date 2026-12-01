@@ -145,7 +145,11 @@ class JarvisVoiceEngine(
     private var continuousSession = false
     private var useNeuralNimTts = true
     @Volatile
+    private var allowRoboticLocalFallback = false
+    @Volatile
     private var magpieBlockedUntilMs = 0L
+    @Volatile
+    private var consecutiveMagpieFailures = 0
     private var currentPersonality = VoicePersonality.JARVIS_CLASSIC
     private var currentSpeed = VoicePersonality.JARVIS_CLASSIC.rate
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -187,7 +191,6 @@ class JarvisVoiceEngine(
     init {
         refreshBluetoothState()
         refreshSpeakerEnrollmentLabel()
-        ensureLocalTts()
     }
 
     fun refreshSpeakerEnrollmentLabel() {
@@ -276,13 +279,23 @@ class JarvisVoiceEngine(
         return next
     }
 
-    fun configureVoice(personality: VoicePersonality, speed: Float, useNvidiaMagpie: Boolean = true) {
+    fun configureVoice(
+        personality: VoicePersonality,
+        speed: Float,
+        useNvidiaMagpie: Boolean = true,
+        allowRoboticFallback: Boolean = false
+    ) {
+        if (currentPersonality != personality || (useNvidiaMagpie && !useNeuralNimTts)) {
+            magpieBlockedUntilMs = 0L
+            consecutiveMagpieFailures = 0
+        }
         currentPersonality = personality
         currentSpeed = speed
-        if (useNvidiaMagpie && !useNeuralNimTts) {
-            magpieBlockedUntilMs = 0L
-        }
         useNeuralNimTts = useNvidiaMagpie
+        allowRoboticLocalFallback = allowRoboticFallback
+        if (!allowRoboticFallback && localTts != null) {
+            runCatching { localTts?.stop() }
+        }
     }
 
     private fun ensureLocalTts() {
@@ -651,15 +664,25 @@ class JarvisVoiceEngine(
                             if (!isActive || speechGeneration.get() != token) break
                             if (synth != null && synth.pcmBytes.isNotEmpty()) {
                                 playPcmAudio(synth, token, followUpListen = false, completePipelineOnEnd = false)
-                            } else {
+                            } else if (allowRoboticLocalFallback) {
                                 withTimeoutOrNull(18_000L) {
                                     speakWithLocalTtsSuspend(cleanSentence, token)
                                 }
+                            } else {
+                                _statusDetail.value = "Neural voice (${currentPersonality.label}) unreachable — reply on screen"
+                                break
                             }
-                        } else {
+                        } else if (allowRoboticLocalFallback) {
                             withTimeoutOrNull(18_000L) {
                                 speakWithLocalTtsSuspend(cleanSentence, token)
                             }
+                        } else {
+                            _statusDetail.value = if (!isNetworkConnected()) {
+                                "Offline — neural voice paused (reply on screen)"
+                            } else {
+                                "Neural voice (${currentPersonality.label}) paused — reply on screen"
+                            }
+                            break
                         }
                     }
                 }
@@ -716,14 +739,20 @@ class JarvisVoiceEngine(
             isNetworkConnected()
 
         _phase.value = VoicePipelinePhase.SPEAKING_RESPONSE
-        _statusDetail.value = if (canUseMagpie) {
-            "Speaking (${currentPersonality.label})"
-        } else {
-            "Speaking (On-device voice)"
+        _statusDetail.value = when {
+            canUseMagpie -> "Speaking (${currentPersonality.label})"
+            allowRoboticLocalFallback -> "Speaking (On-device voice)"
+            !isNetworkConnected() -> "Offline — neural voice paused"
+            else -> "Neural voice unavailable — reply on screen"
         }
         startBargeInWatch(token)
 
         if (!canUseMagpie) {
+            if (!allowRoboticLocalFallback) {
+                // Never silently switch to an unlisted robotic Android TTS voice
+                onSpeechCompleted(followUpListen)
+                return
+            }
             activeNeuralJob = engineScope.launch {
                 try {
                     val spokeLocal = withTimeoutOrNull(22_000L) {
@@ -753,7 +782,7 @@ class JarvisVoiceEngine(
                 synthesizeWithMagpieRetry(chunks.first(), token)
             }
             try {
-                withTimeoutOrNull(45_000L) {
+                withTimeoutOrNull(55_000L) {
                     for (idx in chunks.indices) {
                         if (!isActive || speechGeneration.get() != token) {
                             prefetched?.cancel()
@@ -776,12 +805,16 @@ class JarvisVoiceEngine(
                             playPcmAudio(audio, token, followUpListen = false, completePipelineOnEnd = false)
                         } else {
                             prefetched?.cancel()
-                            val remaining = chunks.drop(idx).joinToString(" ")
-                            val spokeLocal = withTimeoutOrNull(22_000L) {
-                                speakWithLocalTtsSuspend(remaining, token)
-                            } == true
-                            if (!spokeLocal) {
-                                _statusDetail.value = "Voice unreachable — response shown on screen"
+                            if (allowRoboticLocalFallback) {
+                                val remaining = chunks.drop(idx).joinToString(" ")
+                                val spokeLocal = withTimeoutOrNull(22_000L) {
+                                    speakWithLocalTtsSuspend(remaining, token)
+                                } == true
+                                if (!spokeLocal) {
+                                    _statusDetail.value = "Voice unreachable — response shown on screen"
+                                }
+                            } else {
+                                _statusDetail.value = "Neural voice (${currentPersonality.label}) unreachable — reply on screen"
                             }
                             break
                         }
@@ -878,15 +911,30 @@ class JarvisVoiceEngine(
         if (speechGeneration.get() != token) return null
         val now = System.currentTimeMillis()
         if (now < magpieBlockedUntilMs) return null
-        // Tight 1.8s budget + 90s circuit breaker so stalled/failing cloud TTS never delays spoken sentences
-        val audio = withTimeoutOrNull(1_800L) {
-            client.synthesize(sentence, currentPersonality).getOrNull()
+
+        // Realistic 9s mobile network budget + 1 transient retry; cooldown only after 3 consecutive failures
+        for (attempt in 0..1) {
+            if (speechGeneration.get() != token) return null
+            val audio = withTimeoutOrNull(9_000L) {
+                client.synthesize(sentence, currentPersonality).getOrNull()
+            }
+            val valid = audio?.takeIf { it.pcmBytes.isNotEmpty() && speechGeneration.get() == token }
+            if (valid != null) {
+                consecutiveMagpieFailures = 0
+                magpieBlockedUntilMs = 0L
+                return valid
+            }
+            if (attempt == 0 && speechGeneration.get() == token) {
+                delay(120L)
+            }
         }
-        val valid = audio?.takeIf { it.pcmBytes.isNotEmpty() && speechGeneration.get() == token }
-        if (valid == null && speechGeneration.get() == token) {
-            magpieBlockedUntilMs = System.currentTimeMillis() + 90_000L
+        if (speechGeneration.get() == token) {
+            consecutiveMagpieFailures += 1
+            if (consecutiveMagpieFailures >= 3) {
+                magpieBlockedUntilMs = System.currentTimeMillis() + 15_000L
+            }
         }
-        return valid
+        return null
     }
 
     private fun splitIntoSpeechSentences(text: String): List<String> {

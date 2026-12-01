@@ -1033,4 +1033,12 @@ class JarvisEngineUnitTest {
         assertEquals(false, engine.isConversationalGreeting("Open Clock"))
         assertEquals(false, engine.isConversationalGreeting("scroll down"))
     }
+
+    @Test
+    fun `voice settings default to Magpie neural voice with robotic device fallback denied`() {
+        val defaults = com.example.data.local.JarvisUserSettings()
+        assertTrue(defaults.useNvidiaMagpieVoice)
+        assertEquals(false, defaults.allowRoboticLocalTtsFallback)
+        assertEquals(com.example.domain.model.VoicePersonality.JARVIS_CLASSIC, defaults.voicePersonality)
+    }
 }

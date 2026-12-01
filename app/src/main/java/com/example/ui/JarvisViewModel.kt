@@ -427,7 +427,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             settings.collect { s ->
-                voiceEngine.configureVoice(s.voicePersonality, s.voiceSpeed, s.useNvidiaMagpieVoice)
+                voiceEngine.configureVoice(
+                    s.voicePersonality,
+                    s.voiceSpeed,
+                    s.useNvidiaMagpieVoice,
+                    s.allowRoboticLocalTtsFallback
+                )
                 voiceEngine.setFluToleranceEnabled(s.voiceFluAdaptationEnabled)
             }
         }
@@ -575,6 +580,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun updateVoiceSpeed(speed: Float) = viewModelScope.launch { prefsRepo.updateVoiceSpeed(speed) }
     fun setVoiceOutputEnabled(enabled: Boolean) = viewModelScope.launch { prefsRepo.setVoiceOutputEnabled(enabled) }
     fun setUseNvidiaMagpieVoice(enabled: Boolean) = viewModelScope.launch { prefsRepo.setUseNvidiaMagpieVoice(enabled) }
+    fun setAllowRoboticLocalTtsFallback(enabled: Boolean) = viewModelScope.launch { prefsRepo.setAllowRoboticLocalTtsFallback(enabled) }
     fun setMemoryEnabled(enabled: Boolean) = viewModelScope.launch { prefsRepo.setMemoryEnabled(enabled) }
     fun setHighContrastHud(enabled: Boolean) = viewModelScope.launch { prefsRepo.setHighContrastHud(enabled) }
     fun setOrbInactivityTimeoutSeconds(seconds: Int) = viewModelScope.launch {
@@ -918,8 +924,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun previewJarvisVoice() {
+        val current = settings.value
+        voiceEngine.configureVoice(
+            current.voicePersonality,
+            current.voiceSpeed,
+            current.useNvidiaMagpieVoice,
+            current.allowRoboticLocalTtsFallback
+        )
         if (voiceEngine.isMediaVolumeZero()) {
             _uiState.update { it.copy(snackbarMessage = "Your device media volume is at 0 — turn volume up to hear ZYRAX.") }
+        } else if (!SecretsConfig.hasNvidiaNim && !current.allowRoboticLocalTtsFallback) {
+            _uiState.update {
+                it.copy(snackbarMessage = "Add an NVIDIA NIM key above to hear ${current.voicePersonality.label} (robotic device fallback is OFF).")
+            }
+            return
         }
         voiceEngine.speak(
             "Yes Sir, my voice systems are online and ready to help whenever you call.",
