@@ -341,6 +341,33 @@ object JarvisAccessibilityClient {
         }
     }
 
+    suspend fun findPersonCarefully(
+        context: Context,
+        query: String,
+        allowTabSwipes: Boolean = true
+    ): List<ContactCandidateMatch> {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.findPersonCarefully(query, allowTabSwipes)
+        val args = Bundle().apply {
+            putString(JarvisA11yBridgeContract.KEY_QUERY, query)
+            putBoolean(JarvisA11yBridgeContract.KEY_ALLOW_TAB_SWIPES, allowTabSwipes)
+        }
+        val res = callIpc(context, JarvisA11yBridgeContract.METHOD_FIND_PERSON_CAREFULLY, args) ?: return emptyList()
+        val indices = res.getIntArray(JarvisA11yBridgeContract.KEY_INDICES) ?: return emptyList()
+        val names = res.getStringArrayList(JarvisA11yBridgeContract.KEY_NAMES).orEmpty()
+        val subs = res.getStringArrayList(JarvisA11yBridgeContract.KEY_SUBS).orEmpty()
+        val rects = with(JarvisA11yBridgeContract) { res.readParcelableList<Rect>(KEY_RECTS) }.orEmpty()
+        return indices.indices.mapNotNull { i ->
+            val rect = rects.getOrNull(i) ?: return@mapNotNull null
+            ContactCandidateMatch(
+                index = indices[i],
+                displayName = names.getOrElse(i) { "" },
+                subText = subs.getOrElse(i) { "" },
+                bounds = rect
+            )
+        }
+    }
+
     suspend fun findMessageComposeAndType(context: Context, messageText: String): ScreenActionResult {
         val local = JarvisAccessibilityService.activeInstance()
         if (local != null) return local.findMessageComposeAndType(messageText)

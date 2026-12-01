@@ -97,7 +97,8 @@ enum class SystemIntentKind {
     DRAG_DROP,
     SLIDER_SCRUB,
     TRIPLE_TAP_TEXT,
-    QUICK_SETTINGS_TILE
+    QUICK_SETTINGS_TILE,
+    FIND_PERSON
 }
 
 data class ParsedSystemCommand(
@@ -323,7 +324,7 @@ object JarvisSystemAssistant {
     }
 
     private val compoundActionLeadRegex = Regex(
-        "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+|would\\s+you\\s+)?(?:open|launch|start|run|go\\s+to|go\\s+back|go\\s+home|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+up|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|three[- ]?finger|four[- ]?finger|edge\\s+swipe|draw|scroll|pan|swipe|zoom|pinch|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|send\\s+(?:a\\s+)?(?:text|message|dm)|study|check|verify|screenshot|screen\\s+shot|screen\\s+capture|take\\s+(?:a\\s+)?screenshot|capture\\s+(?:the\\s+)?(?:screen|screenshot)|snap\\s+(?:a\\s+)?(?:screen|screenshot)|grab\\s+(?:a\\s+)?screenshot)\\b",
+        "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+|would\\s+you\\s+)?(?:open|launch|start|run|go\\s+to|go\\s+back|go\\s+home|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+(?:up|for)|locate|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|three[- ]?finger|four[- ]?finger|edge\\s+swipe|draw|scroll|pan|swipe|zoom|pinch|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|call|dial|ring|video\\s+call|voice\\s+call|send\\s+(?:a\\s+)?(?:text|message|dm)|study|check|verify|screenshot|screen\\s+shot|screen\\s+capture|take\\s+(?:a\\s+)?screenshot|capture\\s+(?:the\\s+)?(?:screen|screenshot)|snap\\s+(?:a\\s+)?(?:screen|screenshot)|grab\\s+(?:a\\s+)?screenshot)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -378,8 +379,17 @@ object JarvisSystemAssistant {
             var activeBrowser = false
             var activeOpenedApp: String? = null
             val parsedList = mutableListOf<ParsedSystemCommand>()
+            var consumedAllSegments = false
 
-            for (seg in rawSegments) {
+            for ((idx, seg) in rawSegments.withIndex()) {
+                val prevParsed = parsedList.lastOrNull()
+                if (prevParsed?.kind == SystemIntentKind.FIND_PERSON && prevParsed.secondaryArg.isBlank()) {
+                    val tailFollowUp = rawSegments.subList(idx, rawSegments.size).joinToString(" and ").trim()
+                    parsedList[parsedList.lastIndex] = prevParsed.copy(secondaryArg = tailFollowUp)
+                    consumedAllSegments = true
+                    break
+                }
+
                 val segLower = seg.lowercase(Locale.US)
                 val parsed = parseCommandWithContext(
                     seg = seg,
@@ -407,7 +417,7 @@ object JarvisSystemAssistant {
                 parsedList.add(parsed)
             }
 
-            if (parsedList.size == rawSegments.size) {
+            if (consumedAllSegments || parsedList.size == rawSegments.size) {
                 // Propagate context & collapse redundant prefix OPEN_APP steps when the next action opens the target directly
                 val refined = mutableListOf<ParsedSystemCommand>()
                 var pendingSiteTarget: String? = null
@@ -433,6 +443,18 @@ object JarvisSystemAssistant {
                                 val prevPlat = messagingPlatformNames[prev.primaryArg.lowercase(Locale.US)]
                                     ?: prev.primaryArg
                                 if (prevPlat.equals(cmd.primaryArg, ignoreCase = true)) {
+                                    refined.removeAt(refined.lastIndex)
+                                }
+                            }
+                            refined.add(cmd)
+                        }
+                        SystemIntentKind.FIND_PERSON -> {
+                            val targetPlat = cmd.primaryArg.substringBefore('|', "").trim()
+                            val prev = refined.lastOrNull()
+                            if (targetPlat.isNotBlank() && prev?.kind == SystemIntentKind.OPEN_APP) {
+                                val prevPlat = messagingPlatformNames[prev.primaryArg.lowercase(Locale.US)]
+                                    ?: prev.primaryArg
+                                if (prevPlat.equals(targetPlat, ignoreCase = true)) {
                                     refined.removeAt(refined.lastIndex)
                                 }
                             }
@@ -499,11 +521,24 @@ object JarvisSystemAssistant {
             ) {
                 return direct.copy(primaryArg = inheritedMessagingPlatform)
             }
+            if (direct.kind == SystemIntentKind.FIND_PERSON) {
+                val existingPlat = direct.primaryArg.substringBefore('|', "").trim()
+                val personName = direct.primaryArg.substringAfter('|', "").trim()
+                val inheritedPlatform = inheritedMessagingPlatform ?: inheritedSocialPlatform ?: inheritedApp
+                if (existingPlat.isBlank() && !inheritedPlatform.isNullOrBlank() && !inheritedBrowser) {
+                    return direct.copy(primaryArg = "${inheritedPlatform.trim()}|$personName")
+                }
+            }
             return direct
         }
 
         if (inheritedMessagingPlatform != null) {
             parseTextContactCommand(seg, defaultPlatform = inheritedMessagingPlatform)?.let { return it }
+        }
+
+        val inheritedPlatform = inheritedMessagingPlatform ?: inheritedSocialPlatform ?: inheritedApp
+        if (!inheritedBrowser) {
+            parseFindPersonCommand(seg, segLower, defaultPlatform = inheritedPlatform)?.let { return it }
         }
 
         // Handle "search [for] <query>" right after "open <app/chrome>"
@@ -1223,6 +1258,9 @@ object JarvisSystemAssistant {
             return ParsedSystemCommand(SystemIntentKind.SEND_EMAIL, emailMatch.groupValues[1].trim(), emailMatch.groupValues[2].trim())
         }
 
+        // 9b. Careful Find-Person / Lookup-Contact inside current screen or target social/messaging app
+        parseFindPersonCommand(trimmed, lower)?.let { return it }
+
         // 10. Platform-Targeted Search: "search YouTube for ...", "look up ... on Reddit"
         val platformFirstMatch = Regex(
             "(?:search|look\\s+up|find)\\s+(?:on\\s+)?(youtube|yt|google|reddit|x|twitter|tiktok|instagram|github|wikipedia|wiki|amazon|play\\s+store|google\\s+play|binance|tradingview|duckduckgo|facebook|linkedin)\\s+(?:for\\s+|about\\s+)?(.+)",
@@ -1773,24 +1811,46 @@ object JarvisSystemAssistant {
         ) {
             return ParsedSystemCommand(SystemIntentKind.FREE_ROAM_SCROLL, "stop", "single")
         }
-        if (lower == "scroll to top" || lower == "scroll to the top" || lower == "go to top" || lower == "jump to top") {
-            return ParsedSystemCommand(SystemIntentKind.FREE_ROAM_SCROLL, "top", "single")
+        if (
+            lower == "scroll to top" || lower == "scroll to the top" ||
+            lower == "scroll to very top" || lower == "scroll to the very top" ||
+            lower == "scroll all the way up" || lower == "scroll up all the way" ||
+            lower == "scroll up fully" || lower == "scroll fully up" ||
+            lower == "go to top" || lower == "go to the top" || lower == "jump to top"
+        ) {
+            return ParsedSystemCommand(SystemIntentKind.FREE_ROAM_SCROLL, "top", "fast")
         }
-        if (lower == "scroll to bottom" || lower == "scroll to the bottom" || lower == "go to bottom" || lower == "jump to bottom") {
-            return ParsedSystemCommand(SystemIntentKind.FREE_ROAM_SCROLL, "bottom", "single")
+        if (
+            lower == "scroll to bottom" || lower == "scroll to the bottom" ||
+            lower == "scroll to very bottom" || lower == "scroll to the very bottom" ||
+            lower == "scroll all the way down" || lower == "scroll down all the way" ||
+            lower == "scroll down fully" || lower == "scroll fully down" ||
+            lower == "scroll fully" || lower == "scroll all the way" ||
+            lower == "go to bottom" || lower == "go to the bottom" || lower == "jump to bottom"
+        ) {
+            return ParsedSystemCommand(SystemIntentKind.FREE_ROAM_SCROLL, "bottom", "fast")
+        }
+        if (
+            lower == "scroll" || lower == "just scroll" || lower == "scroll a bit" ||
+            lower == "scroll just a bit" || lower == "scroll a little" || lower == "scroll a little bit" ||
+            lower == "scroll slightly" || lower == "scroll gently" || lower == "scroll slowly"
+        ) {
+            return ParsedSystemCommand(SystemIntentKind.FREE_ROAM_SCROLL, "down", "slow")
         }
 
         val continuous = lower.contains("keep scrolling") || lower.contains("continuously") ||
             lower.contains("continuous scroll") || lower.contains("auto scroll") || lower.contains("autoscroll")
         val modifier = when {
             continuous -> "continuous"
-            lower.contains("fast") || lower.contains("far") || lower.contains("a lot") || lower.contains("more") -> "fast"
-            lower.contains("slow") || lower.contains("slightly") || lower.contains("little") || lower.contains("a bit") -> "slow"
+            lower.contains("fast") || lower.contains("far") || lower.contains("a lot") ||
+                lower.contains("more") || lower.contains("fully") || lower.contains("all the way") -> "fast"
+            lower.contains("slow") || lower.contains("gently") || lower.contains("slightly") ||
+                lower.contains("little") || lower.contains("a bit") -> "slow"
             else -> "single"
         }
 
         val dirMatch = Regex(
-            "^(?:please\\s+)?(?:keep\\s+scrolling|continuously\\s+scroll|continuous\\s+scroll|auto[- ]?scroll|free[- ]?roam\\s+scroll|scroll|pan)(?:\\s+diagonally)?\\s+(up[- ]?left|up\\s+and\\s+left|up[- ]?right|up\\s+and\\s+right|down[- ]?left|down\\s+and\\s+left|down[- ]?right|down\\s+and\\s+right|left|right|up|down)(?:\\s+(?:slowly|fast|a\\s+lot|far|more|slightly|a\\s+little|a\\s+bit|continuously))?$",
+            "^(?:please\\s+)?(?:keep\\s+scrolling|continuously\\s+scroll|continuous\\s+scroll|auto[- ]?scroll|free[- ]?roam\\s+scroll|scroll|pan)(?:\\s+diagonally)?\\s+(up[- ]?left|up\\s+and\\s+left|up[- ]?right|up\\s+and\\s+right|down[- ]?left|down\\s+and\\s+left|down[- ]?right|down\\s+and\\s+right|left|right|up|down)(?:\\s+(?:just\\s+)?(?:slowly|gently|slightly|a\\s+little(?:\\s+bit)?|a\\s+bit|fast|fully|all\\s+the\\s+way|a\\s+lot|far|more|continuously))?$",
             RegexOption.IGNORE_CASE
         ).find(lower) ?: return null
 
@@ -1799,6 +1859,148 @@ object JarvisSystemAssistant {
             .replace('-', '_')
             .replace(' ', '_')
         return ParsedSystemCommand(SystemIntentKind.FREE_ROAM_SCROLL, rawDir, modifier)
+    }
+
+    internal fun parseFindPersonCommand(
+        trimmed: String,
+        lower: String,
+        defaultPlatform: String? = null
+    ): ParsedSystemCommand? {
+        if (
+            lower.contains("on screen") ||
+            lower.contains("on this screen") ||
+            lower.contains("on the screen") ||
+            lower.contains("on maps") ||
+            lower.contains("for me a ") ||
+            trimmed.contains("?")
+        ) {
+            return null
+        }
+
+        val peoplePlatforms = mapOf(
+            "whatsapp" to "WhatsApp",
+            "whats app" to "WhatsApp",
+            "snapchat" to "Snapchat",
+            "snap" to "Snapchat",
+            "instagram" to "Instagram",
+            "insta" to "Instagram",
+            "ig" to "Instagram",
+            "telegram" to "Telegram",
+            "messenger" to "Messenger",
+            "facebook messenger" to "Messenger",
+            "signal" to "Signal",
+            "discord" to "Discord",
+            "sms" to "Messages",
+            "messages" to "Messages",
+            "contacts" to "Contacts",
+            "phone" to "Phone",
+            "dialer" to "Phone",
+            "facebook" to "Facebook",
+            "fb" to "Facebook",
+            "linkedin" to "LinkedIn",
+            "x" to "X",
+            "twitter" to "X",
+            "tiktok" to "TikTok",
+            "threads" to "Threads"
+        )
+        val nonPeoplePlatforms = setOf(
+            "youtube", "yt", "google", "reddit", "github", "wikipedia", "wiki",
+            "amazon", "play store", "google play", "binance", "tradingview", "duckduckgo", "maps", "chrome"
+        )
+
+        var leadPlatform = ""
+        val rawBody = run {
+            val leadPlatMatch = Regex(
+                "^(?:please\\s+)?(?:on|in|inside)\\s+([A-Za-z][A-Za-z ]{1,20})\\s+(?:find|locate|look\\s+for|search\\s+for)\\s+(.+)$",
+                RegexOption.IGNORE_CASE
+            ).find(trimmed)
+            if (leadPlatMatch != null) {
+                val pKey = leadPlatMatch.groupValues[1].trim().lowercase(Locale.US)
+                if (pKey in peoplePlatforms) {
+                    leadPlatform = peoplePlatforms[pKey].orEmpty()
+                    leadPlatMatch.groupValues[2].trim()
+                } else {
+                    return null
+                }
+            } else {
+                Regex(
+                    "^(?:please\\s+)?(?:find\\s+me|find|locate|look\\s+for|search\\s+for)\\s+(.+)$",
+                    RegexOption.IGNORE_CASE
+                ).find(trimmed)?.groupValues?.get(1)?.trim() ?: return null
+            }
+        }
+
+        val personPrefixRegex = Regex(
+            "^(?:someone\\s+(?:named|called)\\s+|a\\s+(?:person|contact|friend|user|guy|girl)\\s+(?:named|called)\\s+|my\\s+(?:contact|friend)\\s+|contact\\s+)",
+            RegexOption.IGNORE_CASE
+        )
+        val explicitPersonHint = personPrefixRegex.containsMatchIn(rawBody)
+        var working = rawBody.replace(personPrefixRegex, "").trim()
+        if (working.isBlank()) return null
+
+        // Split inline compound follow-up ("find Alex on WhatsApp and then message him hey")
+        var followUpTask = ""
+        val followUpSplit = Regex(
+            "\\s+(?:,?\\s*and\\s+then|,\\s*then|then|and)\\s+(?=(?:text|message|dm|reply|call|dial|ring|video\\s+call|voice\\s+call|send|open|tap|click|follow|subscribe|add|check|read|tell|ask|block|remove|chat|view|highlight)\\b)",
+            RegexOption.IGNORE_CASE
+        ).split(working, limit = 2)
+        if (followUpSplit.size == 2) {
+            working = followUpSplit[0].trim()
+            followUpTask = followUpSplit[1].trim()
+        }
+
+        // Extract trailing platform ("... on WhatsApp", "... in Contacts")
+        var resolvedPlatform = leadPlatform.ifBlank { defaultPlatform.orEmpty() }
+        val trailingPlatformRegex = Regex(
+            "^(.*?)\\s+(?:on|in|inside|via)\\s+(whatsapp|whats\\s+app|snapchat|snap|instagram|insta|ig|telegram|messenger|facebook\\s+messenger|signal|discord|sms|messages|contacts|phone|dialer|facebook|fb|linkedin|x|twitter|tiktok|threads|youtube|yt|google|reddit|github|wikipedia|wiki|amazon|play\\s+store|google\\s+play|binance|tradingview|duckduckgo|maps|chrome)\\s*$",
+            RegexOption.IGNORE_CASE
+        )
+        trailingPlatformRegex.find(working)?.let { m ->
+            val candidatePerson = m.groupValues[1].trim()
+            val platKey = m.groupValues[2].trim().lowercase(Locale.US)
+            if (platKey in nonPeoplePlatforms) return null
+            if (candidatePerson.isNotBlank()) {
+                working = candidatePerson
+                resolvedPlatform = peoplePlatforms[platKey] ?: platKey
+            }
+        }
+
+        val cleanPerson = working.trim('"', '\'', '.', '!', '?', ' ')
+        if (cleanPerson.length < 2) return null
+
+        val pLower = cleanPerson.lowercase(Locale.US)
+        if (pLower.contains("http") || pLower.contains(".com") || pLower.contains("@")) return null
+
+        val nonPersonStarts = listOf(
+            "out ", "how ", "why ", "what ", "when ", "where ", "which ", "who ",
+            "if ", "whether ", "a ", "an ", "the ", "my ", "some ", "any ", "new ", "best ", "top "
+        )
+        if (!explicitPersonHint && nonPersonStarts.any { pLower.startsWith(it) }) return null
+
+        val nonPersonTokens = setOf(
+            "setting", "settings", "wifi", "wi-fi", "bluetooth", "flashlight", "torch",
+            "brightness", "volume", "battery", "notification", "notifications", "app", "apps",
+            "software", "file", "files", "folder", "document", "documents", "photo", "photos",
+            "picture", "pictures", "video", "videos", "song", "songs", "music", "movie",
+            "movies", "podcast", "book", "article", "recipe", "news", "weather", "price",
+            "stock", "stocks", "crypto", "bitcoin", "btc", "eth", "chart", "route",
+            "direction", "directions", "restaurant", "coffee", "hotel", "store", "shop",
+            "product", "item", "error", "bug", "meaning", "definition", "answer", "solution",
+            "way", "time", "date", "device", "phone", "screen", "button", "tab", "link",
+            "url", "website", "page", "account", "password", "code", "otp", "alarm",
+            "timer", "calendar", "event", "reminder", "trading", "marketing", "entertainment",
+            "scroll", "top", "bottom", "out", "tutorial", "guide", "review", "reviews"
+        )
+        val words = pLower.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (!explicitPersonHint && (words.size > 4 || words.any { it in nonPersonTokens })) {
+            return null
+        }
+
+        return ParsedSystemCommand(
+            kind = SystemIntentKind.FIND_PERSON,
+            primaryArg = "${resolvedPlatform.trim()}|$cleanPerson",
+            secondaryArg = followUpTask
+        )
     }
 
     internal fun parseVisualFeedbackToggleCommand(lower: String): ParsedSystemCommand? {
@@ -2314,6 +2516,23 @@ object JarvisSystemAssistant {
                     val actionMode = parts.getOrElse(1) { "toggle" }.lowercase(Locale.US).ifBlank { "toggle" }
                     commands.add(ParsedSystemCommand(SystemIntentKind.QUICK_SETTINGS_TILE, tile, actionMode))
                 }
+                "FIND_PERSON" -> {
+                    when {
+                        parts.size >= 2 -> {
+                            val first = parts[0].trim()
+                            val second = parts[1].trim()
+                            val followUp = parts.getOrElse(2) { "" }.trim()
+                            if (second.isNotBlank()) {
+                                commands.add(ParsedSystemCommand(SystemIntentKind.FIND_PERSON, "$first|$second", followUp))
+                            } else if (first.isNotBlank()) {
+                                commands.add(ParsedSystemCommand(SystemIntentKind.FIND_PERSON, "|$first", followUp))
+                            }
+                        }
+                        parts.size == 1 && parts[0].isNotBlank() -> {
+                            commands.add(ParsedSystemCommand(SystemIntentKind.FIND_PERSON, "|${parts[0].trim()}"))
+                        }
+                    }
+                }
             }
         }
         val cleaned = rawReply
@@ -2706,13 +2925,13 @@ object JarvisSystemAssistant {
                     val mode = command.secondaryArg.lowercase(Locale.US)
                     val continuous = mode == "continuous"
                     val distance = when (mode) {
-                        "fast" -> 0.72f
-                        "slow" -> 0.34f
+                        "fast" -> 0.74f
+                        "slow" -> 0.25f
                         else -> 0.55f
                     }
                     val duration = when (mode) {
-                        "fast" -> 210L
-                        "slow" -> 480L
+                        "fast" -> 200L
+                        "slow" -> 320L
                         else -> 320L
                     }
                     val outcome = JarvisAccessibilityClient.scrollFreeRoam(

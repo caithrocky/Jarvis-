@@ -1195,6 +1195,114 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Searches carefully for a person across:
+     * 1) Currently visible screen rows
+     * 2) Calculated vertical scrolls (down up to 4 steps, then back up up to 6 steps)
+     * 3) Horizontal tab/pager swipes & common people/chat tab clicks
+     * 4) In-app Search bar tap + type fallback
+     */
+    suspend fun findPersonCarefully(
+        contactQuery: String,
+        allowTabSwipes: Boolean = true
+    ): List<ContactCandidateMatch> {
+        val cleanQuery = contactQuery.trim()
+        if (cleanQuery.length < 2) return emptyList()
+
+        // 1. Visible screen first
+        findContactCandidates(cleanQuery).takeIf { it.isNotEmpty() }?.let { return it }
+
+        // 2. Calculated vertical scroll exploration
+        if (hasScrollableContainer()) {
+            var downSteps = 0
+            for (step in 1..4) {
+                val prevSig = captureScrollPositionSignature()
+                val stroked = dispatchFreeRoamStroke("down", 0.56f, 230L)
+                if (!stroked) performVerticalContainerScroll(forward = true)
+                delay(270L)
+                findContactCandidates(cleanQuery).takeIf { it.isNotEmpty() }?.let { return it }
+                val curSig = captureScrollPositionSignature()
+                if (curSig.isNotBlank() && curSig == prevSig) break
+                downSteps++
+            }
+
+            // Scan upward past starting position in case the list was already scrolled past the person
+            val upLimit = (downSteps + 2).coerceIn(2, 6)
+            for (step in 1..upLimit) {
+                val prevSig = captureScrollPositionSignature()
+                val stroked = dispatchFreeRoamStroke("up", 0.58f, 220L)
+                if (!stroked) performVerticalContainerScroll(forward = false)
+                delay(260L)
+                findContactCandidates(cleanQuery).takeIf { it.isNotEmpty() }?.let { return it }
+                val curSig = captureScrollPositionSignature()
+                if (curSig.isNotBlank() && curSig == prevSig) break
+            }
+        }
+
+        // 3. Horizontal swipes / common people & inbox tab clicks
+        if (allowTabSwipes) {
+            for (swipeStep in 1..2) {
+                val prevSig = captureScrollPositionSignature()
+                swipeHorizontal(toLeft = true)
+                delay(340L)
+                val curSig = captureScrollPositionSignature()
+                if (curSig.isNotBlank() && curSig == prevSig) break
+                findContactCandidates(cleanQuery).takeIf { it.isNotEmpty() }?.let { return it }
+                if (hasScrollableContainer()) {
+                    dispatchFreeRoamStroke("down", 0.56f, 230L)
+                    delay(260L)
+                    findContactCandidates(cleanQuery).takeIf { it.isNotEmpty() }?.let { return it }
+                }
+            }
+
+            val tabRects = runSafeOp("findPeopleTabs", default = emptyList<Pair<Rect, String>>()) {
+                val root = activeAppRootWindow() ?: return@runSafeOp emptyList()
+                val dm = resources.displayMetrics
+                val keywords = setOf(
+                    "chats", "all", "contacts", "friends", "messages", "requests",
+                    "primary", "general", "recents", "people", "followers", "following"
+                )
+                val found = mutableListOf<Pair<Rect, String>>()
+                val seen = mutableSetOf<String>()
+                traverseNodes(root) { node ->
+                    if (!safeIsVisible(node) || safeIsEditable(node)) return@traverseNodes
+                    val isSel = runCatching { node.isSelected }.getOrDefault(false)
+                    if (isSel) return@traverseNodes
+                    val raw = safeText(node).ifBlank { safeContentDesc(node) }.trim()
+                    val rLower = raw.lowercase(Locale.US)
+                    if (rLower in keywords && seen.add(rLower)) {
+                        val rect = findClickableAncestorBounds(node, maxDepth = 4)
+                            ?: if (safeIsClickable(node)) safeBounds(node) else null
+                        if (rect != null && rect.height() > 10 && rect.height() < dm.heightPixels * 0.16f) {
+                            found.add(rect to raw)
+                        }
+                    }
+                }
+                found.take(3)
+            }
+            for ((tabRect, tabLabel) in tabRects) {
+                tapBoundsCenter(tabRect, tabLabel)
+                delay(320L)
+                findContactCandidates(cleanQuery).takeIf { it.isNotEmpty() }?.let { return it }
+            }
+        }
+
+        // 4. In-app Search bar fallback
+        val firstSearchTry = findAndTapSearchAndType(cleanQuery)
+        var searchTyped = firstSearchTry.success
+        if (!searchTyped && firstSearchTry.message.contains("waiting", ignoreCase = true)) {
+            delay(320L)
+            searchTyped = findAndTapSearchAndType(cleanQuery).success
+        }
+        if (searchTyped) {
+            for (poll in 1..4) {
+                delay(250L)
+                findContactCandidates(cleanQuery).takeIf { it.isNotEmpty() }?.let { return it }
+            }
+        }
+        return emptyList()
+    }
+
     fun findMessageComposeAndType(messageText: String): ScreenActionResult {
         return runSafeAction("findMessageComposeAndType") {
             val root = activeAppRootWindow()
@@ -2366,10 +2474,23 @@ class JarvisAccessibilityService : AccessibilityService() {
             stopFreeRoamScroll()
             val forward = dir == "bottom"
             continuousScrollJob = serviceScope.launch {
-                repeat(4) {
-                    if (!isActive) return@launch
-                    dispatchFreeRoamStroke(if (forward) "down" else "up", 0.72f, 210L)
-                    delay(320L)
+                var prevSig = captureScrollPositionSignature()
+                var unchangedCount = 0
+                for (step in 1..28) {
+                    if (!isActive) break
+                    val stroked = dispatchFreeRoamStroke(if (forward) "down" else "up", 0.76f, 185L)
+                    if (!stroked || unchangedCount == 1) {
+                        performVerticalContainerScroll(forward = forward)
+                    }
+                    delay(250L)
+                    val curSig = captureScrollPositionSignature()
+                    if (curSig.isNotBlank() && curSig == prevSig) {
+                        unchangedCount++
+                        if (unchangedCount >= 2) break
+                    } else {
+                        unchangedCount = 0
+                        prevSig = curSig
+                    }
                 }
             }
             return ScreenActionResult(true, "Scrolling to the $dir of this page, Sir.")
@@ -2405,6 +2526,51 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun captureScrollPositionSignature(): String {
+        return runSafeOp("captureScrollPositionSignature", default = "") {
+            val root = activeAppRootWindow() ?: return@runSafeOp ""
+            val items = mutableListOf<String>()
+            traverseNodes(root) { node ->
+                if (items.size >= 16 || !safeIsVisible(node)) return@traverseNodes
+                val text = (if (safeIsPassword(node)) "" else safeText(node)).ifBlank { safeContentDesc(node) }.trim()
+                if (text.length >= 2 && !ScreenNodeMatcher.isPureBadgeOrTimestampNoise(text)) {
+                    val b = safeBounds(node)
+                    items.add("${text.take(24)}@${b.top}")
+                }
+            }
+            items.joinToString("|")
+        }
+    }
+
+    private fun performVerticalContainerScroll(forward: Boolean): Boolean {
+        return runSafeOp("performVerticalContainerScroll", default = false) {
+            val root = activeAppRootWindow() ?: return@runSafeOp false
+            val dm = resources.displayMetrics
+            val screenH = dm.heightPixels.coerceAtLeast(100)
+            val verticalScrollables = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+            traverseNodes(root) { node ->
+                if (safeIsScrollable(node) && safeIsVisible(node)) {
+                    val b = safeBounds(node)
+                    val cls = safeClassName(node).lowercase(Locale.US)
+                    if (!ScrollOrientationClassifier.isLikelyHorizontalScrollable(
+                            classNameLower = cls,
+                            left = b.left,
+                            top = b.top,
+                            right = b.right,
+                            bottom = b.bottom,
+                            screenHeight = screenH
+                        )
+                    ) {
+                        verticalScrollables.add(node to b)
+                    }
+                }
+            }
+            verticalScrollables.sortByDescending { (_, b) -> b.height().toLong() * b.width().toLong() }
+            val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            verticalScrollables.any { (node, _) -> safePerformAction(node, action) }
+        }
+    }
+
     private fun dispatchFreeRoamStroke(
         dir: String,
         distanceFraction: Float,
@@ -2432,12 +2598,13 @@ class JarvisAccessibilityService : AccessibilityService() {
 
             // Keep horizontal start/end inside [0.14w .. 0.86w] so Android edge-back gesture never triggers
             val halfSpanX = (w * 0.36f * (frac / 0.55f)).coerceAtMost(w * 0.36f)
-            val halfSpanY = (h * 0.28f * (frac / 0.55f)).coerceAtMost(h * 0.32f)
+            val maxSpanRatioY = if (frac >= 0.70f) 0.36f else 0.32f
+            val halfSpanY = (h * 0.28f * (frac / 0.55f)).coerceAtMost(h * maxSpanRatioY)
 
             val startX = (cx - dxNorm * halfSpanX).coerceIn(w * 0.14f, w * 0.86f)
             val endX = (cx + dxNorm * halfSpanX).coerceIn(w * 0.14f, w * 0.86f)
             val startY = (cy - dyNorm * halfSpanY).coerceIn(h * 0.18f, h * 0.84f)
-            val endY = (cy + dyNorm * halfSpanY).coerceIn(h * 0.18f, h * 0.84f)
+            val endY = (cy + dyNorm * halfSpanY).coerceAtMost(h * 0.84f).coerceAtLeast(h * 0.18f)
 
             runCatching { overlayManager?.showScrollChevron(overlayDir) }
 

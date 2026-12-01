@@ -12,6 +12,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 data class SynthesizedAudio(
     val pcmBytes: ByteArray,
@@ -133,15 +134,58 @@ class NvidiaMagpieTtsClient(private val httpClient: OkHttpClient) {
                     }
                     "data" -> {
                         val end = (dataStart + chunkSize).coerceAtMost(bytes.size)
-                        val pcm = bytes.copyOfRange(dataStart, end)
-                        return SynthesizedAudio(pcm, sampleRate, channels, bitsPerSample)
+                        val rawPcm = bytes.copyOfRange(dataStart, end)
+                        val trimmed = trimSilenceEdges(rawPcm, sampleRate, channels, bitsPerSample)
+                        return SynthesizedAudio(trimmed, sampleRate, channels, bitsPerSample)
                     }
                 }
                 val paddedSize = chunkSize + (chunkSize and 1)
                 offset = dataStart + paddedSize
             }
         }
-        return SynthesizedAudio(bytes, DEFAULT_SAMPLE_RATE, 1, 16)
+        val trimmedRaw = trimSilenceEdges(bytes, DEFAULT_SAMPLE_RATE, 1, 16)
+        return SynthesizedAudio(trimmedRaw, DEFAULT_SAMPLE_RATE, 1, 16)
+    }
+
+    internal fun trimSilenceEdges(
+        pcm: ByteArray,
+        sampleRateHz: Int,
+        channels: Int,
+        bitsPerSample: Int
+    ): ByteArray {
+        if (bitsPerSample != 16 || channels < 1 || sampleRateHz <= 0) return pcm
+        val frameBytes = channels * 2
+        val totalFrames = pcm.size / frameBytes
+        if (totalFrames < 8) return pcm
+
+        val bb = ByteBuffer.wrap(pcm, 0, totalFrames * frameBytes).order(ByteOrder.LITTLE_ENDIAN)
+        var firstActive = -1
+        var lastActive = -1
+        for (frameIdx in 0 until totalFrames) {
+            var framePeak = 0
+            for (ch in 0 until channels) {
+                val sample = abs(bb.getShort((frameIdx * channels + ch) * 2).toInt())
+                if (sample > framePeak) framePeak = sample
+            }
+            if (framePeak > SILENCE_AMPLITUDE_THRESHOLD) {
+                if (firstActive == -1) firstActive = frameIdx
+                lastActive = frameIdx
+            }
+        }
+        if (firstActive == -1 || lastActive < firstActive) return pcm
+
+        // Keep 18ms leading breath so speech begins cleanly without click, and 75ms natural sentence pause tail
+        val leadPadFrames = (sampleRateHz * 18L / 1000L).toInt().coerceAtLeast(1)
+        val tailPadFrames = (sampleRateHz * 75L / 1000L).toInt().coerceAtLeast(1)
+        val startFrame = (firstActive - leadPadFrames).coerceAtLeast(0)
+        val endFrameExclusive = (lastActive + 1 + tailPadFrames).coerceAtMost(totalFrames)
+        val startByte = startFrame * frameBytes
+        val endByte = endFrameExclusive * frameBytes
+        return if (startByte <= 0 && endByte >= pcm.size) {
+            pcm
+        } else {
+            pcm.copyOfRange(startByte, endByte)
+        }
     }
 
     internal fun sanitizeForSpeech(raw: String): String {
@@ -159,5 +203,6 @@ class NvidiaMagpieTtsClient(private val httpClient: OkHttpClient) {
         const val MAGPIE_NVCF_SYNTHESIZE_URL =
             "https://$MAGPIE_NVCF_FUNCTION_ID.invocation.api.nvcf.nvidia.com/v1/audio/synthesize"
         private const val DEFAULT_SAMPLE_RATE = 44100
+        private const val SILENCE_AMPLITUDE_THRESHOLD = 220
     }
 }

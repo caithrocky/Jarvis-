@@ -3,18 +3,26 @@ package com.example
 import com.example.analysis.RiskValidationResult
 import com.example.analysis.TechnicalAnalysisEngine
 import com.example.analysis.TradingRiskEngine
+import com.example.assistant.JarvisCommandCoordinator
 import com.example.assistant.JarvisSystemAssistant
+import com.example.assistant.ParsedSystemCommand
 import com.example.assistant.SystemIntentKind
+import com.example.data.remote.NvidiaMagpieTtsClient
 import com.example.domain.model.OhlcCandle
 import com.example.domain.model.RiskLimits
 import com.example.domain.model.TradingOperatingMode
 import com.example.domain.model.formatModeSummary
 import com.example.security.SecretsConfig
+import com.example.voice.JarvisVoiceEngine
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class JarvisEngineUnitTest {
 
@@ -1040,5 +1048,166 @@ class JarvisEngineUnitTest {
         assertTrue(defaults.useNvidiaMagpieVoice)
         assertEquals(false, defaults.allowRoboticLocalTtsFallback)
         assertEquals(com.example.domain.model.VoicePersonality.JARVIS_CLASSIC, defaults.voicePersonality)
+    }
+
+    @Test
+    fun `scroll parser distinguishes subtle slight scrolls from full bottom and top scrolls`() {
+        listOf("scroll", "scroll a bit", "scroll slightly", "scroll just a bit").forEach { phrase ->
+            val parsed = JarvisSystemAssistant.parseCommand(phrase)
+            assertEquals("Expected FREE_ROAM_SCROLL for '$phrase'", SystemIntentKind.FREE_ROAM_SCROLL, parsed?.kind)
+            assertEquals("Expected down direction for '$phrase'", "down", parsed?.primaryArg)
+            assertEquals("Expected slow mode for '$phrase'", "slow", parsed?.secondaryArg)
+        }
+
+        listOf("scroll to bottom", "scroll all the way down", "scroll fully").forEach { phrase ->
+            val parsed = JarvisSystemAssistant.parseCommand(phrase)
+            assertEquals("Expected FREE_ROAM_SCROLL for '$phrase'", SystemIntentKind.FREE_ROAM_SCROLL, parsed?.kind)
+            assertEquals("Expected bottom target for '$phrase'", "bottom", parsed?.primaryArg)
+            assertEquals("Expected fast mode for '$phrase'", "fast", parsed?.secondaryArg)
+        }
+
+        listOf("scroll to top", "scroll all the way up").forEach { phrase ->
+            val parsed = JarvisSystemAssistant.parseCommand(phrase)
+            assertEquals("Expected FREE_ROAM_SCROLL for '$phrase'", SystemIntentKind.FREE_ROAM_SCROLL, parsed?.kind)
+            assertEquals("Expected top target for '$phrase'", "top", parsed?.primaryArg)
+            assertEquals("Expected fast mode for '$phrase'", "fast", parsed?.secondaryArg)
+        }
+    }
+
+    @Test
+    fun `find person parser captures platform person and follow up while avoiding non-person queries`() {
+        val findJohn = JarvisSystemAssistant.parseCommand("find John")
+        assertEquals(SystemIntentKind.FIND_PERSON, findJohn?.kind)
+        assertEquals("|John", findJohn?.primaryArg)
+        assertEquals("", findJohn?.secondaryArg)
+
+        val findSarahWa = JarvisSystemAssistant.parseCommand("find Sarah on WhatsApp")
+        assertEquals(SystemIntentKind.FIND_PERSON, findSarahWa?.kind)
+        assertEquals("WhatsApp|Sarah", findSarahWa?.primaryArg)
+
+        val findAlexAndMsg = JarvisSystemAssistant.parseCommand("find Alex on WhatsApp and message him hey")
+        assertEquals(SystemIntentKind.FIND_PERSON, findAlexAndMsg?.kind)
+        assertEquals("WhatsApp|Alex", findAlexAndMsg?.primaryArg)
+        assertEquals("message him hey", findAlexAndMsg?.secondaryArg)
+
+        val findMaryAndCall = JarvisSystemAssistant.parseCommand("find Mary and call her")
+        assertEquals(SystemIntentKind.FIND_PERSON, findMaryAndCall?.kind)
+        assertEquals("|Mary", findMaryAndCall?.primaryArg)
+        assertEquals("call her", findMaryAndCall?.secondaryArg)
+
+        val openThenFind = JarvisSystemAssistant.parseCommands("open WhatsApp and find Alex and message him hi")
+        assertEquals(1, openThenFind.size)
+        assertEquals(SystemIntentKind.FIND_PERSON, openThenFind[0].kind)
+        assertEquals("WhatsApp|Alex", openThenFind[0].primaryArg)
+        assertTrue(openThenFind[0].secondaryArg.contains("message", ignoreCase = true))
+
+        listOf(
+            "Find kotlin tutorial on YouTube",
+            "Look up BTC on Reddit",
+            "Find a trading app",
+            "Find out why the sky is blue"
+        ).forEach { nonPerson ->
+            val parsed = JarvisSystemAssistant.parseCommand(nonPerson)
+            assertFalse(
+                "Did not expect FIND_PERSON for '$nonPerson'",
+                parsed?.kind == SystemIntentKind.FIND_PERSON
+            )
+        }
+
+        val (cleanReply, tags) = JarvisSystemAssistant.extractAndStripAiActions(
+            "On it, Sir. [ACTION:FIND_PERSON|Instagram|Sarah|follow]"
+        )
+        assertEquals("On it, Sir.", cleanReply)
+        assertEquals(1, tags.size)
+        assertEquals(SystemIntentKind.FIND_PERSON, tags[0].kind)
+        assertEquals("Instagram|Sarah", tags[0].primaryArg)
+        assertEquals("follow", tags[0].secondaryArg)
+    }
+
+    @Test
+    fun `tts trims long leading and trailing silence and splits long replies for fast first audio`() {
+        val sampleRate = 44100
+        val leadZeroFrames = sampleRate / 2 // 500ms silence
+        val activeFrames = sampleRate / 10  // 100ms voiced PCM
+        val tailZeroFrames = sampleRate / 2 // 500ms silence
+        val totalFrames = leadZeroFrames + activeFrames + tailZeroFrames
+        val pcm = ByteArray(totalFrames * 2)
+        val bb = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until totalFrames) {
+            val sample: Short = if (i in leadZeroFrames until (leadZeroFrames + activeFrames)) 5000 else 0
+            bb.putShort(sample)
+        }
+
+        val client = NvidiaMagpieTtsClient(OkHttpClient())
+        val trimmed = client.trimSilenceEdges(pcm, sampleRateHz = sampleRate, channels = 1, bitsPerSample = 16)
+        assertTrue("Expected silence trimming to cut PCM more than half", trimmed.size < pcm.size / 2)
+
+        val outBb = ByteBuffer.wrap(trimmed).order(ByteOrder.LITTLE_ENDIAN)
+        var maxPeak = 0
+        while (outBb.remaining() >= 2) {
+            val v = kotlin.math.abs(outBb.getShort().toInt())
+            if (v > maxPeak) maxPeak = v
+        }
+        assertEquals(5000, maxPeak)
+
+        val longBriefing = "Good morning, Sir, your systems are all running smoothly across battery and network telemetry today, and I have queued your market summary alongside your upcoming reminders for review whenever you are ready."
+        val chunks = JarvisVoiceEngine.splitIntoSpeechSentences(longBriefing)
+        assertTrue("Expected multi-chunk streaming split", chunks.size >= 2)
+        assertTrue("Expected opening chunk <= 115 chars for instant start", chunks.first().length <= 115)
+    }
+
+    @Test
+    fun `autonomous loop caps steps below 15 and blocks unrequested system or settings meddling`() {
+        assertEquals(5, JarvisCommandCoordinator.computeMaxStepsForGoal("scroll down"))
+        assertEquals(
+            8,
+            JarvisCommandCoordinator.computeMaxStepsForGoal(
+                "open WhatsApp and find Alex and message him I am running late"
+            )
+        )
+
+        assertFalse(
+            JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                "scroll down",
+                ParsedSystemCommand(SystemIntentKind.DEVICE_SETTING_CONTROL, "wifi", "off")
+            )
+        )
+        assertFalse(
+            JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                "find John",
+                ParsedSystemCommand(SystemIntentKind.QUICK_SETTINGS_TILE, "bluetooth", "off")
+            )
+        )
+        assertFalse(
+            JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                "find John",
+                ParsedSystemCommand(SystemIntentKind.VISUAL_FEEDBACK_TOGGLE, "tap", "on")
+            )
+        )
+        assertFalse(
+            JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                "scroll down",
+                ParsedSystemCommand(SystemIntentKind.DEVICE_POWER, "sleep")
+            )
+        )
+
+        assertTrue(
+            JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                "turn off bluetooth",
+                ParsedSystemCommand(SystemIntentKind.QUICK_SETTINGS_TILE, "bluetooth", "off")
+            )
+        )
+        assertTrue(
+            JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                "turn on show taps",
+                ParsedSystemCommand(SystemIntentKind.VISUAL_FEEDBACK_TOGGLE, "tap", "on")
+            )
+        )
+        assertTrue(
+            JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                "lock my phone",
+                ParsedSystemCommand(SystemIntentKind.DEVICE_POWER, "sleep")
+            )
+        )
     }
 }

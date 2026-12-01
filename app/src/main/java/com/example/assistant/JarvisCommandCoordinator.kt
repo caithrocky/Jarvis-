@@ -69,6 +69,7 @@ private data class PendingMessageSession(
     val draftMessage: String = "",
     val stage: MessageStage,
     val candidates: List<ContactCandidateMatch> = emptyList(),
+    val postOpenFollowUpTask: String = "",
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
@@ -138,6 +139,9 @@ class JarvisCommandCoordinator(
 
     @Volatile
     private var abortRequested: Boolean = false
+
+    @Volatile
+    private var lastInteractedContact: String? = null
 
     @Volatile
     private var torchEnabledState: Boolean = false
@@ -699,7 +703,8 @@ class JarvisCommandCoordinator(
                     if (!aiSelectedTitle.isNullOrBlank()) {
                         _aiHudHeadline.value = aiSelectedTitle
                     }
-                    val (cleanedReply, parsedAiActions) = JarvisSystemAssistant.extractAndStripAiActions(hudStrippedReply)
+                    val (cleanedReply, rawAiActions) = JarvisSystemAssistant.extractAndStripAiActions(hudStrippedReply)
+                    val parsedAiActions = rawAiActions.filter { isAiActionAllowedForPrompt(prompt, it) }
                     val actionsToRun = if (parsedAiActions.isNotEmpty()) {
                         parsedAiActions
                     } else {
@@ -709,7 +714,7 @@ class JarvisCommandCoordinator(
                     val actionNotes = mutableListOf<String>()
                     if (webContext != null) executedActionLabels.add("Web Search")
 
-                    if (actionsToRun.isEmpty() && looksLikeTask) {
+                    if (actionsToRun.isEmpty() && looksLikeTask && !OfflineAssistantEngine.isConversationalGreeting(prompt)) {
                         if (JarvisAccessibilityClient.isConnectedFast(context)) {
                             updateTaskProgress(TaskStage.EXECUTING, "Autonomous Agent", prompt.take(44))
                             val (autoOk, autoOutcome) = runAutonomousUiTask(prompt, currentSettings)
@@ -784,6 +789,17 @@ class JarvisCommandCoordinator(
                                 val res = executeCrossPlatformTextFlow(cmd, currentSettings, fromVoice)
                                 executedActionLabels.add(res.second)
                                 actionNotes.add(res.first)
+                            }
+                            SystemIntentKind.FIND_PERSON -> {
+                                val res = executeFindPersonFlow(cmd, currentSettings, fromVoice)
+                                executedActionLabels.add(res.second)
+                                actionNotes.add(res.first)
+                                if (res.second.contains("Needed", ignoreCase = true) ||
+                                    res.second.contains("Not Found", ignoreCase = true) ||
+                                    res.second.contains("Blocked", ignoreCase = true)
+                                ) {
+                                    taskFailed = true
+                                }
                             }
                             SystemIntentKind.SOCIAL_ACTION -> {
                                 val res = executeSocialNavigationFlow(cmd)
@@ -1263,6 +1279,8 @@ class JarvisCommandCoordinator(
             lower.contains("messenger") -> fg.contains("orca") || fg.contains("messenger")
             lower.contains("discord") -> fg.contains("discord")
             lower.contains("signal") -> fg.contains("securesms") || fg.contains("signal")
+            lower.contains("contact") -> fg.contains("contacts") || fg.contains("dialer")
+            lower.contains("phone") || lower.contains("dialer") -> fg.contains("dialer") || fg.contains("contacts") || fg.contains("telecom")
             lower.contains("message") || lower == "sms" -> fg.contains("messag") || fg.contains("mms")
             else -> fg.contains(lower.replace(Regex("[^a-z0-9]"), ""))
         }
@@ -1485,8 +1503,26 @@ class JarvisCommandCoordinator(
                 if (chosen != null && a11yConnected) {
                     JarvisAccessibilityClient.clearVisualOverlays(context)
                     JarvisAccessibilityClient.tapBoundsCenter(context, chosen.bounds, chosen.displayName)
-                    delay(950L)
-                    stageMessageAndAskSendConfirmation(session.platform, chosen.displayName, session.draftMessage)
+                    lastInteractedContact = chosen.displayName
+                    delay(650L)
+                    when {
+                        session.postOpenFollowUpTask.isNotBlank() -> {
+                            pendingMessageSession = null
+                            _pendingConfirmationSummary.value = null
+                            executeFollowUpForFoundPerson(
+                                contactName = chosen.displayName,
+                                platform = session.platform,
+                                followUpTask = session.postOpenFollowUpTask,
+                                settings = settings
+                            )
+                        }
+                        session.platform.equals("Find", ignoreCase = true) -> {
+                            pendingMessageSession = null
+                            _pendingConfirmationSummary.value = null
+                            "Found and opened ${chosen.displayName}, Sir." to "Person Found"
+                        }
+                        else -> stageMessageAndAskSendConfirmation(session.platform, chosen.displayName, session.draftMessage)
+                    }
                 } else {
                     pendingMessageSession = null
                     _pendingConfirmationSummary.value = null
@@ -1605,15 +1641,171 @@ class JarvisCommandCoordinator(
         }
     }
 
+    private suspend fun executeFindPersonFlow(
+        cmd: ParsedSystemCommand,
+        settings: JarvisUserSettings,
+        fromVoice: Boolean
+    ): Pair<String, String> {
+        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+            return "Turn on ZYRAX Screen Helper on Home or Settings first, Sir, so I can carefully scroll and scan to find people for you." to "Screen Helper Needed"
+        }
+
+        val parts = cmd.primaryArg.split("|", limit = 2)
+        val requestedPlatform = parts.getOrElse(0) { "" }.trim()
+        val personQuery = parts.getOrElse(1) { "" }.trim()
+        val followUpTask = cmd.secondaryArg.trim()
+        if (personQuery.length < 2) {
+            return "Tell me who you'd like me to find, Sir." to "Find Person"
+        }
+
+        if (followUpTask.isNotBlank() && !verifyOwnerLockIfNeeded(settings, fromVoice, "acting on $personQuery")) {
+            return "Owner voiceprint didn't verify, Sir, so I paused before acting." to "Voice Lock"
+        }
+
+        updateTaskProgress(
+            TaskStage.EXECUTING,
+            if (requestedPlatform.isNotBlank()) "Finding in $requestedPlatform" else "Finding Person",
+            personQuery
+        )
+
+        var activePlatform = requestedPlatform
+        if (requestedPlatform.isNotBlank() && !isPlatformInForeground(requestedPlatform)) {
+            _autonomousStepStatus.value = "Opening $requestedPlatform to find $personQuery..."
+            val launchOutcome = JarvisSystemAssistant.execute(context, ParsedSystemCommand(SystemIntentKind.OPEN_APP, requestedPlatform))
+            if (!launchOutcome.launchedTarget) {
+                _autonomousStepStatus.value = ""
+                return launchOutcome.replyText to "App Lookup"
+            }
+            deviceLearningEngine.recordAppInteraction(requestedPlatform)
+            val entered = waitForAppForeground(requestedPlatform, maxWaitMs = 3600L)
+            if (!entered) {
+                _autonomousStepStatus.value = ""
+                return "I triggered $requestedPlatform, Sir, but Android hasn't brought it onto the screen yet." to "$requestedPlatform Launch Blocked"
+            }
+            delay(280L)
+        } else if (activePlatform.isBlank()) {
+            activePlatform = JarvisAccessibilityClient.detectForegroundMessagingPlatform(context).orEmpty()
+        }
+
+        _autonomousStepStatus.value = "Scanning visible screen, scrolling & checking tabs for $personQuery..."
+        val candidates = JarvisAccessibilityClient.findPersonCarefully(
+            context = context,
+            query = personQuery,
+            allowTabSwipes = true
+        )
+        _autonomousStepStatus.value = ""
+
+        if (candidates.size >= 2) {
+            val platLabel = activePlatform.ifBlank { "Find" }
+            val highlights = candidates.mapIndexed { idx, match ->
+                HighlightTarget(
+                    rect = match.bounds,
+                    badge = "#${idx + 1}",
+                    label = match.displayName.take(18),
+                    accentColor = Color.rgb(0, 229, 255)
+                )
+            }
+            JarvisAccessibilityClient.showHighlightsOnScreen(context, highlights, durationMs = 15_000L)
+            pendingMessageSession = PendingMessageSession(
+                platform = platLabel,
+                contactQuery = personQuery,
+                stage = MessageStage.AWAITING_CONTACT_CHOICE,
+                candidates = candidates,
+                postOpenFollowUpTask = followUpTask
+            )
+            val optionSummary = candidates.take(4).mapIndexed { i, c -> "${i + 1}: ${c.displayName}" }.joinToString(", ")
+            _pendingConfirmationSummary.value = "Pick #1–#${candidates.size} ($optionSummary)"
+            return "I found ${candidates.size} matches for $personQuery${if (activePlatform.isNotBlank()) " on $activePlatform" else ""}, Sir ($optionSummary). Which number should I open?" to "Person Disambiguation"
+        }
+
+        if (candidates.size == 1) {
+            val chosen = candidates.first()
+            JarvisAccessibilityClient.tapBoundsCenter(context, chosen.bounds, chosen.displayName)
+            lastInteractedContact = chosen.displayName
+            deviceLearningEngine.recordCommandHabit(chosen.displayName, SystemIntentKind.FIND_PERSON)
+            delay(500L)
+            return if (followUpTask.isBlank()) {
+                "Found and opened ${chosen.displayName}, Sir." to "Person Found"
+            } else {
+                executeFollowUpForFoundPerson(chosen.displayName, activePlatform, followUpTask, settings)
+            }
+        }
+
+        return "I checked your screen, scrolled carefully up and down, checked tabs, and tried search for \"$personQuery\", Sir, but didn't find them on screen yet." to "Person Not Found"
+    }
+
+    private suspend fun executeFollowUpForFoundPerson(
+        contactName: String,
+        platform: String,
+        followUpTask: String,
+        settings: JarvisUserSettings
+    ): Pair<String, String> {
+        val resolved = followUpTask
+            .replace(Regex("\\b(?:him|her|them)\\b", RegexOption.IGNORE_CASE), contactName)
+            .replace(Regex("\\b(?:his|their)\\b", RegexOption.IGNORE_CASE), "$contactName's")
+            .trim()
+        val rLower = resolved.lowercase(Locale.US)
+
+        // 1. Messaging follow-up ("message him hey", "dm her good morning", "text Alex")
+        val msgMatch = Regex(
+            "^(?:please\\s+)?(?:text|message|dm|chat(?:\\s+with)?|reply|say|write|send\\s+(?:a\\s+)?(?:text|message|dm)(?:\\s+to)?)(?:\\s+(?:${Regex.escape(contactName)}|him|her|them))?(?:\\s+(?:saying|that|:))?(?:\\s+(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(resolved)
+        if (msgMatch != null) {
+            val body = msgMatch.groupValues[1].trim().trim('"', '\'')
+            val resolvedPlatform = platform.ifBlank {
+                JarvisAccessibilityClient.detectForegroundMessagingPlatform(context) ?: "Current App"
+            }
+            return stageMessageAndAskSendConfirmation(resolvedPlatform, contactName, body)
+        }
+
+        // 2. Call follow-up ("call her", "video call him", "voice call")
+        if (Regex("^(?:please\\s+)?(?:(?:video|voice|audio)\\s+call|call|ring|dial)\\b", RegexOption.IGNORE_CASE).containsMatchIn(rLower)) {
+            val isVideo = rLower.contains("video")
+            val candidates = if (isVideo) {
+                listOf("Video call", "Video", "Call")
+            } else {
+                listOf("Voice call", "Audio call", "Call", "Phone")
+            }
+            for (btnLabel in candidates) {
+                val tap = JarvisAccessibilityClient.clickNodeByTextSmart(context, btnLabel, allowAutoScroll = false)
+                if (tap.success) {
+                    return "Found $contactName and tapped $btnLabel, Sir." to "Call Started"
+                }
+            }
+            return "Opened $contactName, Sir, but I didn't spot a clear ${if (isVideo) "Video" else "Call"} button on this view yet." to "Opened Person"
+        }
+
+        // 3. Direct parsed system / social / UI command (e.g., "follow", "open profile", "scroll down")
+        val subCommands = JarvisSystemAssistant.parseCommands(resolved)
+            .filter { it.kind != SystemIntentKind.FIND_PERSON && isAiActionAllowedForPrompt(resolved, it) }
+        if (subCommands.isNotEmpty()) {
+            var lastMsg = ""
+            var lastLabel = "Person Action"
+            for (sub in subCommands) {
+                val (_, stepLabel) = executeAutonomousStepCommand(sub, settings)
+                lastLabel = stepLabel
+                delay(220L)
+            }
+            if (lastMsg.isBlank()) lastMsg = "Opened $contactName and executed $resolved, Sir."
+            return lastMsg to lastLabel
+        }
+
+        // 4. Bounded autonomous step fallback on the opened person's screen
+        val (autoOk, autoOutcome) = runAutonomousUiTask("For $contactName: $resolved", settings)
+        return autoOutcome to if (autoOk) "Person Task" else "Partial Step"
+    }
+
     private suspend fun runAutonomousUiTask(goal: String, settings: JarvisUserSettings): Pair<Boolean, String> {
         if (!JarvisAccessibilityClient.isConnectedFast(context)) {
             return false to "Turn on ZYRAX Screen Helper first, Sir, so I can inspect the screen and complete that task automatically."
         }
 
-        val maxSteps = 15
+        val maxSteps = computeMaxStepsForGoal(goal)
         val loopGuard = AutonomousLoopGuard()
         val stepLog = mutableListOf<String>()
         var lastPkg = JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty()
+        var consecutiveNoProgress = 0
 
         for (step in 1..maxSteps) {
             if (abortRequested) {
@@ -1622,7 +1814,7 @@ class JarvisCommandCoordinator(
             }
 
             updateTaskProgress(TaskStage.EXECUTING, "Autonomous Agent", "Studying screen (step $step/$maxSteps)", step, maxSteps)
-            _autonomousStepStatus.value = "Autonomous step $step/$maxSteps: studying screen..."
+            _autonomousStepStatus.value = "Step $step/$maxSteps: reading screen..."
             val screenMap = JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 72)
             val beforeHash = screenMap.take(700).hashCode()
             lastPkg = JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty()
@@ -1634,10 +1826,10 @@ class JarvisCommandCoordinator(
                 if (blockedHint.isNotBlank()) {
                     appendLine(blockedHint)
                 }
-                appendLine("Decide carefully: tap visible node ONLY if its label truly matches, or use SCROLL_REGION when spinning pickers/wheels (e.g. alarm clock hour/minute) or scrolling a specific left/right/top/bottom list/carousel, or FREE_SCROLL for full-screen scroll.")
-                appendLine("Pick the smart next UI action(s) (1 tag, or 2 quick sequential tags like tap field then paste/type) + 1 short sentence:")
-                appendLine("[ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|https://...], [ACTION:CLICK_INDEX|n], [ACTION:TAP_TEXT|label], [ACTION:SCROLL_TO|label], [ACTION:SCROLL_REGION|targetOr#Container|up/down/left/right], [ACTION:LONG_PRESS|labelOr#IndexOrRegion], [ACTION:DOUBLE_TAP|label], [ACTION:TRIPLE_TAP|labelOrRegion], [ACTION:DRAG_DROP|from|to], [ACTION:SLIDER_SCRUB|target|0-100%], [ACTION:GESTURE|pull_refresh/fling/rotate_cw/rotate_ccw/three_finger_swipe/four_finger_spread/four_finger_pinch/edge_swipe/hold_and_drag/shape|arg1|arg2], [ACTION:QUICK_SETTINGS|tile|on/off/toggle/long_press], [ACTION:SEARCH_IN_APP|q], [ACTION:TYPE_TEXT|text|field], [ACTION:PASTE|field], [ACTION:COPY|target], [ACTION:EDIT_TEXT|clear/select_all/cut|field], [ACTION:FREE_SCROLL|up/down/left/right|single], [ACTION:MULTI_TOUCH|pinch_out/pinch_in|0.5/1.0/2.0], [ACTION:GLOBAL_NAV|back/split_screen/screenshot], [ACTION:DEVICE_SETTING|setting|on/off/close], [ACTION:SOCIAL_ACTION|like/repost/dms/reels|platform].")
-                append("If goal is done or needs Sir's confirmation before sending/submitting/buying, emit NO action tag and explain clearly.")
+                appendLine("Decide carefully: tap visible node ONLY if its label truly matches, or use SCROLL_REGION when spinning pickers/wheels or scrolling a specific left/right/top/bottom list/carousel, or FREE_SCROLL for full-screen scroll.")
+                appendLine("STRICT RULE: NEVER change device settings, Wi-Fi, Bluetooth, visual indicators, Quick Settings, or power UNLESS the Goal explicitly asks to change settings/tiles/power. Emit AT MOST ONE [ACTION:...] tag (or [TAP_TEXT]/[CLICK_INDEX] + immediate [TYPE_TEXT]/[PASTE]/[PRESS_KEY]) plus 1 short sentence.")
+                appendLine("Actions: [ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|https://...], [ACTION:CLICK_INDEX|n], [ACTION:TAP_TEXT|label], [ACTION:FIND_PERSON|platform|person|optionalTask], [ACTION:SCROLL_TO|label], [ACTION:SCROLL_REGION|targetOr#Container|up/down/left/right], [ACTION:LONG_PRESS|labelOr#IndexOrRegion], [ACTION:DOUBLE_TAP|label], [ACTION:TRIPLE_TAP|labelOrRegion], [ACTION:DRAG_DROP|from|to], [ACTION:SLIDER_SCRUB|target|0-100%], [ACTION:GESTURE|pull_refresh/fling/rotate_cw/rotate_ccw/edge_swipe|arg1|arg2], [ACTION:SEARCH_IN_APP|q], [ACTION:TYPE_TEXT|text|field], [ACTION:PASTE|field], [ACTION:COPY|target], [ACTION:EDIT_TEXT|clear/select_all/cut|field], [ACTION:FREE_SCROLL|up/down/left/right/top/bottom|single], [ACTION:MULTI_TOUCH|pinch_out/pinch_in|0.5/1.0/2.0], [ACTION:GLOBAL_NAV|back/split_screen/screenshot], [ACTION:SOCIAL_ACTION|like/repost/dms/reels|platform].")
+                append("Once the Goal is achieved or needs Sir's confirmation before sending/submitting/buying, emit NO action tag and reply concisely.")
             }.trimIndent()
 
             val snapshot = NvidiaNimClient.LiveContextSnapshot(
@@ -1666,7 +1858,7 @@ class JarvisCommandCoordinator(
                     history = emptyList(),
                     memories = emptyList(),
                     snapshot = snapshot,
-                    maxTokens = 260,
+                    maxTokens = 240,
                     compactPrompt = true,
                     fastConversational = false,
                     primaryFirstTokenWaitMs = 4_800L,
@@ -1691,7 +1883,12 @@ class JarvisCommandCoordinator(
 
             when (res) {
                 is JarvisAiResult.Success -> {
-                    val (cleanMsg, tags) = JarvisSystemAssistant.extractAndStripAiActions(res.replyText)
+                    val (cleanMsg, rawTags) = JarvisSystemAssistant.extractAndStripAiActions(res.replyText)
+                    val tags = rawTags.filter { isAiActionAllowedForPrompt(goal, it) }
+                    if (rawTags.isNotEmpty() && tags.isEmpty()) {
+                        _autonomousStepStatus.value = ""
+                        return false to "I held back an unrelated settings action while working on \"$goal\", Sir. Tell me the exact control you'd like me to tap."
+                    }
                     if (tags.isEmpty()) {
                         _autonomousStepStatus.value = ""
                         if (stepLog.isEmpty()) {
@@ -1701,10 +1898,15 @@ class JarvisCommandCoordinator(
                         if (lastPkg.isNotBlank() && cleanWorkflow.isNotBlank()) {
                             localRepo.saveLearnedWorkflow(lastPkg, goal, cleanWorkflow)
                         }
-                        return true to cleanMsg.ifBlank { "Executed ${stepLog.size} screen steps for \"$goal\", Sir." }
+                        return true to cleanMsg.ifBlank { "Executed ${stepLog.size} screen step${if (stepLog.size == 1) "" else "s"} for \"$goal\", Sir." }
                     }
 
-                    val batch = tags.take(2)
+                    val batchLimit = if (
+                        tags.size >= 2 &&
+                        tags[0].kind in setOf(SystemIntentKind.TAP_TEXT, SystemIntentKind.CLICK_NODE_INDEX) &&
+                        tags[1].kind in setOf(SystemIntentKind.TYPE_TEXT, SystemIntentKind.PASTE_TEXT, SystemIntentKind.PRESS_KEY)
+                    ) 2 else 1
+                    val batch = tags.take(batchLimit)
                     val unblocked = batch.filter { candidate ->
                         val sig = "$lastPkg|${candidate.kind}|${candidate.primaryArg}|${candidate.secondaryArg}"
                         !loopGuard.isBlocked(beforeHash, sig)
@@ -1734,9 +1936,15 @@ class JarvisCommandCoordinator(
                             screenChanged = recChanged
                         )
                         stepLog.add("RECOVERY:${recoveryCmd.kind}:${recoveryCmd.primaryArg}")
+                        if (recChanged || recOk) consecutiveNoProgress = 0 else consecutiveNoProgress++
+                        if (consecutiveNoProgress >= 2) {
+                            _autonomousStepStatus.value = ""
+                            return false to "I stopped after seeing no screen change while trying \"$goal\", Sir. Tell me which item to tap or open."
+                        }
                         continue
                     }
 
+                    var anyStepProgress = false
                     for ((batchIdx, nextCmd) in unblocked.withIndex()) {
                         val sig = "$lastPkg|${nextCmd.kind}|${nextCmd.primaryArg}|${nextCmd.secondaryArg}"
                         val beforePkg = JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty()
@@ -1757,6 +1965,7 @@ class JarvisCommandCoordinator(
                             val changed = entered || afterPkg != beforePkg
                             loopGuard.recordOutcome(beforeHash, sig, "${nextCmd.kind.name}:${nextCmd.primaryArg}", true, changed)
                             stepLog.add("${nextCmd.kind}:${nextCmd.primaryArg}")
+                            anyStepProgress = true
                             break
                         } else if (!stepOk || isNavigation) {
                             delay(220L)
@@ -1764,6 +1973,7 @@ class JarvisCommandCoordinator(
                             val changed = stepOk && (afterMap.take(700).hashCode() != beforeHash)
                             loopGuard.recordOutcome(beforeHash, sig, "${nextCmd.kind.name}:${nextCmd.primaryArg}", stepOk, changed)
                             stepLog.add(if (stepOk) "${nextCmd.kind}:${nextCmd.primaryArg}" else "${nextCmd.kind}:${nextCmd.primaryArg}(failed)")
+                            if (stepOk || changed) anyStepProgress = true
                             break
                         } else {
                             delay(if (batchIdx < unblocked.lastIndex) 150L else 210L)
@@ -1772,7 +1982,18 @@ class JarvisCommandCoordinator(
                             loopGuard.recordOutcome(beforeHash, sig, "${nextCmd.kind.name}:${nextCmd.primaryArg}", true, changed)
                             val note = if (changed) "${nextCmd.kind}:${nextCmd.primaryArg}" else "${nextCmd.kind}:${nextCmd.primaryArg}(no screen change)"
                             stepLog.add(note)
+                            if (changed) anyStepProgress = true
                         }
+                    }
+
+                    consecutiveNoProgress = if (anyStepProgress) 0 else consecutiveNoProgress + 1
+                    if (consecutiveNoProgress >= 2) {
+                        _autonomousStepStatus.value = ""
+                        val cleanWorkflow = AutonomousLoopGuard.distillCleanSteps(stepLog)
+                        if (lastPkg.isNotBlank() && cleanWorkflow.isNotBlank()) {
+                            localRepo.saveLearnedWorkflow(lastPkg, goal, cleanWorkflow)
+                        }
+                        return false to "I paused after 2 steps with no screen progress on \"$goal\", Sir — let me know which specific control to use."
                     }
                 }
                 else -> {
@@ -1914,6 +2135,13 @@ class JarvisCommandCoordinator(
                 SystemIntentKind.TEXT_CONTACT -> {
                     val res = executeCrossPlatformTextFlow(parsed, currentSettings, fromVoice)
                     val ok = !res.second.contains("Needed", ignoreCase = true) && !res.second.contains("Blocked", ignoreCase = true)
+                    DirectCommandOutcome(res.first, res.second, ok)
+                }
+                SystemIntentKind.FIND_PERSON -> {
+                    val res = executeFindPersonFlow(parsed, currentSettings, fromVoice)
+                    val ok = !res.second.contains("Needed", ignoreCase = true) &&
+                        !res.second.contains("Blocked", ignoreCase = true) &&
+                        !res.second.contains("Not Found", ignoreCase = true)
                     DirectCommandOutcome(res.first, res.second, ok)
                 }
                 SystemIntentKind.SOCIAL_ACTION -> {
@@ -3017,5 +3245,43 @@ class JarvisCommandCoordinator(
         localRepo.deleteScheduledAutomation(target.id)
         _aiHudHeadline.value = "Cancelled ${target.title}"
         return DirectCommandOutcome("Cancelled your scheduled automation \"${target.title}\", Sir.", "Automation Cancelled", true)
+    }
+
+    companion object {
+        internal fun computeMaxStepsForGoal(goal: String): Int {
+            val lower = goal.lowercase(Locale.US).trim()
+            val words = lower.split(Regex("\\s+")).filter { it.isNotBlank() }
+            val isComplexMultiStep = lower.contains(" and ") ||
+                lower.contains(" then ") ||
+                words.size >= 10 ||
+                Regex("\\b(fill|sign|compare|book|order|schedule|setup|configure|register|create account|verify)\\b")
+                    .containsMatchIn(lower)
+            return if (isComplexMultiStep) 8 else 5
+        }
+
+        internal fun isAiActionAllowedForPrompt(promptOrGoal: String, cmd: ParsedSystemCommand): Boolean {
+            val lower = promptOrGoal.lowercase(Locale.US)
+            return when (cmd.kind) {
+                SystemIntentKind.VISUAL_FEEDBACK_TOGGLE -> Regex(
+                    "\\b(taps? indicator|show taps?|hide taps?|turn on (?:show )?taps?|turn off (?:show )?taps?|highlights?|show scroll|hide scroll|scroll indicator|visual indicator|visual feedback|show scrolling|hide scrolling)\\b"
+                ).containsMatchIn(lower)
+                SystemIntentKind.DEVICE_POWER -> Regex(
+                    "\\b(sleep|lock|shut\\s*down|power\\s*off|restart|reboot|done using my phone|done with my phone)\\b"
+                ).containsMatchIn(lower)
+                SystemIntentKind.UNLOCK_DEVICE -> lower.contains("unlock")
+                SystemIntentKind.INSTALL_APP -> Regex("\\b(install|download|play store|get app|app store)\\b").containsMatchIn(lower)
+                SystemIntentKind.DEVICE_SETTING_CONTROL,
+                SystemIntentKind.OPEN_SETTINGS,
+                SystemIntentKind.APP_SETTINGS,
+                SystemIntentKind.QUICK_SETTINGS_TILE -> {
+                    val settingWord = cmd.primaryArg.lowercase(Locale.US).trim()
+                    val explicitSettingTopic = Regex(
+                        "\\b(setting|settings|quick setting|quick settings|tile|wifi|wi-fi|wlan|bluetooth|hotspot|tethering|mobile data|cellular data|airplane|flight mode|dark mode|dark theme|night display|brightness|volume|sound|ringer|vibrate|silent|flashlight|torch|battery|location|gps|nfc|auto[- ]?rotate|screen rotation|do not disturb|dnd|extra dim|eye care|blue light|cast|sync|developer|accessibility|overlay|too bright|too dark|dim the screen|storage|privacy|security|notifications)\\b"
+                    ).containsMatchIn(lower)
+                    explicitSettingTopic || (settingWord.length >= 3 && settingWord != "general" && lower.contains(settingWord))
+                }
+                else -> true
+            }
+        }
     }
 }

@@ -34,6 +34,7 @@ internal object JarvisA11yBridgeContract {
     const val METHOD_NAV_MSG_SEARCH = "nav_msg_search"
     const val METHOD_FIND_SEARCH_TYPE = "find_search_type"
     const val METHOD_FIND_CONTACTS = "find_contacts"
+    const val METHOD_FIND_PERSON_CAREFULLY = "find_person_carefully"
     const val METHOD_COMPOSE_AND_TYPE = "compose_and_type"
     const val METHOD_FIND_SEND_BOUNDS = "find_send_bounds"
     const val METHOD_HIGHLIGHT_SEND = "highlight_send"
@@ -117,6 +118,7 @@ internal object JarvisA11yBridgeContract {
     const val KEY_REPLACE = "replace"
     const val KEY_OP = "op"
     const val KEY_ALLOW_AUTO_SCROLL = "allow_auto_scroll"
+    const val KEY_ALLOW_TAB_SWIPES = "allow_tab_swipes"
     const val KEY_MAX_SCROLLS = "max_scrolls"
     const val KEY_KEY = "key"
     const val KEY_FORWARD = "forward"
@@ -366,6 +368,30 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
             JarvisA11yBridgeContract.METHOD_FIND_CONTACTS -> {
                 val query = params.getString(JarvisA11yBridgeContract.KEY_QUERY).orEmpty()
                 val matches = svc?.findContactCandidates(query).orEmpty()
+                Bundle().apply {
+                    putIntArray(JarvisA11yBridgeContract.KEY_INDICES, matches.map { it.index }.toIntArray())
+                    putStringArrayList(JarvisA11yBridgeContract.KEY_NAMES, ArrayList(matches.map { it.displayName }))
+                    putStringArrayList(JarvisA11yBridgeContract.KEY_SUBS, ArrayList(matches.map { it.subText }))
+                    putParcelableArrayList(JarvisA11yBridgeContract.KEY_RECTS, ArrayList(matches.map { it.bounds }))
+                }
+            }
+
+            JarvisA11yBridgeContract.METHOD_FIND_PERSON_CAREFULLY -> {
+                val query = params.getString(JarvisA11yBridgeContract.KEY_QUERY).orEmpty()
+                val allowTabSwipes = params.getBoolean(JarvisA11yBridgeContract.KEY_ALLOW_TAB_SWIPES, true)
+                val matches = if (svc == null) {
+                    emptyList()
+                } else {
+                    runCatching {
+                        runBlocking(Dispatchers.Default) {
+                            withTimeoutOrNull(15_000L) {
+                                svc.findPersonCarefully(query, allowTabSwipes)
+                            }
+                        }
+                    }.onFailure { err ->
+                        AccessibilityDiagnostics.recordNonFatalError("Bridge[$method]", err, appCtx)
+                    }.getOrNull().orEmpty()
+                }
                 Bundle().apply {
                     putIntArray(JarvisA11yBridgeContract.KEY_INDICES, matches.map { it.index }.toIntArray())
                     putStringArrayList(JarvisA11yBridgeContract.KEY_NAMES, ArrayList(matches.map { it.displayName }))
