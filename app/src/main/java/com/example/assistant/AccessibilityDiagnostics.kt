@@ -366,7 +366,7 @@ object AccessibilityDiagnostics {
         )
 
         val lastFail = _lastFailureReason.value ?: if (killedOrFlaggedBySystem) {
-            "Stopped by Android/OEM after closing app (toggle Use ZYRAX Off -> On & Lock ZYRAX in Recents)"
+            "Stopped or flagged by Android/OEM — allow Unrestricted Battery & Auto-start, then toggle Use ZYRAX Off -> On once"
         } else {
             null
         }
@@ -383,7 +383,7 @@ object AccessibilityDiagnostics {
                 "Operational: window inspection, node actions & gestures verified"
             AccessibilityHealthState.MALFUNCTION_DETECTED ->
                 if (killedOrFlaggedBySystem && !malfunctionFlag) {
-                    "Stopped by Android/OEM after app close — tap Repair to toggle Off/On & Lock in Recents"
+                    "Flagged by Android/OEM — tap Repair to Exempt Battery & toggle Use ZYRAX Off -> On"
                 } else {
                     lastFail?.let { "Malfunction detected: $it" }
                         ?: "Service disconnected unexpectedly while enabled in Settings"
@@ -564,7 +564,11 @@ object AccessibilityDiagnostics {
                         com.example.JarvisApplication.resolveProcessName(appContext)
                     )
                 }.getOrDefault(false)
-                if (isA11yProcess) {
+                val touchesAccessibility = isA11yProcess ||
+                    JarvisAccessibilityService.isConnected.value ||
+                    trace.contains("JarvisAccessibility", ignoreCase = true) ||
+                    trace.contains("JarvisVisualOverlay", ignoreCase = true)
+                if (touchesAccessibility) {
                     runCatching {
                         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                             .putBoolean(KEY_MALFUNCTION, true)

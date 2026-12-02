@@ -1,7 +1,10 @@
 package com.example.ui.components
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,7 +19,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -38,6 +43,35 @@ fun ScreenHelperDisclosureDialog(
     val jc = LocalJarvisColors.current
     val needsRepair = healthState == AccessibilityHealthState.MALFUNCTION_DETECTED ||
         healthState == AccessibilityHealthState.PERMISSION_ENABLED_NOT_CONNECTED
+
+    val isBatteryExempt = remember(context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+            }.getOrDefault(false)
+        } else {
+            true
+        }
+    }
+
+    val requestBatteryExemption = {
+        val launched = runCatching {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:${context.packageName}")
+                )
+            )
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        }
+        Unit
+    }
 
     val openAppBatteryAndInfo = {
         val opened = runCatching {
@@ -73,25 +107,25 @@ fun ScreenHelperDisclosureDialog(
             ) {
                 if (needsRepair) {
                     Text(
-                        text = "Android stopped or flagged ZYRAX as \"This service is malfunctioning\" after the background service was killed when closing apps.",
+                        text = "Android flagged ZYRAX as \"This service is malfunctioning\" after battery saver or Phone Master stopped the background helper.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        text = "1. Fix it right now:",
+                        text = "1. Clear the malfunction flag:",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = WarningAmber
                     )
                     Text(
-                        text = "Tap Open Accessibility Settings -> select ZYRAX -> switch Use ZYRAX OFF, then back ON to clear Android's error flag.",
+                        text = "Tap Open Accessibility Settings -> select ZYRAX -> switch Use ZYRAX OFF, then back ON once to reset Android's cached error.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        text = "2. Stop this happening when you close ZYRAX:",
+                        text = "2. Keep it running reliably (HiOS / Android):",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = ArcCyan
                     )
                     Text(
-                        text = "In App Battery & Info, set Battery to Unrestricted and allow Auto-start / Background running. Also open Recent Apps and tap Lock (or swipe down) on ZYRAX so swiping Clear doesn't kill the Screen Helper.",
+                        text = "Tap Exempt Battery Optimization below, and in App Info enable Auto-start & Unrestricted Battery (plus Lock ZYRAX in Recent Apps).",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     if (!lastFailure.isNullOrBlank()) {
@@ -105,24 +139,18 @@ fun ScreenHelperDisclosureDialog(
                     OutlinedButton(
                         onClick = {
                             onDismiss()
-                            openAppBatteryAndInfo()
+                            requestBatteryExemption()
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("dialog_battery_info_btn")
+                            .minimumInteractiveComponentSize()
+                            .testTag("dialog_exempt_battery_btn")
                     ) {
-                        Text("Open App Battery & Info")
+                        Text(
+                            if (isBatteryExempt) "Battery Optimization Exempted (Review)"
+                            else "Exempt Battery Optimization"
+                        )
                     }
-                } else {
-                    Text(
-                        text = "Turning on ZYRAX in Android Accessibility Settings lets ZYRAX read visible screen items, analyze open websites or apps, fill saved credentials on command, guide ID photo or OTP steps, tap buttons, scroll, zoom, and perform Back/Home navigation. Passwords remain encrypted on your device.",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Text(
-                        text = "Tip: To prevent Android from stopping ZYRAX when you swipe apps closed, set Battery to Unrestricted in App Info and Lock ZYRAX in Recent Apps.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = jc.mutedSlate
-                    )
                     OutlinedButton(
                         onClick = {
                             onDismiss()
@@ -130,9 +158,47 @@ fun ScreenHelperDisclosureDialog(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
                             .testTag("dialog_battery_info_btn")
                     ) {
-                        Text("App Battery & Info")
+                        Text("Open App Info & Auto-Start")
+                    }
+                } else {
+                    Text(
+                        text = "Turning on ZYRAX in Android Accessibility Settings lets ZYRAX read visible screen items, analyze open websites or apps, fill saved credentials on command, guide ID photo or OTP steps, tap buttons, scroll, zoom, and perform Back/Home navigation. Passwords remain encrypted on your device.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Tip: To prevent Android or HiOS Phone Master from stopping ZYRAX in the background, exempt Battery Optimization and allow Auto-start in App Info.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = jc.mutedSlate
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            onDismiss()
+                            requestBatteryExemption()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("dialog_exempt_battery_btn")
+                    ) {
+                        Text(
+                            if (isBatteryExempt) "Battery Optimization Exempted"
+                            else "Exempt Battery Optimization"
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onDismiss()
+                            openAppBatteryAndInfo()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("dialog_battery_info_btn")
+                    ) {
+                        Text("Open App Info & Auto-Start")
                     }
                 }
             }
@@ -143,7 +209,9 @@ fun ScreenHelperDisclosureDialog(
                     onDismiss()
                     onOpenAccessibilitySettings()
                 },
-                modifier = Modifier.testTag("dialog_open_accessibility_btn")
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("dialog_open_accessibility_btn")
             ) {
                 Text("Open Accessibility Settings")
             }
@@ -151,10 +219,13 @@ fun ScreenHelperDisclosureDialog(
         dismissButton = {
             TextButton(
                 onClick = onDismiss,
-                modifier = Modifier.testTag("dialog_cancel_accessibility_btn")
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("dialog_cancel_accessibility_btn")
             ) {
                 Text("Cancel")
             }
         }
     )
 }
+

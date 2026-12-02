@@ -9,10 +9,12 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -38,6 +40,7 @@ class JarvisVisualOverlayManager(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+    private var attachedWindowManager: WindowManager? = null
     private var hudView: FeedbackCanvasView? = null
     @Volatile
     private var isAttached = false
@@ -107,15 +110,17 @@ class JarvisVisualOverlayManager(private val context: Context) {
             mainHandler.removeCallbacksAndMessages(null)
             clearRunnable = null
             val view = hudView
+            val targetWm = attachedWindowManager ?: windowManager
             view?.stopAnimations()
             if (isAttached && view != null) {
-                runCatching { windowManager?.removeViewImmediate(view) }
+                runCatching { targetWm?.removeViewImmediate(view) }
                     .onFailure {
-                        runCatching { windowManager?.removeView(view) }
+                        runCatching { targetWm?.removeView(view) }
                             .onFailure { err -> AccessibilityDiagnostics.recordNonFatalError("VisualOverlay.removeView", err) }
                     }
             }
             isAttached = false
+            attachedWindowManager = null
             hudView = null
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -146,8 +151,20 @@ class JarvisVisualOverlayManager(private val context: Context) {
             else -> return null
         }
 
-        val wm = windowManager ?: return null
-        val view = FeedbackCanvasView(context)
+        val effectiveCtx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                val defaultDisplay = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+                val displayCtx = if (defaultDisplay != null) context.createDisplayContext(defaultDisplay) else context
+                displayCtx.createWindowContext(overlayType, null)
+            }.getOrDefault(context)
+        } else {
+            context
+        }
+        val wm = (effectiveCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+            ?: windowManager
+            ?: return null
+        val view = FeedbackCanvasView(effectiveCtx)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -163,6 +180,7 @@ class JarvisVisualOverlayManager(private val context: Context) {
 
         return runCatching {
             wm.addView(view, params)
+            attachedWindowManager = wm
             hudView = view
             isAttached = true
             view

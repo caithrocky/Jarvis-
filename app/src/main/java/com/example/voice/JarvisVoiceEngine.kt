@@ -190,8 +190,10 @@ class JarvisVoiceEngine(
     val speakerStatusSummary: StateFlow<String> = _speakerStatusSummary.asStateFlow()
 
     init {
-        refreshBluetoothState()
-        refreshSpeakerEnrollmentLabel()
+        engineScope.launch(Dispatchers.IO) {
+            runCatching { refreshBluetoothState() }
+            runCatching { refreshSpeakerEnrollmentLabel() }
+        }
     }
 
     fun refreshSpeakerEnrollmentLabel() {

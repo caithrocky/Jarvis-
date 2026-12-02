@@ -6,6 +6,7 @@
     <string name="market_alerts_channel_desc">Price breakouts, economic events, and trade execution alerts</string>
     <string name="orb_content_description">ZYRAX AI core visualization orb</string>
     <string name="accessibility_service_description">Lets ZYRAX read visible screen elements, write text inside apps, help fill account signup forms with your permission, and navigate Android screens when you ask.</string>
+    <string name="accessibility_service_summary">Voice screen reading, taps, gestures &amp; quick settings</string>
     <string name="floating_orb_channel_name">ZYRAX Floating Orb</string>
     <string name="floating_orb_channel_desc">Controls for the translucent floating ZYRAX mini-orb overlay</string>
 </resources>

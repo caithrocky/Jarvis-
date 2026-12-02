@@ -73,7 +73,9 @@ class OfflineModelManager(
     val state: StateFlow<OfflineModelsUiState> = _state.asStateFlow()
 
     init {
-        refreshInstalledStates()
+        scope.launch {
+            runCatching { refreshInstalledStates() }
+        }
     }
 
     fun refreshInstalledStates() {

@@ -35,6 +35,21 @@ object JarvisAccessibilityClient {
     )
     private val syncIpcExecutor = Executors.newSingleThreadExecutor()
 
+    @Volatile
+    private var cachedIsRemoteProcess: Boolean? = null
+
+    private fun isRemoteProcessService(context: Context): Boolean {
+        cachedIsRemoteProcess?.let { return it }
+        val appCtx = context.applicationContext ?: context
+        val remote = runCatching {
+            val cn = android.content.ComponentName(appCtx, JarvisAccessibilityService::class.java)
+            val si = appCtx.packageManager.getServiceInfo(cn, 0)
+            !si.processName.isNullOrBlank() && si.processName != appCtx.packageName
+        }.getOrDefault(false)
+        cachedIsRemoteProcess = remote
+        return remote
+    }
+
     private fun callIpcBlocking(context: Context, method: String, extras: Bundle? = null): Bundle? {
         val appCtx = context.applicationContext ?: context
         return runCatching {
@@ -69,6 +84,10 @@ object JarvisAccessibilityClient {
             _isConnected.value = true
             return true
         }
+        if (!isRemoteProcessService(context)) {
+            _isConnected.value = false
+            return false
+        }
         if (!AccessibilityDiagnostics.isServiceEnabledInSettings(context)) {
             _isConnected.value = false
             return false
@@ -94,6 +113,11 @@ object JarvisAccessibilityClient {
             _isConnected.value = JarvisAccessibilityService.isConnected.value
             return snap
         }
+        if (!isRemoteProcessService(context)) {
+            val snap = AccessibilityDiagnostics.refreshAndEvaluate(context, null)
+            _isConnected.value = false
+            return snap
+        }
         val bundle = callIpc(context, JarvisA11yBridgeContract.METHOD_GET_HEALTH)
         return if (bundle != null) {
             applyHealthBundle(bundle)
@@ -111,6 +135,11 @@ object JarvisAccessibilityClient {
             _isConnected.value = JarvisAccessibilityService.isConnected.value
             return snap
         }
+        if (!isRemoteProcessService(context)) {
+            val snap = AccessibilityDiagnostics.refreshAndEvaluate(context, null)
+            _isConnected.value = false
+            return snap
+        }
         val bundle = runShortBlockingIpc(context, JarvisA11yBridgeContract.METHOD_GET_HEALTH)
         return if (bundle != null) {
             applyHealthBundle(bundle)
@@ -122,6 +151,7 @@ object JarvisAccessibilityClient {
     suspend fun runHealthProbe(context: Context): Boolean {
         val local = JarvisAccessibilityService.activeInstance()
         if (local != null) return local.runHealthProbe()
+        if (!isRemoteProcessService(context)) return false
         val res = callIpc(context, JarvisA11yBridgeContract.METHOD_RUN_HEALTH_PROBE)
         if (res != null) applyHealthBundle(res)
         return res?.getBoolean(JarvisA11yBridgeContract.KEY_OK, false) == true

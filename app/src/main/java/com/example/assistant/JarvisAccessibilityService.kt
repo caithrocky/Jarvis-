@@ -300,7 +300,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             instance = this
             _isConnected.value = true
 
-            // Load visual indicator preferences from :a11y-local SharedPreferences (safe across process isolation)
+            // Load visual indicator preferences from local SharedPreferences
             runCatching {
                 val prefs = appCtx.getSharedPreferences(PREFS_VISUAL_FEEDBACK, Context.MODE_PRIVATE)
                 desiredShowTap = prefs.getBoolean(KEY_SHOW_TAP, true)
@@ -403,7 +403,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Running inside :a11y keeps this service isolated when MainActivity task is swiped away.
+        // Keep AccessibilityService running alongside JarvisVoiceService when tasks are swiped away.
         runCatching { super.onTaskRemoved(rootIntent) }
     }
 
