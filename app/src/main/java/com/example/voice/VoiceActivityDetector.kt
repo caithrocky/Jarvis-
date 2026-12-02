@@ -243,8 +243,10 @@ class VoiceActivityDetector {
     }
 
     fun isSpeechOverThreshold(rms: Float, peak: Int = 1000): Boolean {
-        val threshold = (adaptiveNoiseFloor * 2.6f).coerceIn(0.018f, 0.095f)
-        return rms >= threshold && peak >= 850
+        // Lower the minimum gate so quiet/normal speech is not discarded.
+        // Keep an adaptive ceiling to avoid opening the gate too far in noisy rooms.
+        val threshold = (adaptiveNoiseFloor * 2.0f).coerceIn(0.010f, 0.060f)
+        return rms >= threshold && peak >= 450
     }
 
     fun startBargeInMonitor(
