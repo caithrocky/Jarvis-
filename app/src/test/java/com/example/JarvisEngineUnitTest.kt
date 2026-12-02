@@ -5,9 +5,16 @@ import com.example.analysis.TechnicalAnalysisEngine
 import com.example.analysis.TradingRiskEngine
 import com.example.assistant.JarvisCommandCoordinator
 import com.example.assistant.JarvisSystemAssistant
+import com.example.assistant.MusicAppChoice
+import com.example.assistant.MusicAssistantEngine
 import com.example.assistant.ParsedSystemCommand
+import com.example.assistant.SearchEffectCategory
+import com.example.assistant.SearchFeedbackCatalog
 import com.example.assistant.SystemIntentKind
+import com.example.data.remote.NewsAndResearchEngine
 import com.example.data.remote.NvidiaMagpieTtsClient
+import com.example.data.remote.WebKnowledgeClient
+import com.example.data.remote.WebSearchSnippet
 import com.example.domain.model.OhlcCandle
 import com.example.domain.model.RiskLimits
 import com.example.domain.model.TradingOperatingMode
@@ -23,6 +30,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Calendar
 
 class JarvisEngineUnitTest {
 
@@ -1209,5 +1217,165 @@ class JarvisEngineUnitTest {
                 ParsedSystemCommand(SystemIntentKind.DEVICE_POWER, "sleep")
             )
         )
+    }
+
+    @Test
+    fun `web client parses RSS news items with CDATA, source, pubDate, and filters unsafe links`() {
+        val client = WebKnowledgeClient(OkHttpClient())
+        val xml = """
+            <rss version="2.0"><channel>
+                <item>
+                    <title><![CDATA[Central Bank Holds Key Rate - Reuters]]></title>
+                    <link>https://www.reuters.com/markets/rate-hold</link>
+                    <description><![CDATA[<p>Policymakers kept rates steady amid cooling inflation.</p>]]></description>
+                    <pubDate>Tue, 01 Dec 2026 08:30:00 GMT</pubDate>
+                    <source url="https://www.reuters.com">Reuters</source>
+                </item>
+                <item>
+                    <title>Blocked Javascript Link</title>
+                    <link>javascript:alert(1)</link>
+                    <description>Unsafe link</description>
+                </item>
+                <item>
+                    <title>AI Breakthrough in Energy Grids</title>
+                    <link>https://www.bbc.com/news/tech-ai-grid</link>
+                    <description>Grid operators adopt predictive dispatch.</description>
+                    <pubDate>Mon, 30 Nov 2026 14:15:00 GMT</pubDate>
+                </item>
+            </channel></rss>
+        """.trimIndent()
+
+        val items = client.parseRssItems(xml, defaultSource = "Google News", maxItems = 5)
+        assertEquals(2, items.size)
+        assertEquals("Central Bank Holds Key Rate - Reuters", items[0].title)
+        assertTrue(items[0].snippet.contains("Reuters:"))
+        assertTrue(items[0].snippet.contains("cooling inflation"))
+        assertEquals("https://www.reuters.com/markets/rate-hold", items[0].url)
+        assertEquals("https://www.bbc.com/news/tech-ai-grid", items[1].url)
+        assertTrue(items[1].snippet.contains("Google News:"))
+    }
+
+    @Test
+    fun `news engine parses latest and custom timeframes and formats natural spoken briefing`() {
+        val engine = NewsAndResearchEngine(WebKnowledgeClient(OkHttpClient()))
+        val cal = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 1, 10, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val fixedNow = cal.timeInMillis
+
+        val yest = engine.parseNewsTimeframe("news from yesterday about Kenya", fixedNow)
+        assertTrue(yest.label.startsWith("yesterday"))
+        assertEquals("2026-11-30", yest.afterIso)
+        assertEquals("2026-12-01", yest.beforeIso)
+        assertEquals(11 to 30, yest.monthDayPair)
+
+        val lastWeek = engine.parseNewsTimeframe("tech news last week", fixedNow)
+        assertEquals("last week", lastWeek.label)
+        assertEquals("2026-11-24", lastWeek.afterIso)
+        assertEquals("2026-12-02", lastWeek.beforeIso)
+
+        val monthYear = engine.parseNewsTimeframe("market news in November 2024", fixedNow)
+        assertEquals("November 2024", monthYear.label)
+        assertEquals("2024-11-01", monthYear.afterIso)
+        assertEquals("2024-12-01", monthYear.beforeIso)
+
+        val exactDay = engine.parseNewsTimeframe("what happened March 15, 2024", fixedNow)
+        assertEquals("March 15, 2024", exactDay.label)
+        assertEquals("2024-03-15", exactDay.afterIso)
+        assertEquals("2024-03-16", exactDay.beforeIso)
+        assertEquals(3 to 15, exactDay.monthDayPair)
+
+        val pastYear = engine.parseNewsTimeframe("what happened in 2022", fixedNow)
+        assertEquals("2022", pastYear.label)
+        assertEquals("2022-01-01", pastYear.afterIso)
+        assertEquals("2023-01-01", pastYear.beforeIso)
+
+        val daysAgo = engine.parseNewsTimeframe("football news 3 days ago", fixedNow)
+        assertEquals("3 days ago", daysAgo.label)
+        assertEquals("2026-11-28", daysAgo.afterIso)
+
+        val latest = engine.parseNewsTimeframe("tell me the latest news", fixedNow)
+        assertEquals("Latest", latest.label)
+        assertNull(latest.afterIso)
+
+        val spoken = engine.buildSpokenNewsBriefing(
+            timeframeLabel = "yesterday (November 30, 2026)",
+            items = listOf(
+                WebSearchSnippet("Wikipedia: Nairobi", "Nairobi is the capital city of Kenya.", "https://en.wikipedia.org/wiki/Nairobi"),
+                WebSearchSnippet("East Africa Trade Deal Signed - BBC News", "BBC News: Regional ministers ratified the pact.", "https://www.bbc.com/news/deal")
+            ),
+            sources = listOf("Wikipedia", "BBC News"),
+            isMarketQuery = false
+        )
+        assertTrue(spoken.startsWith("Here's what I found for yesterday"))
+        assertTrue(spoken.contains("First, From Wikipedia on Nairobi"))
+        assertTrue(spoken.contains("Next, East Africa Trade Deal Signed"))
+        assertTrue(spoken.contains("Covered via Wikipedia, BBC News."))
+
+        assertEquals(SystemIntentKind.NEWS_RESEARCH, JarvisSystemAssistant.parseCommand("news from yesterday")?.kind)
+        assertEquals(SystemIntentKind.NEWS_RESEARCH, JarvisSystemAssistant.parseCommand("what happened in 2022")?.kind)
+        assertEquals(SystemIntentKind.NEWS_RESEARCH, JarvisSystemAssistant.parseCommand("tell me the tech news")?.kind)
+        assertEquals(SystemIntentKind.NEWS_RESEARCH, JarvisSystemAssistant.parseCommand("news about AI")?.kind)
+    }
+
+    @Test
+    fun `search feedback catalog provides wide non-repetitive effects across all categories`() {
+        assertTrue("Expected at least 45 spoken searching effects", SearchFeedbackCatalog.totalEffectCount() >= 45)
+        assertTrue(SearchFeedbackCatalog.generalWebEffects.contains("Let me check that one for you."))
+
+        assertEquals(SearchEffectCategory.WIKIPEDIA, SearchFeedbackCatalog.categoryForPlatform("wikipedia"))
+        assertEquals(SearchEffectCategory.GOOGLE, SearchFeedbackCatalog.categoryForPlatform("Google"))
+        assertEquals(SearchEffectCategory.SPECIFIC_PLATFORM, SearchFeedbackCatalog.categoryForPlatform("YouTube"))
+
+        val first = SearchFeedbackCatalog.nextPhrase(SearchEffectCategory.GENERAL_WEB, seedHint = "test")
+        val second = SearchFeedbackCatalog.nextPhrase(SearchEffectCategory.GENERAL_WEB, seedHint = "test")
+        assertTrue(first.isNotBlank() && second.isNotBlank())
+        assertTrue("Expected non-repeating consecutive search effects", first != second)
+
+        val ytPhrase = SearchFeedbackCatalog.nextPhrase(SearchEffectCategory.SPECIFIC_PLATFORM, platformLabel = "YouTube", seedHint = "afrobeats")
+        assertTrue(ytPhrase.contains("YouTube"))
+    }
+
+    @Test
+    fun `music assistant engine handles generic recommendations, choice matching, and command parsing`() {
+        assertTrue(MusicAssistantEngine.isGenericOrRecommendationMusicRequest("a song"))
+        assertTrue(MusicAssistantEngine.isGenericOrRecommendationMusicRequest("something chill"))
+        assertTrue(MusicAssistantEngine.isGenericOrRecommendationMusicRequest("afrobeats music"))
+        assertFalse(MusicAssistantEngine.isGenericOrRecommendationMusicRequest("Blinding Lights The Weeknd"))
+
+        val afro = MusicAssistantEngine.recommendSong("afrobeats", hourOfDay = 14)
+        assertTrue("afrobeats" in afro.mood)
+
+        val chill = MusicAssistantEngine.recommendSong("chill evening", hourOfDay = 21)
+        assertTrue("chill" in chill.mood || "r&b" in chill.mood)
+
+        val kenyan = MusicAssistantEngine.recommendSong("kenyan vibe", hourOfDay = 16)
+        assertEquals("Sauti Sol", kenyan.artist)
+
+        val localApps = listOf(MusicAppChoice("Musicolet", "in.krosbits.musicolet", isOfflineLocal = true))
+        val onlineApps = listOf(
+            MusicAppChoice("Spotify", "com.spotify.music", isOfflineLocal = false),
+            MusicAppChoice("YouTube Music (Web)", MusicAssistantEngine.CHROME_YT_MUSIC_PKG, isOfflineLocal = false, isBrowserFallback = true)
+        )
+
+        assertEquals("in.krosbits.musicolet", MusicAssistantEngine.resolveChoiceFromReply("from local offline app", localApps, onlineApps)?.packageName)
+        assertEquals("com.spotify.music", MusicAssistantEngine.resolveChoiceFromReply("use spotify", localApps, onlineApps)?.packageName)
+        assertEquals(MusicAssistantEngine.CHROME_YT_MUSIC_PKG, MusicAssistantEngine.resolveChoiceFromReply("youtube music please", localApps, onlineApps)?.packageName)
+
+        val genericPlay = JarvisSystemAssistant.parseCommand("play a song")
+        assertEquals(SystemIntentKind.MUSIC_RECOMMEND, genericPlay?.kind)
+
+        val moodRec = JarvisSystemAssistant.parseCommand("recommend chill music")
+        assertEquals(SystemIntentKind.MUSIC_RECOMMEND, moodRec?.kind)
+
+        val switchSource = JarvisSystemAssistant.parseCommand("change music app to Spotify")
+        assertEquals(SystemIntentKind.MUSIC_CHANGE_SOURCE, switchSource?.kind)
+        assertEquals("Spotify", switchSource?.primaryArg)
+
+        val specificPlay = JarvisSystemAssistant.parseCommand("play Blinding Lights on YouTube Music")
+        assertEquals(SystemIntentKind.MEDIA_PLAY_SEARCH, specificPlay?.kind)
+        assertEquals("Blinding Lights", specificPlay?.primaryArg)
+        assertEquals("YouTube Music", specificPlay?.secondaryArg)
     }
 }

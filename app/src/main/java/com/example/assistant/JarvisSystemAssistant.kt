@@ -98,7 +98,9 @@ enum class SystemIntentKind {
     SLIDER_SCRUB,
     TRIPLE_TAP_TEXT,
     QUICK_SETTINGS_TILE,
-    FIND_PERSON
+    FIND_PERSON,
+    MUSIC_RECOMMEND,
+    MUSIC_CHANGE_SOURCE
 }
 
 data class ParsedSystemCommand(
@@ -759,17 +761,8 @@ object JarvisSystemAssistant {
             }
         }
 
-        // Kenyan & Global News / Weather / Traffic / Market Research
-        if (
-            lower.contains("kenyan news") || lower.contains("kenya news") || lower.contains("news in kenya") ||
-            lower.contains("daily nation") || lower.contains("citizen tv") || lower.contains("citizen digital") ||
-            lower.contains("latest news") || lower.contains("world news") || lower.contains("tech news") ||
-            lower.contains("business news") || lower.contains("sports news") ||
-            lower.contains("weather today") || lower.contains("weather in ") || lower.contains("what's the weather") ||
-            lower.contains("traffic update") || lower.contains("traffic in ")
-        ) {
-            return ParsedSystemCommand(SystemIntentKind.NEWS_RESEARCH, trimmed)
-        }
+        // Kenyan, Custom-Timeframe & Global News / Weather / Traffic / Market Research
+        parseNewsResearchCommand(trimmed, lower)?.let { return it }
 
         // 3. Step-by-step screen guidance & reading
         if (
@@ -1193,15 +1186,44 @@ object JarvisSystemAssistant {
             lower == "mute volume" || lower == "mute media" ->
                 return ParsedSystemCommand(SystemIntentKind.MEDIA_CONTROL, "mute_media")
         }
+
+        // Music source preference switch ("change music app", "use local music player", "switch music source to Spotify")
+        val musicSourceMatch = Regex(
+            "^(?:please\\s+)?(?:change|switch|reset|set|use)\\s+(?:my\\s+|default\\s+)?(?:music|song|audio)\\s+(?:app|player|source)(?:\\s+to\\s+(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (musicSourceMatch != null) {
+            return ParsedSystemCommand(
+                SystemIntentKind.MUSIC_CHANGE_SOURCE,
+                musicSourceMatch.groupValues[1].trim()
+            )
+        }
+
+        // Unspecified music request or explicit recommendation ("play a song", "recommend a song", "play something chill")
+        val recommendMusicMatch = Regex(
+            "^(?:please\\s+)?(?:(?:recommend|suggest)\\s+(?:me\\s+)?(?:a\\s+|some\\s+)?(?:(?:good|nice|random|afrobeats?|amapiano|gospel|worship|chill|relaxing|workout|lofi|lo-fi|jazz|hip\\s*hop|r&b|pop|rock|kenyan|bongo|morning|evening|focus)\\s+)?(?:song|songs|music|track|playlist)(?:\\s+(?:for|about|like|in|to)\\s+(.+?))?(?:\\s+and\\s+play(?:\\s+it)?)?|play\\s+(?:me\\s+)?(?:a\\s+(?:good\\s+|nice\\s+|random\\s+)?song|some\\s+(?:good\\s+|nice\\s+)?music|songs|something\\s+.+|(?:afrobeats?|amapiano|gospel|worship|chill|relaxing|workout|lofi|lo-fi|jazz|hip\\s*hop|r&b|pop|rock|kenyan|bongo)\\s+(?:music|songs?|tracks?|beats?)))$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (recommendMusicMatch != null && !lower.contains(" on ")) {
+            val hint = recommendMusicMatch.groupValues.getOrNull(1)?.trim().orEmpty().ifBlank { trimmed }
+            return ParsedSystemCommand(SystemIntentKind.MUSIC_RECOMMEND, hint)
+        }
+
         val playMediaMatch = Regex(
-            "^(?:please\\s+)?play\\s+(.+?)(?:\\s+on\\s+(spotify|youtube|netflix))?$",
+            "^(?:please\\s+)?play\\s+(.+?)(?:\\s+on\\s+(spotify|youtube\\s+music|youtube|boomplay|audiomack|soundcloud|apple\\s+music|vlc|musicolet|music\\s+player|local\\s+music|netflix))?$",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (playMediaMatch != null) {
             val mediaQuery = playMediaMatch.groupValues[1].trim()
             val mediaApp = playMediaMatch.groupValues[2].trim()
-            if (mediaQuery.isNotBlank() && mediaQuery.lowercase(Locale.US) !in setOf("music", "song", "media", "video")) {
-                return ParsedSystemCommand(SystemIntentKind.MEDIA_PLAY_SEARCH, mediaQuery, mediaApp)
+            if (mediaQuery.isNotBlank()) {
+                return if (MusicAssistantEngine.isGenericOrRecommendationMusicRequest(mediaQuery) && mediaApp.isBlank()) {
+                    ParsedSystemCommand(SystemIntentKind.MUSIC_RECOMMEND, mediaQuery)
+                } else if (MusicAssistantEngine.isGenericOrRecommendationMusicRequest(mediaQuery) && mediaApp.isNotBlank()) {
+                    ParsedSystemCommand(SystemIntentKind.MUSIC_RECOMMEND, mediaQuery, mediaApp)
+                } else {
+                    ParsedSystemCommand(SystemIntentKind.MEDIA_PLAY_SEARCH, mediaQuery, mediaApp)
+                }
             }
         }
 
@@ -2533,6 +2555,23 @@ object JarvisSystemAssistant {
                         }
                     }
                 }
+                "MUSIC_RECOMMEND" -> {
+                    commands.add(
+                        ParsedSystemCommand(
+                            SystemIntentKind.MUSIC_RECOMMEND,
+                            parts.getOrNull(0)?.trim().orEmpty(),
+                            parts.getOrElse(1) { "" }.trim()
+                        )
+                    )
+                }
+                "MUSIC_CHANGE_SOURCE" -> {
+                    commands.add(
+                        ParsedSystemCommand(
+                            SystemIntentKind.MUSIC_CHANGE_SOURCE,
+                            parts.firstOrNull()?.trim().orEmpty()
+                        )
+                    )
+                }
             }
         }
         val cleaned = rawReply
@@ -2617,6 +2656,25 @@ object JarvisSystemAssistant {
             failureReply = "No web browser was found on this device to open $safeUrl, Sir.",
             actionLabel = "Open URL"
         )
+    }
+
+    internal fun parseNewsResearchCommand(trimmed: String, lower: String): ParsedSystemCommand? {
+        if (lower.startsWith("open ") && lower.contains("news app")) return null
+        if (lower == "news tab" || lower == "open news") return null
+        val explicitNewsTrigger =
+            lower.contains("kenyan news") || lower.contains("kenya news") || lower.contains("news in kenya") ||
+                lower.contains("daily nation") || lower.contains("citizen tv") || lower.contains("citizen digital") ||
+                lower.contains("latest news") || lower.contains("world news") || lower.contains("tech news") ||
+                lower.contains("technology news") || lower.contains("business news") || lower.contains("sports news") ||
+                lower.contains("football news") || lower.contains("crypto news") || lower.contains("market news") ||
+                lower.contains("breaking news") || lower.contains("today's news") || lower.contains("todays news") ||
+                lower.contains("yesterday's news") || lower.contains("yesterdays news") ||
+                lower.contains("weather today") || lower.contains("weather in ") || lower.contains("what's the weather") ||
+                lower.contains("traffic update") || lower.contains("traffic in ") ||
+                Regex("^(?:give\\s+me|tell\\s+me|what(?:'s|\\s+is)|check|read|get|fetch|any|top)?\\s*(?:the\\s+)?(?:latest\\s+|top\\s+|recent\\s+)?news\\b").containsMatchIn(lower) ||
+                Regex("\\bnews\\s+(?:about|on|for|from|of|in)\\b").containsMatchIn(lower) ||
+                Regex("\\bwhat\\s+happened\\s+(?:in|on|yesterday|last\\s+week|last\\s+month|(?:19|20)\\d{2})\\b").containsMatchIn(lower)
+        return if (explicitNewsTrigger) ParsedSystemCommand(SystemIntentKind.NEWS_RESEARCH, trimmed) else null
     }
 
     suspend fun execute(context: Context, command: ParsedSystemCommand): SystemExecutionResult {

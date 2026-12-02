@@ -85,6 +85,15 @@ private data class PendingInstallSession(
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
+private data class PendingMusicSourceSession(
+    val songQuery: String,
+    val isRecommendation: Boolean,
+    val recommendationIntro: String = "",
+    val localApps: List<MusicAppChoice>,
+    val onlineApps: List<MusicAppChoice>,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
 private data class DirectCommandOutcome(
     val reply: String,
     val label: String,
@@ -136,6 +145,11 @@ class JarvisCommandCoordinator(
 
     @Volatile
     private var pendingInstallSession: PendingInstallSession? = null
+
+    @Volatile
+    private var pendingMusicSession: PendingMusicSourceSession? = null
+
+    private val recentRecommendedTracks = java.util.Collections.synchronizedList(mutableListOf<String>())
 
     @Volatile
     private var abortRequested: Boolean = false
@@ -299,6 +313,7 @@ class JarvisCommandCoordinator(
         pendingMessageSession = null
         pendingUnlockSession = null
         pendingInstallSession = null
+        pendingMusicSession = null
         awaitingWebsiteLinkFor = null
         _pendingConfirmationSummary.value = null
         _aiHudHeadline.value = null
@@ -369,7 +384,7 @@ class JarvisCommandCoordinator(
         }
 
         val normalizedWrapUp = lower.replace(Regex("[!?.,]+$"), "").trim()
-        if (pendingMessageSession == null && pendingUnlockSession == null && pendingInstallSession == null && awaitingWebsiteLinkFor == null && normalizedWrapUp in setOf(
+        if (pendingMessageSession == null && pendingUnlockSession == null && pendingInstallSession == null && pendingMusicSession == null && awaitingWebsiteLinkFor == null && normalizedWrapUp in setOf(
                 "that's all", "thats all", "that will be all", "nothing else",
                 "thank you zyrax", "thanks zyrax", "bye zyrax", "goodbye zyrax",
                 "stop listening", "go to standby", "you can sleep"
@@ -472,6 +487,25 @@ class JarvisCommandCoordinator(
                 _pendingConfirmationSummary.value = null
             }
 
+            // 0d. Pending first-time music source selection (local offline apps vs online streaming platforms)
+            val activeMusicSession = pendingMusicSession
+            if (activeMusicSession != null && System.currentTimeMillis() - activeMusicSession.createdAtMs < 120_000L) {
+                val musicTurnOutcome = handlePendingMusicSourceTurn(prompt, activeMusicSession, currentSettings)
+                if (musicTurnOutcome != null) {
+                    updateTaskProgress(
+                        if (musicTurnOutcome.success) TaskStage.COMPLETED else TaskStage.FAILED,
+                        musicTurnOutcome.label,
+                        musicTurnOutcome.reply.take(64),
+                        autoClear = true
+                    )
+                    finishDirectReply(musicTurnOutcome.reply, musicTurnOutcome.label, currentSettings, fromVoice)
+                    return@launch
+                }
+            } else if (pendingMusicSession != null) {
+                pendingMusicSession = null
+                _pendingConfirmationSummary.value = null
+            }
+
             // 1. User supplied a previously requested direct URL
             val pendingSite = awaitingWebsiteLinkFor
             val suppliedUrl = JarvisSystemAssistant.extractDirectUrlOrDomain(prompt)
@@ -514,6 +548,17 @@ class JarvisCommandCoordinator(
             val lfmInstalled = offlineModelManager?.isLfmModelInstalled() == true
             val canUseLfmOffline = currentSettings.autoOfflineSwitchEnabled && lfmInstalled && localLfmEngine != null
 
+            val willLookupOnline = isOnline && shouldLookupOnline(prompt)
+            val preSearchCueJob: Job? = if (willLookupOnline) {
+                val cueCategory = categorizeSearchEffect(prompt)
+                launchPreSearchEffect(
+                    settings = currentSettings,
+                    category = cueCategory,
+                    platformLabel = if (prompt.contains("wikipedia", ignoreCase = true) || prompt.contains("wiki", ignoreCase = true)) "Wikipedia" else "",
+                    seedHint = prompt
+                ).second
+            } else null
+
             val contextBundle = coroutineScope {
                 val diagJob = if (needsLiveScreen) async(Dispatchers.IO) { JarvisAccessibilityClient.syncDiagnostics(context) } else null
                 val mapJob = async(Dispatchers.IO) {
@@ -525,8 +570,8 @@ class JarvisCommandCoordinator(
                     if (looksLikeTask) deviceLearningEngine.buildCompactKnowledgeContext(prompt) else null
                 }
                 val webJob = async(Dispatchers.IO) {
-                    if (isOnline && shouldLookupOnline(prompt)) {
-                        withTimeoutOrNull(1800L) { webClient.searchInternet(prompt) }
+                    if (willLookupOnline) {
+                        withTimeoutOrNull(2_800L) { webClient.searchWikipediaAndWeb(prompt) }
                     } else null
                 }
                 val historyJob = async(Dispatchers.IO) { localRepo.getRecentMessages(12) }
@@ -663,6 +708,9 @@ class JarvisCommandCoordinator(
                                     streamedSentenceCursor += sentenceBreak
                                     if (sentence.length >= 6) {
                                         if (streamSpeechToken == -1) {
+                                            preSearchCueJob?.let { cue ->
+                                                runCatching { kotlinx.coroutines.runBlocking { cue.join() } }
+                                            }
                                             streamSpeechToken = voiceEngine.beginStreamingSpeechSession()
                                         }
                                         voiceEngine.enqueueStreamingSpeechSentence(streamSpeechToken, sentence)
@@ -781,9 +829,32 @@ class JarvisCommandCoordinator(
                                 actionNotes.add(res.first)
                             }
                             SystemIntentKind.NEWS_RESEARCH -> {
+                                val (_, cueJob) = launchPreSearchEffect(
+                                    settings = currentSettings,
+                                    category = SearchEffectCategory.NEWS,
+                                    seedHint = cmd.primaryArg.ifBlank { prompt }
+                                )
                                 val briefing = newsEngine.fetchBriefing(cmd.primaryArg.ifBlank { prompt })
-                                executedActionLabels.add("News Research")
+                                cueJob?.join()
+                                executedActionLabels.add("News & Wikipedia")
                                 actionNotes.add(briefing.headlinesSummary)
+                            }
+                            SystemIntentKind.MEDIA_PLAY_SEARCH -> {
+                                val res = executeMusicRequestFlow(cmd.primaryArg, cmd.secondaryArg, currentSettings)
+                                executedActionLabels.add(res.label)
+                                actionNotes.add(res.reply)
+                                if (!res.success) taskFailed = true
+                            }
+                            SystemIntentKind.MUSIC_RECOMMEND -> {
+                                val res = executeMusicRecommendationFlow(cmd.primaryArg, cmd.secondaryArg, currentSettings)
+                                executedActionLabels.add(res.label)
+                                actionNotes.add(res.reply)
+                                if (!res.success) taskFailed = true
+                            }
+                            SystemIntentKind.MUSIC_CHANGE_SOURCE -> {
+                                val res = executeChangeMusicSourceFlow(cmd.primaryArg)
+                                executedActionLabels.add(res.label)
+                                actionNotes.add(res.reply)
                             }
                             SystemIntentKind.TEXT_CONTACT -> {
                                 val res = executeCrossPlatformTextFlow(cmd, currentSettings, fromVoice)
@@ -823,7 +894,13 @@ class JarvisCommandCoordinator(
                                 actionNotes.add(vRes.detailMessage)
                             }
                             SystemIntentKind.OPEN_UNKNOWN_WEBSITE -> {
+                                val (_, cueJob) = launchPreSearchEffect(
+                                    settings = currentSettings,
+                                    category = SearchEffectCategory.GENERAL_WEB,
+                                    seedHint = cmd.primaryArg
+                                )
                                 val found = webClient.findWebsiteUrl(cmd.primaryArg)
+                                cueJob?.join()
                                 if (found != null) {
                                     val openRes = JarvisSystemAssistant.openWebsiteInChrome(context, found)
                                     executedActionLabels.add(openRes.actionLabel)
@@ -840,7 +917,24 @@ class JarvisCommandCoordinator(
                                     actionNotes.add("I couldn't find the exact website address for \"${cmd.primaryArg}\", Sir. Tell me the domain and I'll open it in Chrome.")
                                 }
                             }
-                            SystemIntentKind.WEB_LOOKUP -> executedActionLabels.add("Internet Lookup")
+                            SystemIntentKind.WEB_LOOKUP -> {
+                                executedActionLabels.add("Wikipedia & Web Lookup")
+                                if (webResult == null && isOnline) {
+                                    val (_, cueJob) = launchPreSearchEffect(
+                                        settings = currentSettings,
+                                        category = SearchEffectCategory.WIKIPEDIA,
+                                        seedHint = cmd.primaryArg
+                                    )
+                                    val lookup = withTimeoutOrNull(3_000L) {
+                                        webClient.searchWikipediaAndWeb(cmd.primaryArg.ifBlank { prompt })
+                                    }
+                                    cueJob?.join()
+                                    val spokenLookup = lookup?.formatForUserReply().orEmpty()
+                                    if (spokenLookup.isNotBlank()) {
+                                        actionNotes.add("Here's what I found, Sir: $spokenLookup")
+                                    }
+                                }
+                            }
                             SystemIntentKind.DEVICE_POWER -> {
                                 val powerRes = handleDevicePowerAction(cmd.primaryArg)
                                 executedActionLabels.add(powerRes.label)
@@ -1002,10 +1096,36 @@ class JarvisCommandCoordinator(
                         }
                     }
 
+                    val uncertainModelAnswer = actionNotes.isEmpty() &&
+                        actionsToRun.isEmpty() &&
+                        isOnline &&
+                        isUncertainOrMissingKnowledgeReply(cleanedReply)
+                    var resolvedFallbackReply: String? = null
+                    if (uncertainModelAnswer) {
+                        val effectiveWeb = webResult ?: run {
+                            val (_, cueJob) = launchPreSearchEffect(
+                                settings = currentSettings,
+                                category = SearchEffectCategory.UNKNOWN_KNOWLEDGE,
+                                seedHint = prompt
+                            )
+                            val fetched = withTimeoutOrNull(3_200L) { webClient.searchWikipediaAndWeb(prompt) }
+                            cueJob?.join()
+                            fetched
+                        }
+                        val wikiOrWebAnswer = effectiveWeb?.formatForUserReply().orEmpty()
+                        if (wikiOrWebAnswer.isNotBlank()) {
+                            resolvedFallbackReply = "I checked Wikipedia and live web sources for you, Sir: $wikiOrWebAnswer"
+                            executedActionLabels.add("Wikipedia & Web Lookup")
+                        }
+                    }
+
                     val baseReply = cleanedReply.ifBlank { "Right away, Sir." }
                     if (actionNotes.isNotEmpty()) {
                         usedActionOverrideNote = true
                         replyText = actionNotes.last()
+                    } else if (resolvedFallbackReply != null) {
+                        usedActionOverrideNote = true
+                        replyText = resolvedFallbackReply
                     } else {
                         replyText = baseReply
                     }
@@ -1032,7 +1152,13 @@ class JarvisCommandCoordinator(
                     localRepo.logAiActivity("AI_RESPONSE", "$enginePrefix answered query")
                 }
                 is JarvisAiResult.ConfigurationRequired -> {
-                    val onlineFallback = webResult?.formatForUserReply().orEmpty()
+                    val effectiveWeb = webResult ?: if (isOnline && !OfflineAssistantEngine.canHandleLocally(prompt, memories, screenSummary)) {
+                        val (_, cueJob) = launchPreSearchEffect(currentSettings, SearchEffectCategory.UNKNOWN_KNOWLEDGE, seedHint = prompt)
+                        val fetched = withTimeoutOrNull(3_200L) { webClient.searchWikipediaAndWeb(prompt) }
+                        cueJob?.join()
+                        fetched
+                    } else null
+                    val onlineFallback = effectiveWeb?.formatForUserReply().orEmpty()
                     if (OfflineAssistantEngine.canHandleLocally(prompt, memories, screenSummary)) {
                         val (offReply, offTag) = OfflineAssistantEngine.answerOffline(
                             context = context,
@@ -1045,8 +1171,8 @@ class JarvisCommandCoordinator(
                         replyText = "$offReply (Enter your NVIDIA NIM key in Settings → NVIDIA NIM Model for cloud reasoning & voice.)"
                         toolSummary = "$offTag • NIM Setup Needed"
                     } else if (onlineFallback.isNotBlank()) {
-                        replyText = "From the internet, Sir: $onlineFallback"
-                        toolSummary = "Internet Search"
+                        replyText = "From Wikipedia and the live web, Sir: $onlineFallback"
+                        toolSummary = "Wikipedia & Web"
                     } else {
                         taskFailed = true
                         replyText = result.message
@@ -1054,10 +1180,16 @@ class JarvisCommandCoordinator(
                     }
                 }
                 is JarvisAiResult.Error -> {
-                    val onlineFallback = webResult?.formatForUserReply().orEmpty()
+                    val effectiveWeb = webResult ?: if (isOnline && !OfflineAssistantEngine.canHandleLocally(prompt, memories, screenSummary)) {
+                        val (_, cueJob) = launchPreSearchEffect(currentSettings, SearchEffectCategory.UNKNOWN_KNOWLEDGE, seedHint = prompt)
+                        val fetched = withTimeoutOrNull(3_200L) { webClient.searchWikipediaAndWeb(prompt) }
+                        cueJob?.join()
+                        fetched
+                    } else null
+                    val onlineFallback = effectiveWeb?.formatForUserReply().orEmpty()
                     if (onlineFallback.isNotBlank()) {
-                        replyText = "I had trouble reaching NVIDIA NIM, Sir, so I pulled this straight from the web: $onlineFallback"
-                        toolSummary = "Internet Fallback"
+                        replyText = "I pulled this straight from Wikipedia and online sources for you, Sir: $onlineFallback"
+                        toolSummary = "Wikipedia & Web Fallback"
                     } else if (!OfflineAssistantEngine.isNetworkConnected(context) ||
                         OfflineAssistantEngine.canHandleLocally(prompt, memories, screenSummary)
                     ) {
@@ -1104,7 +1236,8 @@ class JarvisCommandCoordinator(
                     if (streamSpeechToken != -1) {
                         voiceEngine.interruptSpeech()
                     }
-                    voiceEngine.speak(replyText.take(520), followUpListen = fromVoice)
+                    preSearchCueJob?.join()
+                    voiceEngine.speak(replyText.take(780), followUpListen = fromVoice)
                 }
             } else {
                 voiceEngine.onCommandHandlingFinished(expectFollowUp = fromVoice)
@@ -2127,10 +2260,85 @@ class JarvisCommandCoordinator(
                 }
                 SystemIntentKind.NEWS_RESEARCH -> {
                     _isProcessing.value = true
+                    val (_, cueJob) = launchPreSearchEffect(
+                        settings = currentSettings,
+                        category = SearchEffectCategory.NEWS,
+                        seedHint = parsed.primaryArg
+                    )
                     val briefing = newsEngine.fetchBriefing(parsed.primaryArg)
+                    cueJob?.join()
                     _isProcessing.value = false
-                    localRepo.logAiActivity("NEWS_RESEARCH", "Fetched ${briefing.topic}")
-                    DirectCommandOutcome(briefing.headlinesSummary, "Live Briefing")
+                    localRepo.logAiActivity("NEWS_RESEARCH", "Fetched ${briefing.topic} (${briefing.timeframeLabel})")
+                    DirectCommandOutcome(briefing.headlinesSummary, "Live News & Wiki")
+                }
+                SystemIntentKind.MEDIA_PLAY_SEARCH -> {
+                    executeMusicRequestFlow(parsed.primaryArg, parsed.secondaryArg, currentSettings)
+                }
+                SystemIntentKind.MUSIC_RECOMMEND -> {
+                    executeMusicRecommendationFlow(parsed.primaryArg, parsed.secondaryArg, currentSettings)
+                }
+                SystemIntentKind.MUSIC_CHANGE_SOURCE -> {
+                    executeChangeMusicSourceFlow(parsed.primaryArg)
+                }
+                SystemIntentKind.MEDIA_CONTROL -> {
+                    val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    val promptLower = prompt.lowercase(Locale.US).trim()
+                    if (parsed.primaryArg == "play_pause" &&
+                        promptLower in setOf("play music", "start music") &&
+                        audio?.isMusicActive != true
+                    ) {
+                        executeMusicRecommendationFlow(prompt, "", currentSettings)
+                    } else {
+                        val exec = JarvisSystemAssistant.execute(context, parsed)
+                        DirectCommandOutcome(exec.replyText, exec.actionLabel, exec.launchedTarget)
+                    }
+                }
+                SystemIntentKind.WEB_SEARCH -> {
+                    val (effectPhrase, cueJob) = launchPreSearchEffect(
+                        settings = currentSettings,
+                        category = SearchEffectCategory.GOOGLE,
+                        seedHint = parsed.primaryArg
+                    )
+                    val exec = JarvisSystemAssistant.execute(context, parsed)
+                    cueJob?.join()
+                    localRepo.logAiActivity("WEB_SEARCH", "Chrome Search: ${parsed.primaryArg}")
+                    val reply = if (cueJob != null) {
+                        "Here's Google for \"${parsed.primaryArg}\", Sir."
+                    } else {
+                        "$effectPhrase Opening Google results for \"${parsed.primaryArg}\" now, Sir."
+                    }
+                    DirectCommandOutcome(reply, exec.actionLabel, exec.launchedTarget)
+                }
+                SystemIntentKind.PLATFORM_SEARCH -> {
+                    val platLower = parsed.primaryArg.lowercase(Locale.US).trim()
+                    val (platLabel, _) = JarvisSystemAssistant.buildPlatformSearchUrl(parsed.primaryArg, parsed.secondaryArg)
+                    val category = SearchFeedbackCatalog.categoryForPlatform(platLower)
+                    val (effectPhrase, cueJob) = launchPreSearchEffect(
+                        settings = currentSettings,
+                        category = category,
+                        platformLabel = platLabel,
+                        seedHint = parsed.secondaryArg
+                    )
+                    val wikiSpokenTask = if (platLower == "wikipedia" || platLower == "wiki") {
+                        scope.async(Dispatchers.IO) {
+                            if (OfflineAssistantEngine.isNetworkConnected(context)) {
+                                withTimeoutOrNull(2_400L) {
+                                    webClient.fetchWikipediaWithExtracts(parsed.secondaryArg, maxItems = 2)
+                                        .firstOrNull()?.snippet
+                                }
+                            } else null
+                        }
+                    } else null
+                    val exec = JarvisSystemAssistant.execute(context, parsed)
+                    val wikiExtract = wikiSpokenTask?.await()
+                    cueJob?.join()
+                    localRepo.logAiActivity("PLATFORM_SEARCH", "$platLabel: ${parsed.secondaryArg}")
+                    val reply = when {
+                        !wikiExtract.isNullOrBlank() -> "From Wikipedia on ${parsed.secondaryArg}, Sir: $wikiExtract"
+                        cueJob != null -> "Here's $platLabel for \"${parsed.secondaryArg}\", Sir."
+                        else -> "$effectPhrase Opening $platLabel for \"${parsed.secondaryArg}\" now, Sir."
+                    }
+                    DirectCommandOutcome(reply, exec.actionLabel, exec.launchedTarget)
                 }
                 SystemIntentKind.TEXT_CONTACT -> {
                     val res = executeCrossPlatformTextFlow(parsed, currentSettings, fromVoice)
@@ -2166,7 +2374,13 @@ class JarvisCommandCoordinator(
                 }
                 SystemIntentKind.OPEN_UNKNOWN_WEBSITE -> {
                     _isProcessing.value = true
+                    val (_, cueJob) = launchPreSearchEffect(
+                        settings = currentSettings,
+                        category = SearchEffectCategory.GENERAL_WEB,
+                        seedHint = parsed.primaryArg
+                    )
                     val foundUrl = webClient.findWebsiteUrl(parsed.primaryArg)
+                    cueJob?.join()
                     _isProcessing.value = false
                     if (foundUrl != null) {
                         awaitingWebsiteLinkFor = null
@@ -2995,6 +3209,9 @@ class JarvisCommandCoordinator(
         if (uiCommandLead.containsMatchIn(lower) &&
             !lower.contains("search online") &&
             !lower.contains("search the web") &&
+            !lower.contains("wikipedia") &&
+            !lower.contains("wiki") &&
+            !lower.contains("google") &&
             !lower.contains("weather") &&
             !lower.contains("news") &&
             !lower.contains("price") &&
@@ -3005,12 +3222,30 @@ class JarvisCommandCoordinator(
         if (lower.contains("screenshot") || lower.contains("quick settings") || lower.contains("how are you") || lower.contains("who are you")) {
             return false
         }
+        val isQuestionMarkFact = lower.endsWith("?") &&
+            lower.split(Regex("\\s+")).size >= 3 &&
+            !lower.contains("play ") &&
+            !lower.contains("music") &&
+            !lower.contains("song")
         return lower.contains("search") ||
             lower.contains("internet") ||
             lower.contains("online") ||
             lower.contains("web") ||
+            lower.contains("google") ||
+            lower.contains("wikipedia") ||
+            lower.contains("wiki") ||
             lower.contains("latest") ||
             lower.contains("news") ||
+            lower.contains("yesterday") ||
+            lower.contains("last week") ||
+            lower.contains("last month") ||
+            lower.contains("happened") ||
+            lower.contains("history") ||
+            lower.contains("explain") ||
+            lower.contains("define") ||
+            lower.contains("meaning of") ||
+            lower.contains("tell me about") ||
+            lower.contains("do you know") ||
             lower.contains("price") ||
             lower.contains("market") ||
             lower.contains("trade") ||
@@ -3022,11 +3257,13 @@ class JarvisCommandCoordinator(
             lower.contains("what's") ||
             lower.contains("when ") ||
             lower.contains("where ") ||
+            lower.contains("why ") ||
             lower.contains("how to") ||
             lower.contains("how do i") ||
             lower.contains("app for") ||
             lower.contains("website") ||
-            lower.contains("link")
+            lower.contains("link") ||
+            isQuestionMarkFact
     }
 
     private fun startScheduledAutomationWatcher() {
@@ -3245,6 +3482,296 @@ class JarvisCommandCoordinator(
         localRepo.deleteScheduledAutomation(target.id)
         _aiHudHeadline.value = "Cancelled ${target.title}"
         return DirectCommandOutcome("Cancelled your scheduled automation \"${target.title}\", Sir.", "Automation Cancelled", true)
+    }
+
+    private fun categorizeSearchEffect(prompt: String): SearchEffectCategory {
+        val lower = prompt.lowercase(Locale.US)
+        return when {
+            lower.contains("wikipedia") || lower.contains("wiki") -> SearchEffectCategory.WIKIPEDIA
+            lower.contains("news") || lower.contains("headline") || lower.contains("yesterday") || lower.contains("happened") -> SearchEffectCategory.NEWS
+            lower.contains("google") -> SearchEffectCategory.GOOGLE
+            lower.startsWith("who ") || lower.startsWith("what ") || lower.startsWith("why ") ||
+                lower.startsWith("explain") || lower.contains("do you know") -> SearchEffectCategory.UNKNOWN_KNOWLEDGE
+            else -> SearchEffectCategory.GENERAL_WEB
+        }
+    }
+
+    private fun launchPreSearchEffect(
+        settings: JarvisUserSettings,
+        category: SearchEffectCategory,
+        platformLabel: String = "",
+        seedHint: String = ""
+    ): Pair<String, Job?> {
+        val phrase = SearchFeedbackCatalog.nextPhrase(category, platformLabel, seedHint)
+        updateTaskProgress(TaskStage.PLANNING, "Searching", phrase)
+        _autonomousStepStatus.value = phrase
+        val job = if (settings.voiceOutputEnabled && !voiceEngine.isMuted.value) {
+            scope.launch {
+                voiceEngine.speakPreSearchCueAndAwait(phrase, maxWaitMs = 3_000L)
+            }
+        } else null
+        return phrase to job
+    }
+
+    private fun isUncertainOrMissingKnowledgeReply(reply: String): Boolean {
+        val lower = reply.lowercase(Locale.US)
+        return lower.contains("i don't have access to real-time") ||
+            lower.contains("i cannot browse") ||
+            lower.contains("i do not have access to live") ||
+            lower.contains("knowledge cutoff") ||
+            lower.contains("as an ai, i don't") ||
+            lower.contains("i'm not sure about") ||
+            lower.contains("i couldn't verify") ||
+            lower.contains("cannot verify current")
+    }
+
+    private suspend fun executeMusicRequestFlow(
+        songQuery: String,
+        explicitAppHint: String,
+        currentSettings: JarvisUserSettings
+    ): DirectCommandOutcome {
+        val cleanSong = songQuery.trim()
+        val (localApps, onlineApps) = MusicAssistantEngine.discoverInstalledMusicSources(context)
+
+        // 1. Explicit app requested on this turn (e.g. "on Spotify", "on YouTube Music", "on local music")
+        if (explicitAppHint.isNotBlank()) {
+            val matched = MusicAssistantEngine.resolveChoiceFromReply(
+                explicitAppHint.lowercase(Locale.US),
+                localApps,
+                onlineApps
+            )
+            if (matched != null) {
+                return launchTrackInChoiceAndSave(matched, cleanSong, savePreference = currentSettings.preferredMusicAppPackage.isBlank())
+            }
+        }
+
+        // 2. First time playing music -> ask where user wants to listen (local offline apps vs online apps)
+        if (currentSettings.preferredMusicAppPackage.isBlank()) {
+            pendingMusicSession = PendingMusicSourceSession(
+                songQuery = cleanSong,
+                isRecommendation = false,
+                localApps = localApps,
+                onlineApps = onlineApps
+            )
+            _pendingConfirmationSummary.value = "Choose local offline or online app for \"$cleanSong\""
+            val promptText = buildFirstTimeMusicSourceQuestion(
+                songLabel = "\"$cleanSong\"",
+                intro = "",
+                localApps = localApps,
+                onlineApps = onlineApps
+            )
+            return DirectCommandOutcome(promptText, "Music Source Setup", true)
+        }
+
+        // 3. Saved preference exists -> use it directly
+        val savedChoice = (localApps + onlineApps).firstOrNull {
+            it.packageName == currentSettings.preferredMusicAppPackage
+        } ?: MusicAppChoice(
+            label = currentSettings.preferredMusicAppLabel,
+            packageName = currentSettings.preferredMusicAppPackage,
+            isOfflineLocal = currentSettings.preferredMusicSourceType == MusicAssistantEngine.SOURCE_TYPE_LOCAL
+        )
+        return launchTrackInChoiceAndSave(savedChoice, cleanSong, savePreference = false)
+    }
+
+    private suspend fun executeMusicRecommendationFlow(
+        moodOrHint: String,
+        explicitAppHint: String,
+        currentSettings: JarvisUserSettings
+    ): DirectCommandOutcome {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val excludeSet = recentRecommendedTracks.toSet()
+        val track = MusicAssistantEngine.recommendSong(moodOrHint, hourOfDay = hour, excludeSongs = excludeSet)
+        recentRecommendedTracks.add(track.title.lowercase(Locale.US))
+        if (recentRecommendedTracks.size > 10) {
+            recentRecommendedTracks.removeAt(0)
+        }
+
+        val (localApps, onlineApps) = MusicAssistantEngine.discoverInstalledMusicSources(context)
+        val intro = "I recommend ${track.spokenLabel}, Sir — ${track.reason}"
+
+        if (explicitAppHint.isNotBlank()) {
+            val matched = MusicAssistantEngine.resolveChoiceFromReply(
+                explicitAppHint.lowercase(Locale.US),
+                localApps,
+                onlineApps
+            )
+            if (matched != null) {
+                val played = launchTrackInChoiceAndSave(
+                    matched,
+                    track.displayQuery,
+                    savePreference = currentSettings.preferredMusicAppPackage.isBlank()
+                )
+                return played.copy(reply = "$intro ${played.reply}")
+            }
+        }
+
+        if (currentSettings.preferredMusicAppPackage.isBlank()) {
+            pendingMusicSession = PendingMusicSourceSession(
+                songQuery = track.displayQuery,
+                isRecommendation = true,
+                recommendationIntro = intro,
+                localApps = localApps,
+                onlineApps = onlineApps
+            )
+            _pendingConfirmationSummary.value = "Choose local or online player for ${track.title}"
+            val question = buildFirstTimeMusicSourceQuestion(
+                songLabel = track.spokenLabel,
+                intro = "$intro ",
+                localApps = localApps,
+                onlineApps = onlineApps
+            )
+            return DirectCommandOutcome(question, "Song Recommended", true)
+        }
+
+        val savedChoice = (localApps + onlineApps).firstOrNull {
+            it.packageName == currentSettings.preferredMusicAppPackage
+        } ?: MusicAppChoice(
+            label = currentSettings.preferredMusicAppLabel,
+            packageName = currentSettings.preferredMusicAppPackage,
+            isOfflineLocal = currentSettings.preferredMusicSourceType == MusicAssistantEngine.SOURCE_TYPE_LOCAL
+        )
+        val played = launchTrackInChoiceAndSave(savedChoice, track.displayQuery, savePreference = false)
+        return played.copy(reply = "$intro ${played.reply}")
+    }
+
+    private suspend fun executeChangeMusicSourceFlow(requestedTarget: String): DirectCommandOutcome {
+        val (localApps, onlineApps) = MusicAssistantEngine.discoverInstalledMusicSources(context)
+        val cleanTarget = requestedTarget.trim()
+        if (cleanTarget.isNotBlank()) {
+            val matched = MusicAssistantEngine.resolveChoiceFromReply(
+                cleanTarget.lowercase(Locale.US),
+                localApps,
+                onlineApps
+            )
+            if (matched != null) {
+                val srcType = if (matched.isOfflineLocal) {
+                    MusicAssistantEngine.SOURCE_TYPE_LOCAL
+                } else {
+                    MusicAssistantEngine.SOURCE_TYPE_ONLINE
+                }
+                prefsRepo.setPreferredMusicSource(srcType, matched.packageName, matched.label)
+                localRepo.logAiActivity("MUSIC_SOURCE", "Saved default music app: ${matched.label} ($srcType)")
+                return DirectCommandOutcome(
+                    "Got it, Sir — I've switched your default music player to ${matched.label}. Tell me what song to play whenever you're ready.",
+                    "Music Source Saved",
+                    true
+                )
+            }
+        }
+
+        prefsRepo.clearPreferredMusicSource()
+        val sampleTrack = MusicAssistantEngine.recommendSong("", Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
+        pendingMusicSession = PendingMusicSourceSession(
+            songQuery = sampleTrack.displayQuery,
+            isRecommendation = true,
+            recommendationIntro = "Let's pick your preferred music source, Sir.",
+            localApps = localApps,
+            onlineApps = onlineApps
+        )
+        _pendingConfirmationSummary.value = "Select local offline or online music source"
+        val prompt = buildFirstTimeMusicSourceQuestion(
+            songLabel = "your music",
+            intro = "",
+            localApps = localApps,
+            onlineApps = onlineApps
+        )
+        return DirectCommandOutcome(prompt, "Music Source Reset", true)
+    }
+
+    private suspend fun handlePendingMusicSourceTurn(
+        prompt: String,
+        session: PendingMusicSourceSession,
+        currentSettings: JarvisUserSettings
+    ): DirectCommandOutcome? {
+        val lower = prompt.lowercase(Locale.US).replace(Regex("[!?.,]+$"), "").trim()
+        if (lower in setOf("no", "nope", "cancel", "never mind", "nevermind", "stop", "skip")) {
+            pendingMusicSession = null
+            _pendingConfirmationSummary.value = null
+            return DirectCommandOutcome("No problem, Sir — cancelled music playback.", "Music Cancelled", true)
+        }
+
+        val resolved = MusicAssistantEngine.resolveChoiceFromReply(
+            lower,
+            session.localApps,
+            session.onlineApps
+        )
+        if (resolved == null) {
+            if ((lower.contains("local") || lower.contains("offline")) && session.localApps.isEmpty()) {
+                val onlineNames = session.onlineApps.take(3).joinToString(", ") { it.label }
+                return DirectCommandOutcome(
+                    "I didn't find a standalone offline music player installed on your device right now, Sir — should I use an online platform instead ($onlineNames), or open Google Play to install a local player?",
+                    "No Local Player Found",
+                    true
+                )
+            }
+            return null
+        }
+
+        pendingMusicSession = null
+        _pendingConfirmationSummary.value = null
+        val played = launchTrackInChoiceAndSave(resolved, session.songQuery, savePreference = true)
+        return if (session.isRecommendation && session.recommendationIntro.isNotBlank() && !played.reply.contains(session.songQuery, ignoreCase = true)) {
+            played.copy(reply = "${session.recommendationIntro} ${played.reply}")
+        } else {
+            played
+        }
+    }
+
+    private fun buildFirstTimeMusicSourceQuestion(
+        songLabel: String,
+        intro: String,
+        localApps: List<MusicAppChoice>,
+        onlineApps: List<MusicAppChoice>
+    ): String {
+        val localText = if (localApps.isNotEmpty()) {
+            "local offline apps (${localApps.take(3).joinToString(", ") { it.label }})"
+        } else {
+            "a local offline player"
+        }
+        val onlineText = "online platforms (${onlineApps.take(3).joinToString(", ") { it.label }})"
+        return "${intro}Since this is the first time playing $songLabel, Sir, where would you like to listen — from $localText or from $onlineText? (You can say local, online, or name the exact app, and I'll remember your choice.)"
+    }
+
+    private suspend fun launchTrackInChoiceAndSave(
+        choice: MusicAppChoice,
+        songQuery: String,
+        savePreference: Boolean
+    ): DirectCommandOutcome {
+        if (savePreference) {
+            val srcType = if (choice.isOfflineLocal) {
+                MusicAssistantEngine.SOURCE_TYPE_LOCAL
+            } else {
+                MusicAssistantEngine.SOURCE_TYPE_ONLINE
+            }
+            prefsRepo.setPreferredMusicSource(srcType, choice.packageName, choice.label)
+            localRepo.logAiActivity("MUSIC_SOURCE", "Remembered default music player: ${choice.label}")
+        }
+
+        val (exec, needsA11yFallback) = MusicAssistantEngine.launchTrackInChoice(context, choice, songQuery)
+        if (!exec.launchedTarget) {
+            return DirectCommandOutcome(exec.replyText, exec.actionLabel, false)
+        }
+
+        if (needsA11yFallback && JarvisAccessibilityClient.isConnectedFast(context) && !choice.isBrowserFallback) {
+            waitForAppForeground(choice.packageName, 3_200L)
+            delay(500L)
+            val searched = JarvisAccessibilityClient.findAndTapSearchAndType(context, songQuery)
+            if (searched.success) {
+                delay(900L)
+                val titleToken = songQuery.split(" ").take(3).joinToString(" ")
+                val tapped = JarvisAccessibilityClient.clickNodeByTextSmart(context, titleToken, allowAutoScroll = false)
+                if (tapped.success) {
+                    val modeText = if (choice.isOfflineLocal) "local offline track" else choice.label
+                    return DirectCommandOutcome(
+                        "Found and playing \"$songQuery\" on $modeText, Sir.",
+                        choice.label,
+                        true
+                    )
+                }
+            }
+        }
+        return DirectCommandOutcome(exec.replyText, exec.actionLabel, true)
     }
 
     companion object {

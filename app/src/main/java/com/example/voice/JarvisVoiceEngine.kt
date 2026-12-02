@@ -872,7 +872,7 @@ class JarvisVoiceEngine(
                         }
                     }
                 }
-            } finally {
+                } finally {
                 prefetchQueue.forEach { it?.cancel() }
                 prefetchQueue.clear()
                 withContext(NonCancellable) {
@@ -881,6 +881,52 @@ class JarvisVoiceEngine(
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Speaks a short, natural pre-search effect ("Let me check that one for you.") while the
+     * caller fetches live Wikipedia/News/Web data in parallel, without tearing down to idle before
+     * the actual answer begins speaking.
+     */
+    suspend fun speakPreSearchCueAndAwait(cueText: String, maxWaitMs: Long = 3_200L) {
+        val clean = sanitizeSpeechInput(cueText)
+        if (clean.isBlank()) return
+        val canUseMagpie = useNeuralNimTts &&
+            magpieTtsClient != null &&
+            SecretsConfig.hasNvidiaNim &&
+            isNetworkConnected()
+        if (!canUseMagpie) return
+
+        val token = speechGeneration.incrementAndGet()
+        activeNeuralJob?.cancel()
+        closeAndCancelStreamingChannel()
+        stopAudioTrack()
+        stopContinuousStandbyMonitor()
+        stopVoskDirectCapture()
+        pendingListenRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingListenRunnable = null
+        isRecognizerListening = false
+        mainHandler.post {
+            closeActivePipeReadFd()
+            runCatching { speechRecognizer?.cancel() }
+        }
+
+        _phase.value = VoicePipelinePhase.SPEAKING_RESPONSE
+        _statusDetail.value = "Checking sources (${currentPersonality.label})..."
+
+        withTimeoutOrNull(maxWaitMs) {
+            val audio = withContext(Dispatchers.IO) { synthesizeWithMagpieRetry(clean, token) }
+            if (audio != null && audio.pcmBytes.isNotEmpty() && speechGeneration.get() == token) {
+                withContext(Dispatchers.IO) {
+                    playPcmAudio(audio, token, followUpListen = false, completePipelineOnEnd = false)
+                }
+            }
+        }
+        if (speechGeneration.get() == token) {
+            _rmsLevel.value = 0f
+            _phase.value = VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE
+            _statusDetail.value = "Reviewing results..."
         }
     }
 

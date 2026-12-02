@@ -57,7 +57,10 @@ data class JarvisUserSettings(
     val keepScreenAwakeWhileActive: Boolean = true,
     val deviceUnlockEnabled: Boolean = false,
     val autoOfflineSwitchEnabled: Boolean = true,
-    val allowRoboticLocalTtsFallback: Boolean = false
+    val allowRoboticLocalTtsFallback: Boolean = false,
+    val preferredMusicSourceType: String = "",
+    val preferredMusicAppPackage: String = "",
+    val preferredMusicAppLabel: String = ""
 ) {
     val operatingMode: TradingOperatingMode
         get() = when {
@@ -113,6 +116,9 @@ class JarvisPreferencesRepository(private val context: Context) {
         val DEVICE_UNLOCK_ENABLED = booleanPreferencesKey("device_unlock_enabled")
         val AUTO_OFFLINE_SWITCH_ENABLED = booleanPreferencesKey("auto_offline_switch_enabled")
         val ALLOW_ROBOTIC_LOCAL_TTS_FALLBACK = booleanPreferencesKey("allow_robotic_local_tts_fallback")
+        val PREFERRED_MUSIC_SOURCE_TYPE = stringPreferencesKey("preferred_music_source_type")
+        val PREFERRED_MUSIC_APP_PACKAGE = stringPreferencesKey("preferred_music_app_package")
+        val PREFERRED_MUSIC_APP_LABEL = stringPreferencesKey("preferred_music_app_label")
     }
 
     val settingsFlow: Flow<JarvisUserSettings> = context.jarvisDataStore.data.map { prefs ->
@@ -188,7 +194,10 @@ class JarvisPreferencesRepository(private val context: Context) {
             keepScreenAwakeWhileActive = prefs[Keys.KEEP_SCREEN_AWAKE] ?: true,
             deviceUnlockEnabled = prefs[Keys.DEVICE_UNLOCK_ENABLED] ?: false,
             autoOfflineSwitchEnabled = prefs[Keys.AUTO_OFFLINE_SWITCH_ENABLED] ?: true,
-            allowRoboticLocalTtsFallback = prefs[Keys.ALLOW_ROBOTIC_LOCAL_TTS_FALLBACK] ?: false
+            allowRoboticLocalTtsFallback = prefs[Keys.ALLOW_ROBOTIC_LOCAL_TTS_FALLBACK] ?: false,
+            preferredMusicSourceType = prefs[Keys.PREFERRED_MUSIC_SOURCE_TYPE] ?: "",
+            preferredMusicAppPackage = prefs[Keys.PREFERRED_MUSIC_APP_PACKAGE] ?: "",
+            preferredMusicAppLabel = prefs[Keys.PREFERRED_MUSIC_APP_LABEL] ?: ""
         )
     }
 
@@ -419,5 +428,21 @@ class JarvisPreferencesRepository(private val context: Context) {
 
     suspend fun setAutoOfflineSwitchEnabled(enabled: Boolean) {
         context.jarvisDataStore.edit { it[Keys.AUTO_OFFLINE_SWITCH_ENABLED] = enabled }
+    }
+
+    suspend fun setPreferredMusicSource(sourceType: String, appPackage: String, appLabel: String) {
+        context.jarvisDataStore.edit {
+            it[Keys.PREFERRED_MUSIC_SOURCE_TYPE] = sourceType
+            it[Keys.PREFERRED_MUSIC_APP_PACKAGE] = appPackage
+            it[Keys.PREFERRED_MUSIC_APP_LABEL] = appLabel
+        }
+    }
+
+    suspend fun clearPreferredMusicSource() {
+        context.jarvisDataStore.edit {
+            it.remove(Keys.PREFERRED_MUSIC_SOURCE_TYPE)
+            it.remove(Keys.PREFERRED_MUSIC_APP_PACKAGE)
+            it.remove(Keys.PREFERRED_MUSIC_APP_LABEL)
+        }
     }
 }
