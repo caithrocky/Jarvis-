@@ -1568,8 +1568,8 @@ class JarvisVoiceEngine(
                         val silenceGap = now - pipeLastVoiceMs
                         val shouldFinishUtterance = !writtenOk ||
                             !isPipeSessionActive ||
-                            (elapsed >= 400L && silenceGap >= 650L) ||
-                            elapsed >= 10_000L
+                            (elapsed >= 400L && silenceGap >= 1_100L) ||
+                            elapsed >= 15_000L
 
                         if (shouldFinishUtterance) {
                             runCatching { activePipe.flush() }
@@ -1613,7 +1613,7 @@ class JarvisVoiceEngine(
                                 }
                             }
                             var finalUtterance = if (step.didFinalize) step.finalizedText else ""
-                            if (finalUtterance.isBlank() && voskSawSpeech && (nowMs - voskLastSpeechMs > 700L)) {
+                            if (finalUtterance.isBlank() && voskSawSpeech && (nowMs - voskLastSpeechMs > 1_000L)) {
                                 finalUtterance = voskOfflineStt.flushFinalResult()
                                 voskSawSpeech = false
                             }
@@ -1717,16 +1717,25 @@ class JarvisVoiceEngine(
 
     private fun buildRecognizerIntent(readFd: ParcelFileDescriptor? = null): Intent {
         val useOfflineOnly = !isNetworkConnected()
+        // Respect an English device locale (including en-KE where supported).
+        // If the provider previously rejected that locale, fall back to US English.
+        val speechLocale = if (!forceStandardRecognizer) {
+            Locale.getDefault().takeIf { it.language.equals("en", ignoreCase = true) } ?: Locale.UK
+        } else {
+            Locale.US
+        }
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.US.toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLocale.toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, speechLocale.toLanguageTag())
             if (useOfflineOnly) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 12000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 950L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L)
+            // Allow natural pauses; Android recognition services may treat these as hints.
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
             if (readFd != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
@@ -1940,7 +1949,7 @@ class JarvisVoiceEngine(
                         capturedText = step.finalizedText
                         break
                     }
-                    if (sawSpeech && now - lastSpeechMs > 750L) {
+                    if (sawSpeech && now - lastSpeechMs > 1_000L) {
                         capturedText = voskOfflineStt.flushFinalResult()
                         break
                     }
@@ -1969,7 +1978,11 @@ class JarvisVoiceEngine(
     }
 
     private fun createBestSpeechRecognizer(): SpeechRecognizer {
+        // Prefer the device's normal recognition provider while online: it can use
+        // the provider's fuller language model. Use on-device recognition as an
+        // offline fallback instead of silently preferring it on every Android 12+ phone.
         return if (!forceStandardRecognizer &&
+            !isNetworkConnected() &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
         ) {
