@@ -144,8 +144,11 @@
             android:exported="false"
             android:stopWithTask="false" />
 
+        <!-- Keep accessibility isolated from the heavy UI/voice process.
+             JarvisApplication intentionally skips database, network and model startup in :a11y. -->
         <service
             android:name=".assistant.JarvisAccessibilityService"
+            android:process=":a11y"
             android:enabled="true"
             android:exported="true"
             android:label="@string/app_name"
@@ -185,8 +188,10 @@
             android:enabled="true"
             android:exported="false" />
 
+        <!-- Must share :a11y with JarvisAccessibilityService so the bridge sees its live instance. -->
         <provider
             android:name=".assistant.JarvisAccessibilityBridgeProvider"
+            android:process=":a11y"
             android:authorities="${applicationId}.a11ybridge"
             android:exported="false" />
 
