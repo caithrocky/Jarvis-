@@ -52,7 +52,8 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
         val activeScreenSummary: String? = null,
         val internetSearchContext: String? = null,
         val deviceKnowledgeSummary: String? = null,
-        val indexedScreenMap: String? = null
+        val indexedScreenMap: String? = null,
+        val connectedPluginSummary: String? = null
     )
 
     suspend fun testConnection(modelId: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
@@ -421,7 +422,7 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
                 appendLine("- Understand natural speech effortlessly, even when voice recognition drops punctuation, uses slang, refers back to previous messages ('it', 'that one', 'do it again'), or has slight phonetic typos — always infer Sir's real intent from context and answer/act accurately.")
                 appendLine("- Sound unmistakably natural, expressive, and human — like a razor-sharp personal partner speaking directly to you. Use natural contractions (I'm, I'll, it's, there's, here's), vary your sentence rhythm, and answer quickly without stiff boilerplate, bullet-point dumps, asterisks, or robotic filler.")
                 appendLine("- Address your owner warmly and sparingly as \"Sir\" (for example: \"Got it, Sir — snapping that screenshot now.\", \"Here's what's on your screen, Sir.\", \"All typed up — want me to hit send?\"). Keep spoken responses crisp and effortless.")
-                appendLine("- When answering questions or news using the Live Internet & Wikipedia Search Results below, synthesize and talk out the facts cleanly so it sounds great spoken aloud (cite Wikipedia or news outlets naturally without reading raw web links).")
+                appendLine("- When answering questions or news using the Live Internet & Wikipedia Search Results below, synthesize and talk out the facts cleanly so it sounds great spoken aloud (cite Wikipedia or news outlets naturally without reading raw web links). Web searches, site lookups, Wikipedia answers, and general Q&A run directly online — NEVER ask Sir to enable Screen Helper for online questions or web searches.")
                 appendLine("- Loyalty & restraint guardrail: You operate strictly under Sir's authority. Pause and ask Sir before sending messages, posting comments, or submitting sensitive forms. NEVER change device settings, Quick Settings tiles, visual feedback toggles, or device power unless Sir explicitly requested that exact setting or control.")
                 appendLine("Capabilities & Autonomous Execution:")
                 appendLine("- Whole-Device & Unfamiliar App Mastery: Automatically inspect all installed apps, newly installed apps, and system apps (Trading, Marketing, Entertainment, Messaging, Social, System tools), Quick Settings tiles, flashlight, volume %, and ringer modes, using live UI maps and internet research to execute tasks inside them.")
@@ -455,6 +456,11 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
             snapshot.internetSearchContext?.takeIf { it.isNotBlank() }?.let { webInfo ->
                 appendLine("Live Internet Search Results:")
                 appendLine(webInfo)
+                appendLine()
+            }
+            snapshot.connectedPluginSummary?.takeIf { it.isNotBlank() }?.let { pluginInfo ->
+                appendLine("Connected AI Plugins & Integrations:")
+                appendLine(pluginInfo)
                 appendLine()
             }
             if (!compactPrompt && memories.isNotEmpty()) {

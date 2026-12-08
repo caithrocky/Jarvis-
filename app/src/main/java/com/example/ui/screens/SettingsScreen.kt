@@ -71,8 +71,14 @@ import com.example.assistant.OfflineModelManager
 import com.example.data.local.JarvisUserSettings
 import com.example.domain.model.AiModelOption
 import com.example.domain.model.VoicePersonality
+import com.example.plugins.PluginAuthType
+import com.example.plugins.PluginDefinition
 import com.example.ui.JarvisUiState
+import com.example.ui.components.AddCustomPluginDialog
+import com.example.ui.components.ConnectPluginDialog
 import com.example.ui.components.HudGlassCard
+import com.example.ui.components.PluginBrowserDialog
+import com.example.ui.components.PluginsHubSettingsCard
 import com.example.ui.components.ScreenHelperDisclosureDialog
 import com.example.ui.components.StatusBadge
 import com.example.ui.theme.ArcCyan
@@ -133,11 +139,20 @@ fun SettingsScreen(
     onDownloadVoskModel: () -> Unit,
     onCancelVoskDownload: () -> Unit,
     onDeleteVoskModel: () -> Unit,
-    onAddQuickSettingsTile: () -> Unit = {}
+    onAddQuickSettingsTile: () -> Unit = {},
+    onOpenPluginConnect: (PluginDefinition) -> Unit = {},
+    onDismissPluginConnect: () -> Unit = {},
+    onVerifyPluginConnection: (PluginDefinition, String, String, String) -> Unit = { _, _, _, _ -> },
+    onConnectPlugin: (PluginDefinition, String, String, String) -> Unit = { _, _, _, _ -> },
+    onDisconnectPlugin: (String) -> Unit = {},
+    onAddCustomPlugin: (String, String, String, String, String, PluginAuthType) -> Unit = { _, _, _, _, _, _ -> },
+    onRemoveCustomPlugin: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val jc = LocalJarvisColors.current
     var showScreenDisclosure by remember { mutableStateOf(false) }
+    var showAllPluginsBrowser by remember { mutableStateOf(false) }
+    var showAddCustomPluginDialog by remember { mutableStateOf(false) }
 
     val (installedVersionName, installedVersionCode) = remember {
         runCatching {
@@ -262,6 +277,17 @@ fun SettingsScreen(
                     color = jc.mutedSlate
                 )
             }
+        }
+
+        // AI Plugins & Integrations Hub (Gmail, GitHub, Workspace, MCP, Trading, Unlimited Custom)
+        item {
+            PluginsHubSettingsCard(
+                allPlugins = uiState.allPlugins,
+                connectedPlugins = uiState.connectedPlugins,
+                onOpenPluginConnect = onOpenPluginConnect,
+                onOpenFullCatalog = { showAllPluginsBrowser = true },
+                onOpenAddCustomPlugin = { showAddCustomPluginDialog = true }
+            )
         }
 
         // App Updates & GitHub Release Sync
@@ -998,6 +1024,50 @@ fun SettingsScreen(
             lastFailure = uiState.accessibilityLastFailure,
             onDismiss = { showScreenDisclosure = false },
             onOpenAccessibilitySettings = onOpenAccessibilitySettings
+        )
+    }
+
+    if (showAllPluginsBrowser) {
+        PluginBrowserDialog(
+            allPlugins = uiState.allPlugins,
+            connectedPlugins = uiState.connectedPlugins,
+            onDismiss = { showAllPluginsBrowser = false },
+            onSelectPlugin = { plugin ->
+                showAllPluginsBrowser = false
+                onOpenPluginConnect(plugin)
+            },
+            onAddCustomPlugin = {
+                showAllPluginsBrowser = false
+                showAddCustomPluginDialog = true
+            },
+            onRemoveCustomPlugin = onRemoveCustomPlugin
+        )
+    }
+
+    uiState.activePluginConnectTarget?.let { targetPlugin ->
+        ConnectPluginDialog(
+            plugin = targetPlugin,
+            existingConfig = uiState.connectedPlugins[targetPlugin.id],
+            isVerifying = uiState.isVerifyingPlugin,
+            verifyStatus = uiState.pluginVerifyStatus,
+            onDismiss = onDismissPluginConnect,
+            onVerify = { label, token, url ->
+                onVerifyPluginConnection(targetPlugin, label, token, url)
+            },
+            onSaveConnect = { label, token, url ->
+                onConnectPlugin(targetPlugin, label, token, url)
+            },
+            onDisconnect = { onDisconnectPlugin(targetPlugin.id) }
+        )
+    }
+
+    if (showAddCustomPluginDialog) {
+        AddCustomPluginDialog(
+            onDismiss = { showAddCustomPluginDialog = false },
+            onCreatePlugin = { name, desc, url, token, label, authType ->
+                onAddCustomPlugin(name, desc, url, token, label, authType)
+                showAddCustomPluginDialog = false
+            }
         )
     }
 }

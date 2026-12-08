@@ -23,6 +23,12 @@ import com.example.domain.model.AiModelOption
 import com.example.domain.model.JarvisChoiceActivity
 import com.example.domain.model.TaskExecutionProgress
 import com.example.domain.model.TaskStage
+import com.example.plugins.ConnectedPluginConfig
+import com.example.plugins.PendingPluginActionDraft
+import com.example.plugins.PluginCatalog
+import com.example.plugins.PluginDefinition
+import com.example.plugins.PluginExecutionEngine
+import com.example.plugins.PluginRepository
 import com.example.security.SecureCredentialStore
 import com.example.voice.JarvisFloatingOrbService
 import com.example.voice.JarvisVoiceEngine
@@ -116,7 +122,9 @@ class JarvisCommandCoordinator(
     private val appDiscoveryEngine: AppDiscoveryEngine,
     private val newsEngine: NewsAndResearchEngine,
     private val offlineModelManager: OfflineModelManager? = null,
-    private val localLfmEngine: LocalLfmLlmEngine? = null
+    private val localLfmEngine: LocalLfmLlmEngine? = null,
+    private val pluginRepository: PluginRepository? = null,
+    private val pluginExecutionEngine: PluginExecutionEngine? = null
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() +
@@ -148,6 +156,12 @@ class JarvisCommandCoordinator(
 
     @Volatile
     private var pendingMusicSession: PendingMusicSourceSession? = null
+
+    @Volatile
+    private var pendingPluginConnectSession: Pair<PluginDefinition, Long>? = null
+
+    @Volatile
+    private var pendingPluginActionDraft: PendingPluginActionDraft? = null
 
     private val recentRecommendedTracks = java.util.Collections.synchronizedList(mutableListOf<String>())
 
@@ -193,6 +207,9 @@ class JarvisCommandCoordinator(
 
     private val _navigationEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val navigationEvents: SharedFlow<String> = _navigationEvents.asSharedFlow()
+
+    private val _pluginConnectRequests = MutableSharedFlow<PluginDefinition>(extraBufferCapacity = 4)
+    val pluginConnectRequests: SharedFlow<PluginDefinition> = _pluginConnectRequests.asSharedFlow()
 
     init {
         scope.launch {
@@ -316,6 +333,8 @@ class JarvisCommandCoordinator(
         pendingUnlockSession = null
         pendingInstallSession = null
         pendingMusicSession = null
+        pendingPluginConnectSession = null
+        pendingPluginActionDraft = null
         awaitingWebsiteLinkFor = null
         _pendingConfirmationSummary.value = null
         _aiHudHeadline.value = null
@@ -386,7 +405,7 @@ class JarvisCommandCoordinator(
         }
 
         val normalizedWrapUp = lower.replace(Regex("[!?.,]+$"), "").trim()
-        if (pendingMessageSession == null && pendingUnlockSession == null && pendingInstallSession == null && pendingMusicSession == null && awaitingWebsiteLinkFor == null && normalizedWrapUp in setOf(
+        if (pendingMessageSession == null && pendingUnlockSession == null && pendingInstallSession == null && pendingMusicSession == null && pendingPluginConnectSession == null && pendingPluginActionDraft == null && awaitingWebsiteLinkFor == null && normalizedWrapUp in setOf(
                 "that's all", "thats all", "that will be all", "nothing else",
                 "thank you zyrax", "thanks zyrax", "bye zyrax", "goodbye zyrax",
                 "stop listening", "go to standby", "you can sleep"
@@ -508,6 +527,44 @@ class JarvisCommandCoordinator(
                 _pendingConfirmationSummary.value = null
             }
 
+            // 0e. Pending connected plugin write confirmation (e.g. send Gmail reply, create GitHub issue)
+            val activePluginDraft = pendingPluginActionDraft
+            if (activePluginDraft != null && System.currentTimeMillis() - activePluginDraft.createdAtMs < 180_000L) {
+                val draftOutcome = handlePendingPluginActionDraft(prompt, activePluginDraft)
+                if (draftOutcome != null) {
+                    updateTaskProgress(
+                        if (draftOutcome.success) TaskStage.COMPLETED else TaskStage.FAILED,
+                        draftOutcome.label,
+                        draftOutcome.reply.take(64),
+                        autoClear = true
+                    )
+                    finishDirectReply(draftOutcome.reply, draftOutcome.label, currentSettings, fromVoice)
+                    return@launch
+                }
+            } else if (pendingPluginActionDraft != null) {
+                pendingPluginActionDraft = null
+                _pendingConfirmationSummary.value = null
+            }
+
+            // 0f. Pending plugin connection offer ("Want me to open Gmail plugin setup so you can connect it?")
+            val activeConnectOffer = pendingPluginConnectSession
+            if (activeConnectOffer != null && System.currentTimeMillis() - activeConnectOffer.second < 120_000L) {
+                val connectOutcome = handlePendingPluginConnectTurn(prompt, activeConnectOffer.first)
+                if (connectOutcome != null) {
+                    updateTaskProgress(
+                        if (connectOutcome.success) TaskStage.COMPLETED else TaskStage.FAILED,
+                        connectOutcome.label,
+                        connectOutcome.reply.take(64),
+                        autoClear = true
+                    )
+                    finishDirectReply(connectOutcome.reply, connectOutcome.label, currentSettings, fromVoice)
+                    return@launch
+                }
+            } else if (pendingPluginConnectSession != null) {
+                pendingPluginConnectSession = null
+                _pendingConfirmationSummary.value = null
+            }
+
             // 1. User supplied a previously requested direct URL
             val pendingSite = awaitingWebsiteLinkFor
             val suppliedUrl = JarvisSystemAssistant.extractDirectUrlOrDomain(prompt)
@@ -522,6 +579,19 @@ class JarvisCommandCoordinator(
                     autoClear = true
                 )
                 finishDirectReply(openRes.replyText, openRes.actionLabel, currentSettings, fromVoice)
+                return@launch
+            }
+
+            // 1b. Smart Plugin Hub routing (checks connected plugins or offers 1-tap connect for Gmail, GitHub, etc.)
+            val pluginOutcome = tryHandlePluginIntent(prompt)
+            if (pluginOutcome != null) {
+                updateTaskProgress(
+                    if (pluginOutcome.success) TaskStage.COMPLETED else TaskStage.FAILED,
+                    pluginOutcome.label,
+                    pluginOutcome.reply.take(64),
+                    autoClear = true
+                )
+                finishDirectReply(pluginOutcome.reply, pluginOutcome.label, currentSettings, fromVoice)
                 return@launch
             }
 
@@ -648,7 +718,8 @@ class JarvisCommandCoordinator(
                 activeScreenSummary = screenSummary,
                 internetSearchContext = webContext,
                 deviceKnowledgeSummary = learnedContext,
-                indexedScreenMap = indexedMap.takeIf { it.isNotBlank() }
+                indexedScreenMap = indexedMap.takeIf { it.isNotBlank() },
+                connectedPluginSummary = buildConnectedPluginsPromptSummary()
             )
 
             // Prepare sentence-by-sentence streaming voice pipeline for non-task conversational replies;
@@ -764,7 +835,16 @@ class JarvisCommandCoordinator(
                     val actionNotes = mutableListOf<String>()
                     if (webContext != null) executedActionLabels.add("Web Search")
 
-                    if (actionsToRun.isEmpty() && looksLikeTask && !OfflineAssistantEngine.isConversationalGreeting(prompt)) {
+                    val hasSubstantiveAiAnswer = cleanedReply.isNotBlank() &&
+                        !cleanedReply.equals("Right away, Sir.", ignoreCase = true) &&
+                        !isUncertainOrMissingKnowledgeReply(cleanedReply) &&
+                        cleanedReply.length >= 24
+                    val blockScreenHelperFallback = willLookupOnline ||
+                        webContext != null ||
+                        isOnlineOrKnowledgeQuery(prompt) ||
+                        hasSubstantiveAiAnswer
+
+                    if (actionsToRun.isEmpty() && looksLikeTask && !blockScreenHelperFallback && !OfflineAssistantEngine.isConversationalGreeting(prompt)) {
                         if (JarvisAccessibilityClient.isConnectedFast(context)) {
                             updateTaskProgress(TaskStage.EXECUTING, "Autonomous Agent", prompt.take(44))
                             val (autoOk, autoOutcome) = runAutonomousUiTask(prompt, currentSettings)
@@ -2592,6 +2672,10 @@ class JarvisCommandCoordinator(
     private fun promptNeedsLiveScreen(prompt: String, looksLikeTask: Boolean): Boolean {
         if (looksLikeTask) return true
         val lower = prompt.lowercase(Locale.US)
+        val explicitScreenRef = Regex(
+            "\\b(on my screen|on the screen|my screen|this screen|screen helper|what'?s on|whats on|see on screen|visible on screen|click|tap|scroll down|scroll up|swipe)\\b"
+        ).containsMatchIn(lower)
+        if (isOnlineOrKnowledgeQuery(prompt) && !explicitScreenRef) return false
         return Regex(
             "\\b(screen|this|here|page|visible|showing|see on|what'?s on|whats on|read|app|chat|message|button|menu|setting|whatsapp|instagram|tiktok|youtube|chrome|alarm|clock|battery|status)\\b"
         ).containsMatchIn(lower)
@@ -2704,21 +2788,118 @@ class JarvisCommandCoordinator(
         return primaryResult
     }
 
-    private fun looksLikeDeviceTaskRequest(prompt: String): Boolean {
-        val lower = prompt.lowercase(Locale.US).trim()
-        val wordCount = lower.split(Regex("\\s+")).size
-        if (wordCount < 2) return false
-        val startsWithQuestion = lower.startsWith("what ") || lower.startsWith("why ") ||
-            lower.startsWith("when ") || lower.startsWith("who ") || lower.startsWith("where ") ||
-            lower.startsWith("how does") || lower.startsWith("how do ") || lower.startsWith("explain ") ||
-            lower.startsWith("tell me about")
-        if (startsWithQuestion && !lower.contains("open ") && !lower.contains("send ") && !lower.contains("tap ")) {
-            return false
-        }
-        return Regex(
-            """\b(open|launch|start|close|shut|exit|send|text|message|dm|reply|call|dial|tap|click|press|triple|highlight|drag|fling|flick|pull|scrub|slide|rotate|refresh|circle|zigzag|checkmark|hold and drag|scroll|pan|swipe|zoom|pinch|type|write|search in|play|pause|stop|mute|unmute|turn on|turn off|enable|disable|toggle|install|download|alarm|timer|flashlight|torch|quick settings|screenshot|screen shot|capture screen|snap screen|split screen|vibrate|silent|trade|trading|marketing|sign me in|sign in|log in|create an account|fill my|check my notifications|read my notifications|go back|go home|take a selfie|take a photo|unlock|shut down|shutdown|restart|reboot|sleep)\b"""
-        ).containsMatchIn(lower)
+    private fun buildConnectedPluginsPromptSummary(): String? {
+        val repo = pluginRepository ?: return null
+        val connected = repo.connectedPlugins.value
+        if (connected.isEmpty()) return null
+        val names = connected.keys.mapNotNull { id -> repo.findPluginById(id)?.name ?: id }
+        return if (names.isEmpty()) null else "Connected plugins (${names.size}): ${names.joinToString(", ")}"
     }
+
+    private suspend fun tryHandlePluginIntent(prompt: String): DirectCommandOutcome? {
+        val repo = pluginRepository ?: return null
+        val engine = pluginExecutionEngine ?: return null
+        val allPlugins = repo.allPlugins.value
+        val matchedPlugin = PluginCatalog.detectPluginIntent(prompt, allPlugins) ?: return null
+
+        val lower = prompt.lowercase(Locale.US)
+        val wantsConnectDirectly = Regex("\\b(connect|set up|setup|link|configure|authorize)\\b").containsMatchIn(lower)
+        val config = repo.getConnection(matchedPlugin.id)
+        if (config == null || (config.apiToken.isBlank() && config.endpointUrl.isBlank())) {
+            pendingPluginConnectSession = matchedPlugin to System.currentTimeMillis()
+            _pendingConfirmationSummary.value = "Connect ${matchedPlugin.name} plugin?"
+            return if (wantsConnectDirectly) {
+                pendingPluginConnectSession = null
+                _pendingConfirmationSummary.value = null
+                _navigationEvents.tryEmit("settings")
+                _pluginConnectRequests.tryEmit(matchedPlugin)
+                DirectCommandOutcome(
+                    "Opening ${matchedPlugin.name} plugin setup in Settings now, Sir. Enter your ${matchedPlugin.authType.credentialLabel} and tap Save & Connect.",
+                    "${matchedPlugin.name} Plugin",
+                    true
+                )
+            } else {
+                DirectCommandOutcome(
+                    "Your ${matchedPlugin.name} plugin isn't connected yet, Sir — it lets me ${matchedPlugin.description.replaceFirstChar { it.lowercase(Locale.US) }}. Want me to open ${matchedPlugin.name} plugin setup so you can connect it right now?",
+                    "${matchedPlugin.name} Plugin Needed",
+                    true
+                )
+            }
+        }
+
+        updateTaskProgress(TaskStage.EXECUTING, "${matchedPlugin.name} Plugin", "Running via connected plugin...")
+        val outcome = engine.executePrompt(matchedPlugin, config, prompt)
+        if (outcome.requiresConfirmation && outcome.pendingDraft != null) {
+            pendingPluginActionDraft = outcome.pendingDraft
+            _pendingConfirmationSummary.value = outcome.pendingDraft.actionSummary
+        }
+        localRepo.logAiActivity(
+            "PLUGIN_${matchedPlugin.id.uppercase(Locale.US)}",
+            "${outcome.actionLabel}: ${outcome.replyText.take(120)}"
+        )
+        return DirectCommandOutcome(outcome.replyText, outcome.actionLabel, outcome.success)
+    }
+
+    private suspend fun handlePendingPluginActionDraft(
+        prompt: String,
+        draft: PendingPluginActionDraft
+    ): DirectCommandOutcome? {
+        val lower = prompt.lowercase(Locale.US).replace(Regex("[!?.,]+$"), "").trim()
+        if (lower in setOf("no", "nope", "cancel", "abort", "skip", "never mind", "nevermind", "don't", "dont", "stop")) {
+            pendingPluginActionDraft = null
+            _pendingConfirmationSummary.value = null
+            return DirectCommandOutcome("Cancelled that ${draft.pluginName} action, Sir.", "${draft.pluginName} Cancelled", true)
+        }
+        val confirmed = Regex("\\b(yes|yeah|yep|sure|confirm|send|send it|do it|go ahead|submit|create it|post it|ok|okay)\\b")
+            .containsMatchIn(lower)
+        if (!confirmed) return null
+
+        val repo = pluginRepository ?: return null
+        val engine = pluginExecutionEngine ?: return null
+        val cfg = repo.getConnection(draft.pluginId)
+            ?: return DirectCommandOutcome(
+                "${draft.pluginName} was disconnected, Sir. Reconnect it in Settings → AI Plugins Hub.",
+                "${draft.pluginName} Disconnected",
+                false
+            )
+        pendingPluginActionDraft = null
+        _pendingConfirmationSummary.value = null
+        val result = engine.executeConfirmedDraft(draft, cfg)
+        localRepo.logAiActivity("PLUGIN_${draft.pluginId.uppercase(Locale.US)}", "${result.actionLabel}: ${result.replyText.take(120)}")
+        return DirectCommandOutcome(result.replyText, result.actionLabel, result.success)
+    }
+
+    private fun handlePendingPluginConnectTurn(
+        prompt: String,
+        plugin: PluginDefinition
+    ): DirectCommandOutcome? {
+        val lower = prompt.lowercase(Locale.US).replace(Regex("[!?.,]+$"), "").trim()
+        if (lower in setOf("no", "nope", "not now", "later", "cancel", "skip", "never mind", "nevermind")) {
+            pendingPluginConnectSession = null
+            _pendingConfirmationSummary.value = null
+            return DirectCommandOutcome(
+                "Understood, Sir. You can connect ${plugin.name} anytime inside Settings → AI Plugins Hub.",
+                "Plugin Skipped",
+                true
+            )
+        }
+        val wantsConnect = Regex("\\b(yes|yeah|yep|sure|connect|connect it|open|open it|set it up|setup|ok|okay|please|let's do it|do it|i want)\\b")
+            .containsMatchIn(lower)
+        if (!wantsConnect) return null
+
+        pendingPluginConnectSession = null
+        _pendingConfirmationSummary.value = null
+        _navigationEvents.tryEmit("settings")
+        _pluginConnectRequests.tryEmit(plugin)
+        return DirectCommandOutcome(
+            "Opening ${plugin.name} plugin setup now, Sir. Enter your ${plugin.authType.credentialLabel} and tap Save & Connect, then ask me again anytime.",
+            "${plugin.name} Setup",
+            true
+        )
+    }
+
+    private fun looksLikeDeviceTaskRequest(prompt: String): Boolean =
+        Companion.looksLikeDeviceTaskRequest(prompt)
 
     @Suppress("DEPRECATION")
     private suspend fun initiateDeviceUnlockFlow(settings: JarvisUserSettings): DirectCommandOutcome {
@@ -3804,8 +3985,67 @@ class JarvisCommandCoordinator(
             return if (isComplexMultiStep) 8 else 5
         }
 
+        internal fun isOnlineOrKnowledgeQuery(prompt: String): Boolean {
+            val lower = prompt.lowercase(Locale.US).trim()
+            if (lower.isBlank()) return false
+            val explicitScreenControl = Regex(
+                "\\b(on my screen|on the screen|read my screen|what'?s on my screen|tap |click |swipe |scroll to bottom|scroll down|scroll up|screenshot|screen shot|lock screen|quick settings|sign me in|log me in|inside whatsapp|inside instagram|inside telegram|in whatsapp|in instagram|in snapchat)\\b"
+            ).containsMatchIn(lower)
+            if (explicitScreenControl) return false
+
+            return Regex(
+                "\\b(wikipedia|wiki|google|search online|search the web|search web|search sites|search websites|search for|look up|research|on the internet|from the internet|online|internet|website|websites|news|headline|headlines|weather|price of|exchange rate|latest|yesterday|what happened|explain|define|meaning of|history of|tell me about|tell me more|do you know|summarize|summary|essay|article|who is|who was|what is|what are|what was|why is|why do|why did|when did|when was|where is|how does|how do|how is|how was|how many|how much)\\b"
+            ).containsMatchIn(lower) || lower.endsWith("?")
+        }
+
+        internal fun looksLikeDeviceTaskRequest(prompt: String): Boolean {
+            val lower = prompt.lowercase(Locale.US).trim()
+            val wordCount = lower.split(Regex("\\s+")).size
+            if (wordCount < 2) return false
+
+            val explicitUiGestureOrScreenVerb = Regex(
+                """\b(tap|tapp|click|press|triple|highlight|drag|fling|flick|scrub|slide|swipe|zoom|pinch|scroll|pan|screenshot|screen shot|capture screen|snap screen|split screen|quick settings|flashlight|torch|lock screen|unlock|shut down|shutdown|restart|reboot|make the device sleep|go back|go home|take a selfie|take a photo|sign me in|fill my|check my notifications|read my notifications|open the app|open app|launch app)\b"""
+            ).containsMatchIn(lower)
+
+            val explicitLeadAppLaunch = Regex(
+                "^(?:please\\s+|can you\\s+|could you\\s+)?(?:open|launch|close|shut)\\s+(?!the question|your mind)[a-z0-9\\s]{2,24}$"
+            ).containsMatchIn(lower) && !isOnlineOrKnowledgeQuery(lower)
+
+            if (isOnlineOrKnowledgeQuery(lower) && !explicitUiGestureOrScreenVerb && !explicitLeadAppLaunch) {
+                return false
+            }
+
+            return explicitUiGestureOrScreenVerb || explicitLeadAppLaunch || Regex(
+                """\b(open|launch|send a message|text someone|dm |mute mic|unmute|turn on|turn off|toggle|install app|download app|set an alarm|set a timer|create an account|vibrate|silent mode|open trading|open marketing)\b"""
+            ).containsMatchIn(lower)
+        }
+
         internal fun isAiActionAllowedForPrompt(promptOrGoal: String, cmd: ParsedSystemCommand): Boolean {
             val lower = promptOrGoal.lowercase(Locale.US)
+            val screenHelperOnlyKinds = setOf(
+                SystemIntentKind.AUTONOMOUS_TASK,
+                SystemIntentKind.READ_SCREEN,
+                SystemIntentKind.GUIDE_SCREEN,
+                SystemIntentKind.TAP_TEXT,
+                SystemIntentKind.CLICK_NODE_INDEX,
+                SystemIntentKind.SCROLL_TO_TEXT,
+                SystemIntentKind.SCROLL_REGION,
+                SystemIntentKind.SCROLL_SCREEN,
+                SystemIntentKind.FREE_ROAM_SCROLL,
+                SystemIntentKind.LONG_PRESS_TEXT,
+                SystemIntentKind.DOUBLE_TAP_TEXT,
+                SystemIntentKind.TRIPLE_TAP_TEXT,
+                SystemIntentKind.DRAG_DROP,
+                SystemIntentKind.SLIDER_SCRUB,
+                SystemIntentKind.PERFORM_GESTURE,
+                SystemIntentKind.MULTI_TOUCH,
+                SystemIntentKind.TYPE_TEXT,
+                SystemIntentKind.PASTE_TEXT,
+                SystemIntentKind.EDIT_TEXT_ACTION
+            )
+            if (cmd.kind in screenHelperOnlyKinds && isOnlineOrKnowledgeQuery(promptOrGoal) && !looksLikeDeviceTaskRequest(promptOrGoal)) {
+                return false
+            }
             return when (cmd.kind) {
                 SystemIntentKind.VISUAL_FEEDBACK_TOGGLE -> Regex(
                     "\\b(taps? indicator|show taps?|hide taps?|turn on (?:show )?taps?|turn off (?:show )?taps?|highlights?|show scroll|hide scroll|scroll indicator|visual indicator|visual feedback|show scrolling|hide scrolling)\\b"

@@ -21,6 +21,8 @@ import com.example.data.remote.NewsAndResearchEngine
 import com.example.data.remote.NvidiaMagpieTtsClient
 import com.example.data.remote.NvidiaNimClient
 import com.example.data.remote.WebKnowledgeClient
+import com.example.plugins.PluginExecutionEngine
+import com.example.plugins.PluginRepository
 import com.example.security.SecretsConfig
 import com.example.security.SecureCredentialStore
 import com.example.voice.JarvisNotificationHelper
@@ -43,6 +45,10 @@ class JarvisApplication : Application() {
     lateinit var preferencesRepository: JarvisPreferencesRepository
         private set
     lateinit var credentialStore: SecureCredentialStore
+        private set
+    lateinit var pluginRepository: PluginRepository
+        private set
+    lateinit var pluginExecutionEngine: PluginExecutionEngine
         private set
     lateinit var webClient: WebKnowledgeClient
         private set
@@ -122,6 +128,8 @@ class JarvisApplication : Application() {
         preferencesRepository = JarvisPreferencesRepository(this)
         credentialStore = SecureCredentialStore(this)
         runCatching { SecretsConfig.attachRuntimeStore(credentialStore) }
+        pluginRepository = PluginRepository(credentialStore)
+        pluginExecutionEngine = PluginExecutionEngine(httpClient)
         webClient = WebKnowledgeClient(httpClient)
         appDiscoveryEngine = AppDiscoveryEngine(httpClient, webClient)
         newsEngine = NewsAndResearchEngine(webClient)
@@ -144,7 +152,9 @@ class JarvisApplication : Application() {
             appDiscoveryEngine = appDiscoveryEngine,
             newsEngine = newsEngine,
             offlineModelManager = offlineModelManager,
-            localLfmEngine = localLfmEngine
+            localLfmEngine = localLfmEngine,
+            pluginRepository = pluginRepository,
+            pluginExecutionEngine = pluginExecutionEngine
         )
         runCatching { commandCoordinator.attachVoiceEngineCallbacks() }
             .onFailure { AccessibilityDiagnostics.recordNonFatalError("attachVoiceCallbacks", it, this, affectsAccessibilityHealth = false) }

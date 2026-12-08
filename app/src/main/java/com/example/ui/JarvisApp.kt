@@ -457,7 +457,14 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onDownloadVoskModel = viewModel::downloadVoskOfflineModel,
                                             onCancelVoskDownload = viewModel::cancelVoskDownload,
                                             onDeleteVoskModel = viewModel::deleteVoskOfflineModel,
-                                            onAddQuickSettingsTile = { viewModel.requestAddQuickSettingsTile(context) }
+                                            onAddQuickSettingsTile = { viewModel.requestAddQuickSettingsTile(context) },
+                                            onOpenPluginConnect = viewModel::openPluginConnectDialog,
+                                            onDismissPluginConnect = viewModel::dismissPluginConnectDialog,
+                                            onVerifyPluginConnection = viewModel::verifyPluginConnection,
+                                            onConnectPlugin = viewModel::connectPlugin,
+                                            onDisconnectPlugin = viewModel::disconnectPlugin,
+                                            onAddCustomPlugin = viewModel::addCustomPlugin,
+                                            onRemoveCustomPlugin = viewModel::removeCustomPlugin
                                         )
 
                                         JarvisSection.HOME -> Unit

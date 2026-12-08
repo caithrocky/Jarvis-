@@ -1,0 +1,201 @@
+package com.example.plugins
+
+import com.example.security.SecureCredentialStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+class PluginRepository(
+    private val credentialStore: SecureCredentialStore
+) {
+    private val _customPlugins = MutableStateFlow(loadCustomPlugins())
+    val customPlugins: StateFlow<List<PluginDefinition>> = _customPlugins.asStateFlow()
+
+    private val _connectedPlugins = MutableStateFlow(loadConnectedConfigs())
+    val connectedPlugins: StateFlow<Map<String, ConnectedPluginConfig>> = _connectedPlugins.asStateFlow()
+
+    private val _allPlugins = MutableStateFlow(mergeCatalog(_customPlugins.value))
+    val allPlugins: StateFlow<List<PluginDefinition>> = _allPlugins.asStateFlow()
+
+    fun isConnected(pluginId: String): Boolean {
+        val cfg = _connectedPlugins.value[pluginId] ?: return false
+        return cfg.apiToken.isNotBlank() || cfg.endpointUrl.isNotBlank()
+    }
+
+    fun getConnection(pluginId: String): ConnectedPluginConfig? = _connectedPlugins.value[pluginId]
+
+    fun findPluginById(pluginId: String): PluginDefinition? =
+        _allPlugins.value.firstOrNull { it.id == pluginId }
+
+    fun saveConnection(config: ConnectedPluginConfig) {
+        val updated = _connectedPlugins.value.toMutableMap()
+        updated[config.pluginId] = config.copy(
+            accountLabel = config.accountLabel.trim(),
+            apiToken = config.apiToken.trim(),
+            endpointUrl = config.endpointUrl.trim(),
+            secondarySecret = config.secondarySecret.trim(),
+            connectedAtMs = System.currentTimeMillis()
+        )
+        persistConnectedConfigs(updated)
+        _connectedPlugins.value = updated
+    }
+
+    fun disconnectPlugin(pluginId: String) {
+        val updated = _connectedPlugins.value.toMutableMap()
+        updated.remove(pluginId)
+        persistConnectedConfigs(updated)
+        _connectedPlugins.value = updated
+    }
+
+    fun addCustomPlugin(
+        name: String,
+        description: String,
+        endpointUrl: String,
+        apiToken: String,
+        accountLabel: String = "",
+        authType: PluginAuthType = PluginAuthType.API_ENDPOINT_AND_KEY
+    ): PluginDefinition {
+        val cleanName = name.trim().ifBlank { "Custom API Plugin" }
+        val cleanId = "custom_" + cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_') +
+            "_" + UUID.randomUUID().toString().take(4)
+        val newPlugin = PluginDefinition(
+            id = cleanId,
+            name = cleanName,
+            category = PluginCategory.CUSTOM,
+            description = description.trim().ifBlank { "Custom connected AI plugin ($endpointUrl)" },
+            capabilities = listOf("Query $cleanName", "Execute $cleanName actions"),
+            triggerKeywords = listOf(cleanName.lowercase()),
+            authType = authType,
+            docsUrl = endpointUrl.trim().ifBlank { "https://modelcontextprotocol.io" },
+            defaultEndpointUrl = endpointUrl.trim(),
+            supportsRead = true,
+            supportsWrite = true,
+            isCustom = true
+        )
+        val updatedCustom = _customPlugins.value + newPlugin
+        persistCustomPlugins(updatedCustom)
+        _customPlugins.value = updatedCustom
+        _allPlugins.value = mergeCatalog(updatedCustom)
+
+        if (apiToken.isNotBlank() || endpointUrl.isNotBlank()) {
+            saveConnection(
+                ConnectedPluginConfig(
+                    pluginId = cleanId,
+                    accountLabel = accountLabel.ifBlank { cleanName },
+                    apiToken = apiToken,
+                    endpointUrl = endpointUrl
+                )
+            )
+        }
+        return newPlugin
+    }
+
+    fun removeCustomPlugin(pluginId: String) {
+        disconnectPlugin(pluginId)
+        val updatedCustom = _customPlugins.value.filterNot { it.id == pluginId }
+        persistCustomPlugins(updatedCustom)
+        _customPlugins.value = updatedCustom
+        _allPlugins.value = mergeCatalog(updatedCustom)
+    }
+
+    private fun mergeCatalog(custom: List<PluginDefinition>): List<PluginDefinition> =
+        custom + PluginCatalog.builtInPlugins
+
+    private fun loadConnectedConfigs(): Map<String, ConnectedPluginConfig> {
+        val raw = credentialStore.getDecrypted(KEY_CONNECTED_PLUGINS_JSON) ?: return emptyMap()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val map = linkedMapOf<String, ConnectedPluginConfig>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("pluginId").trim()
+                if (id.isBlank()) continue
+                map[id] = ConnectedPluginConfig(
+                    pluginId = id,
+                    accountLabel = obj.optString("accountLabel"),
+                    apiToken = obj.optString("apiToken"),
+                    endpointUrl = obj.optString("endpointUrl"),
+                    secondarySecret = obj.optString("secondarySecret"),
+                    connectedAtMs = obj.optLong("connectedAtMs", System.currentTimeMillis())
+                )
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun persistConnectedConfigs(configs: Map<String, ConnectedPluginConfig>) {
+        val arr = JSONArray()
+        configs.values.forEach { c ->
+            arr.put(
+                JSONObject().apply {
+                    put("pluginId", c.pluginId)
+                    put("accountLabel", c.accountLabel)
+                    put("apiToken", c.apiToken)
+                    put("endpointUrl", c.endpointUrl)
+                    put("secondarySecret", c.secondarySecret)
+                    put("connectedAtMs", c.connectedAtMs)
+                }
+            )
+        }
+        credentialStore.putEncrypted(KEY_CONNECTED_PLUGINS_JSON, arr.toString())
+    }
+
+    private fun loadCustomPlugins(): List<PluginDefinition> {
+        val raw = credentialStore.getDecrypted(KEY_CUSTOM_PLUGINS_JSON) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val name = obj.optString("name").trim()
+                    if (id.isBlank() || name.isBlank()) continue
+                    val authName = obj.optString("authType")
+                    val auth = PluginAuthType.entries.firstOrNull { it.name == authName }
+                        ?: PluginAuthType.API_ENDPOINT_AND_KEY
+                    add(
+                        PluginDefinition(
+                            id = id,
+                            name = name,
+                            category = PluginCategory.CUSTOM,
+                            description = obj.optString("description"),
+                            capabilities = listOf("Query $name", "Automate $name actions"),
+                            triggerKeywords = listOf(name.lowercase()),
+                            authType = auth,
+                            docsUrl = obj.optString("docsUrl"),
+                            defaultEndpointUrl = obj.optString("defaultEndpointUrl"),
+                            supportsRead = true,
+                            supportsWrite = true,
+                            isCustom = true
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistCustomPlugins(plugins: List<PluginDefinition>) {
+        val arr = JSONArray()
+        plugins.forEach { p ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("description", p.description)
+                    put("authType", p.authType.name)
+                    put("docsUrl", p.docsUrl)
+                    put("defaultEndpointUrl", p.defaultEndpointUrl)
+                }
+            )
+        }
+        credentialStore.putEncrypted(KEY_CUSTOM_PLUGINS_JSON, arr.toString())
+    }
+
+    companion object {
+        private const val KEY_CONNECTED_PLUGINS_JSON = "zyrax_connected_plugins_json"
+        private const val KEY_CUSTOM_PLUGINS_JSON = "zyrax_custom_plugins_json"
+    }
+}

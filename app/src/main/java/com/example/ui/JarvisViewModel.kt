@@ -34,6 +34,10 @@ import com.example.domain.model.OrbState
 import com.example.domain.model.TaskExecutionProgress
 import com.example.domain.model.TaskStage
 import com.example.domain.model.VoicePersonality
+import com.example.plugins.ConnectedPluginConfig
+import com.example.plugins.PluginAuthType
+import com.example.plugins.PluginCatalog
+import com.example.plugins.PluginDefinition
 import com.example.security.SecretsConfig
 import com.example.security.SecureCredentialStore
 import com.example.voice.JarvisFloatingOrbService
@@ -109,7 +113,12 @@ data class JarvisUiState(
     val offlineModelsState: OfflineModelsUiState = OfflineModelsUiState(),
     val isLfmOfflineReady: Boolean = false,
     val isVoskOfflineReady: Boolean = false,
-    val pendingMicPermissionRequest: Int = 0
+    val pendingMicPermissionRequest: Int = 0,
+    val allPlugins: List<PluginDefinition> = PluginCatalog.builtInPlugins,
+    val connectedPlugins: Map<String, ConnectedPluginConfig> = emptyMap(),
+    val activePluginConnectTarget: PluginDefinition? = null,
+    val pluginVerifyStatus: String? = null,
+    val isVerifyingPlugin: Boolean = false
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -125,6 +134,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val credentialStore = app.credentialStore
     private val offlineModelManager = app.offlineModelManager
     private val localLfmEngine = app.localLfmEngine
+    private val pluginRepo = app.pluginRepository
+    private val pluginEngine = app.pluginExecutionEngine
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val _uiState = MutableStateFlow(JarvisUiState())
@@ -155,8 +166,31 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         observeLearningAndBiometrics()
         observeLiveHudTelemetryLoop()
         observeOfflineModelsAndConnectivity()
+        observePluginsHub()
         refreshSystemCapabilitiesState()
         refreshApiStatuses()
+    }
+
+    private fun observePluginsHub() {
+        viewModelScope.launch {
+            combine(pluginRepo.allPlugins, pluginRepo.connectedPlugins) { all, connected ->
+                all to connected
+            }.collect { (all, connected) ->
+                _uiState.update { it.copy(allPlugins = all, connectedPlugins = connected) }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.pluginConnectRequests.collect { plugin ->
+                _uiState.update {
+                    it.copy(
+                        selectedSection = JarvisSection.SETTINGS,
+                        activePluginConnectTarget = plugin,
+                        pluginVerifyStatus = null,
+                        isVerifyingPlugin = false
+                    )
+                }
+            }
+        }
     }
 
     fun refreshSystemCapabilitiesState() {
@@ -1011,6 +1045,116 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 hasBuildConfigNvidiaKey = SecretsConfig.hasBuildConfigNvidiaNim
             )
         }
+    }
+
+    fun openPluginConnectDialog(plugin: PluginDefinition) {
+        _uiState.update {
+            it.copy(
+                activePluginConnectTarget = plugin,
+                pluginVerifyStatus = null,
+                isVerifyingPlugin = false
+            )
+        }
+    }
+
+    fun dismissPluginConnectDialog() {
+        _uiState.update {
+            it.copy(
+                activePluginConnectTarget = null,
+                pluginVerifyStatus = null,
+                isVerifyingPlugin = false
+            )
+        }
+    }
+
+    fun verifyPluginConnection(
+        plugin: PluginDefinition,
+        accountLabel: String,
+        apiToken: String,
+        endpointUrl: String
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isVerifyingPlugin = true, pluginVerifyStatus = "Testing ${plugin.name} connection...") }
+            val tempCfg = ConnectedPluginConfig(
+                pluginId = plugin.id,
+                accountLabel = accountLabel.trim(),
+                apiToken = apiToken.trim(),
+                endpointUrl = endpointUrl.trim()
+            )
+            val (_, msg) = pluginEngine.verifyConnection(plugin, tempCfg)
+            _uiState.update { it.copy(isVerifyingPlugin = false, pluginVerifyStatus = msg) }
+        }
+    }
+
+    fun connectPlugin(
+        plugin: PluginDefinition,
+        accountLabel: String,
+        apiToken: String,
+        endpointUrl: String
+    ) {
+        val cleanToken = apiToken.trim()
+        val cleanEndpoint = endpointUrl.trim().ifBlank { plugin.defaultEndpointUrl }
+        if (cleanToken.isBlank() && cleanEndpoint.isBlank()) {
+            _uiState.update { it.copy(snackbarMessage = "Enter a token or endpoint URL for ${plugin.name}, Sir.") }
+            return
+        }
+        pluginRepo.saveConnection(
+            ConnectedPluginConfig(
+                pluginId = plugin.id,
+                accountLabel = accountLabel.trim(),
+                apiToken = cleanToken,
+                endpointUrl = cleanEndpoint
+            )
+        )
+        viewModelScope.launch {
+            localRepo.logAiActivity("PLUGIN_CONNECT", "Connected ${plugin.name} plugin")
+        }
+        _uiState.update {
+            it.copy(
+                activePluginConnectTarget = null,
+                pluginVerifyStatus = null,
+                isVerifyingPlugin = false,
+                snackbarMessage = "${plugin.name} plugin connected & encrypted in Keystore, Sir."
+            )
+        }
+    }
+
+    fun disconnectPlugin(pluginId: String) {
+        val name = pluginRepo.findPluginById(pluginId)?.name ?: pluginId
+        pluginRepo.disconnectPlugin(pluginId)
+        _uiState.update {
+            it.copy(
+                activePluginConnectTarget = null,
+                pluginVerifyStatus = null,
+                snackbarMessage = "Disconnected $name plugin, Sir."
+            )
+        }
+    }
+
+    fun addCustomPlugin(
+        name: String,
+        description: String,
+        endpointUrl: String,
+        apiToken: String,
+        accountLabel: String,
+        authType: PluginAuthType
+    ) {
+        val created = pluginRepo.addCustomPlugin(
+            name = name,
+            description = description,
+            endpointUrl = endpointUrl,
+            apiToken = apiToken,
+            accountLabel = accountLabel,
+            authType = authType
+        )
+        _uiState.update {
+            it.copy(snackbarMessage = "Added custom plugin \"${created.name}\", Sir.")
+        }
+    }
+
+    fun removeCustomPlugin(pluginId: String) {
+        pluginRepo.removeCustomPlugin(pluginId)
+        _uiState.update { it.copy(snackbarMessage = "Removed custom plugin, Sir.") }
     }
 
     private data class Tuple5<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)

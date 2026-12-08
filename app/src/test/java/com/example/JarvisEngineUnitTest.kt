@@ -23,6 +23,8 @@ import com.example.domain.model.OhlcCandle
 import com.example.domain.model.RiskLimits
 import com.example.domain.model.TradingOperatingMode
 import com.example.domain.model.formatModeSummary
+import com.example.plugins.PluginCatalog
+import com.example.plugins.PluginCategory
 import com.example.security.SecretsConfig
 import com.example.voice.ContextualWakeDetector
 import com.example.voice.JarvisVoiceEngine
@@ -1461,5 +1463,65 @@ class JarvisEngineUnitTest {
         assertTrue(client.usesThinkingTemplateKwargs("deepseek-ai/deepseek-v3.2"))
         assertFalse(client.usesThinkingTemplateKwargs("meta/llama-3.3-70b-instruct"))
         assertEquals("Here is your answer, Sir.", client.stripThinkingBlocks("<think>reasoning</think>\nHere is your answer, Sir."))
+    }
+
+    @Test
+    fun `online lookups, wikipedia searches, and general questions never falsely demand screen helper`() {
+        val onlineQueries = listOf(
+            "search online for best programming languages",
+            "search Wikipedia for Mars exploration",
+            "look up trading strategies on websites",
+            "can you search the internet for why companies close",
+            "explain how photosynthesis works",
+            "tell me about latest Bitcoin price online",
+            "write a short summary of World War 2"
+        )
+        onlineQueries.forEach { query ->
+            assertTrue("Expected online/knowledge classification for: $query", JarvisCommandCoordinator.isOnlineOrKnowledgeQuery(query))
+            assertFalse("Must NOT misclassify online query as device Screen Helper task: $query", JarvisCommandCoordinator.looksLikeDeviceTaskRequest(query))
+            assertFalse(
+                "Must block hallucinated AUTONOMOUS_TASK on online query: $query",
+                JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                    query,
+                    ParsedSystemCommand(SystemIntentKind.AUTONOMOUS_TASK, query)
+                )
+            )
+            assertFalse(
+                "Must block hallucinated READ_SCREEN on online query: $query",
+                JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                    query,
+                    ParsedSystemCommand(SystemIntentKind.READ_SCREEN, "")
+                )
+            )
+        }
+
+        // Genuine device / UI screen commands MUST still work
+        assertTrue(JarvisCommandCoordinator.looksLikeDeviceTaskRequest("Tap Send button"))
+        assertTrue(JarvisCommandCoordinator.looksLikeDeviceTaskRequest("Scroll to bottom"))
+        assertTrue(JarvisCommandCoordinator.looksLikeDeviceTaskRequest("Take a screenshot"))
+        assertTrue(JarvisCommandCoordinator.looksLikeDeviceTaskRequest("Open Instagram"))
+    }
+
+    @Test
+    fun `universal plugin catalog contains 150 plus plugins and detects actionable intents cleanly`() {
+        val builtIn = PluginCatalog.builtInPlugins
+        assertTrue("Expected at least 150 built-in plugins, found ${builtIn.size}", builtIn.size >= 150)
+
+        val gmailSearch = PluginCatalog.search(builtIn, "gmail", PluginCategory.ALL, emptySet())
+        assertTrue(gmailSearch.any { it.id == "gmail" })
+
+        val connectedFilter = PluginCatalog.search(builtIn, "", PluginCategory.CONNECTED, setOf("github", "notion"))
+        assertEquals(setOf("github", "notion"), connectedFilter.map { it.id }.toSet())
+
+        // Actionable plugin intents
+        assertEquals("gmail", PluginCatalog.detectPluginIntent("Check my Gmail updates and reply on my behalf", builtIn)?.id)
+        assertEquals("github", PluginCatalog.detectPluginIntent("Check my GitHub notifications and open issues", builtIn)?.id)
+        assertEquals("todoist", PluginCatalog.detectPluginIntent("Add a task in Todoist to buy milk", builtIn)?.id)
+        assertEquals("slack", PluginCatalog.detectPluginIntent("Check my Slack messages", builtIn)?.id)
+
+        // General web knowledge or plain Android app launch must NOT hijack plugins
+        assertNull(PluginCatalog.detectPluginIntent("What is GitHub?", builtIn))
+        assertNull(PluginCatalog.detectPluginIntent("Search Wikipedia for Slack", builtIn))
+        assertNull(PluginCatalog.detectPluginIntent("Open Gmail", builtIn))
     }
 }
