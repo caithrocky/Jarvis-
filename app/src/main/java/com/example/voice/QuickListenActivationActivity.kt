@@ -11,12 +11,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Translucent, zero-history trampoline Activity used exclusively when toggling the
- * System Quick Settings Tile or tap-to-resume notification while ZYRAX is closed.
+ * Translucent, zero-history trampoline Activity used when toggling the System Quick Settings Tile
+ * or tap-to-resume notification while ZYRAX is closed.
  *
- * Satisfies Android 14–16 (targetSdk 36) `while-in-use` eligibility for starting
- * `FOREGROUND_SERVICE_TYPE_MICROPHONE`, then finishes invisibly so the user stays
- * right where they were while ZYRAX keeps listening in the background.
+ * Holds brief resumed foreground focus until JarvisVoiceService enters foreground with
+ * FOREGROUND_SERVICE_TYPE_MICROPHONE and starts continuous wake-word detection cleanly.
  */
 class QuickListenActivationActivity : ComponentActivity() {
 
@@ -45,6 +44,7 @@ class QuickListenActivationActivity : ComponentActivity() {
         }
 
         val needsMicFlag = intent?.getBooleanExtra(EXTRA_NEEDS_MIC, false) == true
+        val fromQuickTile = intent?.getBooleanExtra(EXTRA_FROM_QUICK_TILE, false) == true
         if (needsMicFlag || !app.voiceEngine.hasMicPermission()) {
             val mainIntent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -56,17 +56,28 @@ class QuickListenActivationActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
+            app.commandCoordinator.attachVoiceEngineCallbacks()
             runCatching { app.preferencesRepository.setWakeWordEnabled(true) }
             if (app.voiceEngine.isMuted.value) {
                 app.voiceEngine.setMuted(false)
             }
-            JarvisVoiceService.start(this@QuickListenActivationActivity, allowFromResumedActivity = true)
+            JarvisVoiceService.start(
+                context = this@QuickListenActivationActivity,
+                allowFromResumedActivity = true,
+                fromQuickTile = fromQuickTile
+            )
 
-            // Hold translucent focus briefly until JarvisVoiceService enters foreground cleanly
+            // Hold translucent focus until JarvisVoiceService enters foreground and starts wake loop
             var waitedMs = 0L
-            while (!JarvisVoiceService.isServiceRunning && waitedMs < 480L) {
+            while ((!JarvisVoiceService.isServiceRunning ||
+                    app.voiceEngine.phase.value == VoicePipelinePhase.STOPPED) &&
+                waitedMs < 1_200L
+            ) {
                 delay(30L)
                 waitedMs += 30L
+            }
+            if (JarvisVoiceService.isServiceRunning) {
+                app.voiceEngine.ensureAlwaysListeningStandby()
             }
             JarvisQuickListenTileService.syncTileState(this@QuickListenActivationActivity)
             finish()
@@ -79,5 +90,6 @@ class QuickListenActivationActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_NEEDS_MIC = "extra_needs_mic"
+        const val EXTRA_FROM_QUICK_TILE = "extra_from_quick_tile"
     }
 }

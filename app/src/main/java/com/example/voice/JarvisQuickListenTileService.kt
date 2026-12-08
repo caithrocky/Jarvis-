@@ -21,9 +21,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
- * System Quick Settings Tile (`ZYRAX Listen`) installed alongside the Built-In Device Plugin.
- * Allows enabling or pausing always-on wake-word detection ("Hey ZYRAX" / "ZYRAX") directly from
- * Android's swipe-down Quick Settings shade even when the ZYRAX app is closed.
+ * System Quick Settings Tile (`ZYRAX Listen`).
+ * Truthfully reflects whether ZYRAX's live wake-word listener is active or stopped,
+ * always stops both voice + non-pinned orb overlays when disabled, and launches via
+ * a transparent foreground trampoline when enabled from closed-app state so Android
+ * 11–16 grants full foreground microphone eligibility.
  */
 @RequiresApi(Build.VERSION_CODES.N)
 class JarvisQuickListenTileService : TileService() {
@@ -47,19 +49,24 @@ class JarvisQuickListenTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val app = application as? JarvisApplication ?: return
+        val tileWasShowingActive = qsTile?.state == Tile.STATE_ACTIVE
         tileScope.launch {
             val prefsEnabled = runCatching {
                 app.preferencesRepository.settingsFlow.first().wakeWordEnabled
             }.getOrDefault(false)
             val hasMic = app.voiceEngine.hasMicPermission()
-            val isListeningLive = JarvisVoiceService.isServiceRunning ||
-                app.voiceEngine.phase.value != VoicePipelinePhase.STOPPED
-            val isActiveNow = prefsEnabled && hasMic && !app.voiceEngine.isMuted.value && isListeningLive
+            val isListeningLive = isLiveListening(app)
 
-            if (isActiveNow) {
+            // Treat as disable if live OR if prefs+tile both appeared active to user
+            val shouldDisable = isListeningLive || (prefsEnabled && tileWasShowingActive)
+
+            if (shouldDisable) {
                 runCatching { app.preferencesRepository.setWakeWordEnabled(false) }
                 app.voiceEngine.stopAllListening()
                 JarvisVoiceService.stop(this@JarvisQuickListenTileService)
+                if (!app.commandCoordinator.manualOrbPinned) {
+                    JarvisFloatingOrbService.stop(this@JarvisQuickListenTileService)
+                }
                 applyTileVisual(
                     state = Tile.STATE_INACTIVE,
                     subtitle = getString(R.string.quick_tile_subtitle_off)
@@ -75,19 +82,21 @@ class JarvisQuickListenTileService : TileService() {
                         if (app.voiceEngine.isMuted.value) {
                             app.voiceEngine.setMuted(false)
                         }
-                        if (JarvisVoiceService.isProcessForegroundEligible() &&
-                            Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-                        ) {
-                            JarvisVoiceService.start(this@JarvisQuickListenTileService)
+                        app.commandCoordinator.attachVoiceEngineCallbacks()
+
+                        if (app.commandCoordinator.isAppInForeground) {
+                            JarvisVoiceService.start(
+                                this@JarvisQuickListenTileService,
+                                allowFromResumedActivity = true,
+                                fromQuickTile = true
+                            )
                             applyTileVisual(
                                 state = Tile.STATE_ACTIVE,
                                 subtitle = getString(R.string.quick_tile_subtitle_on)
                             )
                         } else {
-                            applyTileVisual(
-                                state = Tile.STATE_ACTIVE,
-                                subtitle = getString(R.string.quick_tile_subtitle_on)
-                            )
+                            // Launch translucent resumed activity across all OEMs / Android versions
+                            // so Android grants while-in-use microphone FGS privileges reliably.
                             launchTrampolineAndCollapse(needsMicPermission = false)
                         }
                     }
@@ -107,6 +116,12 @@ class JarvisQuickListenTileService : TileService() {
         super.onDestroy()
     }
 
+    private fun isLiveListening(app: JarvisApplication): Boolean {
+        return JarvisVoiceService.isServiceRunning &&
+            !app.voiceEngine.isMuted.value &&
+            app.voiceEngine.phase.value != VoicePipelinePhase.STOPPED
+    }
+
     private fun refreshTileFromState() {
         val app = application as? JarvisApplication ?: return
         tileScope.launch {
@@ -115,14 +130,13 @@ class JarvisQuickListenTileService : TileService() {
             }.getOrDefault(false)
             val hasMic = app.voiceEngine.hasMicPermission()
             val isMuted = app.voiceEngine.isMuted.value
-            val isListeningLive = JarvisVoiceService.isServiceRunning ||
-                app.voiceEngine.phase.value != VoicePipelinePhase.STOPPED
+            val isListeningLive = isLiveListening(app)
 
             val (targetState, subtitle) = when {
                 !hasMic -> Tile.STATE_INACTIVE to getString(R.string.quick_tile_subtitle_no_mic)
                 isMuted -> Tile.STATE_INACTIVE to getString(R.string.quick_tile_subtitle_muted)
-                prefsEnabled && isListeningLive -> Tile.STATE_ACTIVE to getString(R.string.quick_tile_subtitle_on)
-                prefsEnabled -> Tile.STATE_ACTIVE to getString(R.string.quick_tile_subtitle_on)
+                isListeningLive -> Tile.STATE_ACTIVE to getString(R.string.quick_tile_subtitle_on)
+                prefsEnabled -> Tile.STATE_INACTIVE to getString(R.string.quick_tile_subtitle_resume)
                 else -> Tile.STATE_INACTIVE to getString(R.string.quick_tile_subtitle_off)
             }
             applyTileVisual(targetState, subtitle)
@@ -144,6 +158,7 @@ class JarvisQuickListenTileService : TileService() {
         val intent = Intent(this, QuickListenActivationActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             putExtra(QuickListenActivationActivity.EXTRA_NEEDS_MIC, needsMicPermission)
+            putExtra(QuickListenActivationActivity.EXTRA_FROM_QUICK_TILE, true)
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

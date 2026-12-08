@@ -141,6 +141,7 @@ class JarvisVoiceEngine(
     private var onCommandCaptured: ((String) -> Unit)? = null
     private var onWakeDetected: ((String) -> Unit)? = null
     private var onBargeInTriggered: (() -> Unit)? = null
+    private var onProvideWakeGreeting: (() -> String)? = null
 
     private var alwaysOnEnabled = false
     private var continuousSession = false
@@ -237,11 +238,13 @@ class JarvisVoiceEngine(
     fun setCallbacks(
         onWake: (String) -> Unit,
         onCommand: (String) -> Unit,
-        onBargeIn: (() -> Unit)? = null
+        onBargeIn: (() -> Unit)? = null,
+        onProvideWakeGreeting: (() -> String)? = null
     ) {
         onWakeDetected = onWake
         onCommandCaptured = onCommand
         onBargeInTriggered = onBargeIn
+        this.onProvideWakeGreeting = onProvideWakeGreeting
     }
 
     fun setUserFacingActive(active: Boolean) {
@@ -358,6 +361,21 @@ class JarvisVoiceEngine(
             audioManager.isBluetoothScoAvailableOffCall
         }
         _bluetoothConnected.value = btActive
+    }
+
+    private fun isExternalAudioOutputConnected(): Boolean {
+        val outputs = runCatching {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        }.getOrNull() ?: return _bluetoothConnected.value
+        return outputs.any { dev ->
+            dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+        }
     }
 
     fun startAlwaysOnWakeWordLoop() {
@@ -649,7 +667,7 @@ class JarvisVoiceEngine(
         }
     }
 
-    fun beginStreamingSpeechSession(): Int {
+    fun beginStreamingSpeechSession(waitBeforeSpeakJob: Job? = null): Int {
         val token = speechGeneration.incrementAndGet()
         activeNeuralJob?.cancel()
         closeAndCancelStreamingChannel()
@@ -682,8 +700,13 @@ class JarvisVoiceEngine(
 
         activeNeuralJob = engineScope.launch {
             var followUpAfterStream = false
+            val sessionPlayer = SessionAudioPlayer(token)
             try {
-                withTimeoutOrNull(45_000L) {
+                // Allow any short pre-search effect ("Let me check that...") to finish while chunks prefetch in parallel
+                if (waitBeforeSpeakJob != null) {
+                    withTimeoutOrNull(2_600L) { waitBeforeSpeakJob.join() }
+                }
+                withTimeoutOrNull(180_000L) {
                     for (chunk in ch) {
                         if (!isActive || speechGeneration.get() != token) {
                             chunk.synthDeferred?.cancel()
@@ -704,10 +727,11 @@ class JarvisVoiceEngine(
                                 ?: synthesizeWithMagpieRetry(cleanSentence, token)
                             if (!isActive || speechGeneration.get() != token) break
                             if (synth != null && synth.pcmBytes.isNotEmpty()) {
-                                playPcmAudio(synth, token, followUpListen = false, completePipelineOnEnd = false)
+                                sessionPlayer.writeChunk(synth)
                             } else if (allowRoboticLocalFallback) {
+                                sessionPlayer.drainAndClose()
                                 _statusDetail.value = "Speaking (On-device voice)"
-                                withTimeoutOrNull(18_000L) {
+                                withTimeoutOrNull(24_000L) {
                                     speakWithLocalTtsSuspend(cleanSentence, token)
                                 }
                             } else {
@@ -717,7 +741,7 @@ class JarvisVoiceEngine(
                         } else if (allowRoboticLocalFallback) {
                             chunk.synthDeferred?.cancel()
                             _statusDetail.value = "Speaking (On-device voice)"
-                            withTimeoutOrNull(18_000L) {
+                            withTimeoutOrNull(24_000L) {
                                 speakWithLocalTtsSuspend(cleanSentence, token)
                             }
                         } else {
@@ -731,7 +755,13 @@ class JarvisVoiceEngine(
                         }
                     }
                 }
+                if (speechGeneration.get() == token) {
+                    sessionPlayer.drainAndClose()
+                } else {
+                    sessionPlayer.forceRelease()
+                }
             } finally {
+                sessionPlayer.forceRelease()
                 while (true) {
                     val leftover = ch.tryReceive().getOrNull() ?: break
                     leftover.synthDeferred?.cancel()
@@ -811,13 +841,12 @@ class JarvisVoiceEngine(
 
         if (!canUseMagpie) {
             if (!allowRoboticLocalFallback) {
-                // Never silently switch to an unlisted robotic Android TTS voice
                 onSpeechCompleted(followUpListen)
                 return
             }
             activeNeuralJob = engineScope.launch {
                 try {
-                    val spokeLocal = withTimeoutOrNull(22_000L) {
+                    val spokeLocal = withTimeoutOrNull(45_000L) {
                         speakWithLocalTtsSuspend(clean, token)
                     } == true
                     if (!spokeLocal && speechGeneration.get() == token) {
@@ -840,15 +869,17 @@ class JarvisVoiceEngine(
 
         val chunks = splitIntoSpeechSentences(clean)
         activeNeuralJob = engineScope.launch {
-            // Sliding 2-ahead prefetch window so chunks 1..2 synthesize concurrently while chunk 0 fetches/plays
+            // Sliding 4-ahead prefetch window so chunks synthesize concurrently with zero inter-sentence stall
             val prefetchQueue = ArrayDeque<Deferred<SynthesizedAudio?>?>()
-            val preloadCount = minOf(chunks.size, 3)
+            val preloadCount = minOf(chunks.size, 4)
             for (pIdx in 0 until preloadCount) {
                 val sentence = chunks[pIdx]
                 prefetchQueue.addLast(engineScope.async(Dispatchers.IO) { synthesizeWithMagpieRetry(sentence, token) })
             }
+            val sessionPlayer = SessionAudioPlayer(token)
+            val totalSpeakBudgetMs = maxOf(180_000L, chunks.size * 30_000L)
             try {
-                withTimeoutOrNull(55_000L) {
+                withTimeoutOrNull(totalSpeakBudgetMs) {
                     for (idx in chunks.indices) {
                         if (!isActive || speechGeneration.get() != token) {
                             break
@@ -865,12 +896,13 @@ class JarvisVoiceEngine(
                         }
 
                         if (audio != null && audio.pcmBytes.isNotEmpty()) {
-                            playPcmAudio(audio, token, followUpListen = false, completePipelineOnEnd = false)
+                            sessionPlayer.writeChunk(audio)
                         } else {
+                            sessionPlayer.drainAndClose()
                             if (allowRoboticLocalFallback) {
                                 _statusDetail.value = "Speaking (On-device voice)"
                                 val remaining = chunks.drop(idx).joinToString(" ")
-                                val spokeLocal = withTimeoutOrNull(22_000L) {
+                                val spokeLocal = withTimeoutOrNull(30_000L) {
                                     speakWithLocalTtsSuspend(remaining, token)
                                 } == true
                                 if (!spokeLocal) {
@@ -883,7 +915,13 @@ class JarvisVoiceEngine(
                         }
                     }
                 }
-                } finally {
+                if (speechGeneration.get() == token) {
+                    sessionPlayer.drainAndClose()
+                } else {
+                    sessionPlayer.forceRelease()
+                }
+            } finally {
+                sessionPlayer.forceRelease()
                 prefetchQueue.forEach { it?.cancel() }
                 prefetchQueue.clear()
                 withContext(NonCancellable) {
@@ -900,7 +938,7 @@ class JarvisVoiceEngine(
      * caller fetches live Wikipedia/News/Web data in parallel, without tearing down to idle before
      * the actual answer begins speaking.
      */
-    suspend fun speakPreSearchCueAndAwait(cueText: String, maxWaitMs: Long = 3_200L) {
+    suspend fun speakPreSearchCueAndAwait(cueText: String, maxWaitMs: Long = 3_000L) {
         val clean = sanitizeSpeechInput(cueText)
         if (clean.isBlank()) return
         val canUseMagpie = useNeuralNimTts &&
@@ -1056,6 +1094,8 @@ class JarvisVoiceEngine(
             isStillSpeaking = {
                 speechGeneration.get() == token && _phase.value == VoicePipelinePhase.SPEAKING_RESPONSE
             },
+            isExternalAudioConnected = { isExternalAudioOutputConnected() },
+            playbackRmsProvider = { _rmsLevel.value },
             onSpeechBargeIn = {
                 mainHandler.post {
                     if (speechGeneration.get() == token) {
@@ -1068,122 +1108,147 @@ class JarvisVoiceEngine(
         )
     }
 
+    /**
+     * Streams multiple synthesized chunks through one continuous MODE_STREAM AudioTrack so there
+     * are zero AudioHAL open/close gaps between sentences and zero clipped trailing syllables.
+     */
+    private inner class SessionAudioPlayer(private val token: Int) {
+        private var track: AudioTrack? = null
+        private var sampleRateHz: Int = 0
+        private var channels: Int = 0
+        private var bitsPerSample: Int = 0
+        private var frameBytes: Int = 2
+        private var writtenFrames: Long = 0L
+
+        fun writeChunk(audio: SynthesizedAudio) {
+            if (speechGeneration.get() != token || audio.pcmBytes.isEmpty()) return
+            if (track == null ||
+                sampleRateHz != audio.sampleRateHz ||
+                channels != audio.channels ||
+                bitsPerSample != audio.bitsPerSample
+            ) {
+                drainAndClose()
+                if (!openTrack(audio)) return
+            }
+            val t = track ?: return
+            _statusDetail.value = "Speaking (${currentPersonality.label})"
+            val writeStep = 4096
+            var offset = 0
+            while (offset < audio.pcmBytes.size && speechGeneration.get() == token) {
+                val len = minOf(writeStep, audio.pcmBytes.size - offset)
+                val written = runCatching { t.write(audio.pcmBytes, offset, len) }.getOrDefault(-1)
+                if (written <= 0) break
+                _rmsLevel.value = computePcmRms(audio.pcmBytes, offset, written)
+                writtenFrames += (written / frameBytes)
+                offset += written
+            }
+        }
+
+        private fun openTrack(audio: SynthesizedAudio): Boolean {
+            requestAudioFocus()
+            val channelMask = if (audio.channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+            val encoding = if (audio.bitsPerSample == 8) AudioFormat.ENCODING_PCM_8BIT else AudioFormat.ENCODING_PCM_16BIT
+            val bytesPerSample = (audio.bitsPerSample / 8).coerceAtLeast(1)
+            val fBytes = (audio.channels.coerceAtLeast(1) * bytesPerSample).coerceAtLeast(1)
+            val minBuf = AudioTrack.getMinBufferSize(audio.sampleRateHz, channelMask, encoding).coerceAtLeast(4096)
+            // ~250ms smooth stream ring buffer prevents underruns between chunks
+            val streamBuf = maxOf(minBuf * 3, (audio.sampleRateHz * fBytes) / 4)
+
+            val created = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(encoding)
+                            .setSampleRate(audio.sampleRateHz)
+                            .setChannelMask(channelMask)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(streamBuf)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+            }.getOrNull()
+
+            if (created == null || created.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { created?.release() }
+                _statusDetail.value = "Audio output busy — text shown on screen"
+                return false
+            }
+            track = created
+            activeAudioTrack = created
+            sampleRateHz = audio.sampleRateHz
+            channels = audio.channels
+            bitsPerSample = audio.bitsPerSample
+            frameBytes = fBytes
+            writtenFrames = 0L
+            runCatching { created.play() }
+            return true
+        }
+
+        fun drainAndClose() {
+            val t = track ?: return
+            if (speechGeneration.get() == token && writtenFrames > 0L) {
+                // Flush DSP/AudioHAL hardware buffer with 140ms of clean silence so last words never clip
+                val silenceFrames = (sampleRateHz.coerceAtLeast(8000) * 140L / 1000L).toInt()
+                val silenceBytes = ByteArray(silenceFrames * frameBytes)
+                var sOff = 0
+                while (sOff < silenceBytes.size && speechGeneration.get() == token) {
+                    val w = runCatching { t.write(silenceBytes, sOff, silenceBytes.size - sOff) }.getOrDefault(0)
+                    if (w <= 0) break
+                    writtenFrames += (w / frameBytes)
+                    sOff += w
+                }
+                val startDrain = System.currentTimeMillis()
+                while (speechGeneration.get() == token) {
+                    val head = runCatching { t.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(writtenFrames)
+                    if (head >= writtenFrames - 48L) break
+                    if (System.currentTimeMillis() - startDrain > 2_500L) break
+                    Thread.sleep(16L)
+                }
+                if (speechGeneration.get() == token) {
+                    Thread.sleep(50L)
+                }
+            }
+            forceRelease()
+        }
+
+        fun forceRelease() {
+            val t = track ?: return
+            track = null
+            if (activeAudioTrack === t) activeAudioTrack = null
+            runCatching {
+                if (speechGeneration.get() != token) {
+                    t.pause()
+                    t.flush()
+                }
+                t.stop()
+            }
+            runCatching { t.release() }
+            writtenFrames = 0L
+        }
+    }
+
     private fun playPcmAudio(
         audio: SynthesizedAudio,
         token: Int,
         followUpListen: Boolean,
         completePipelineOnEnd: Boolean = true
     ) {
-        requestAudioFocus()
-
-        val channelMask = if (audio.channels >= 2) {
-            AudioFormat.CHANNEL_OUT_STEREO
-        } else {
-            AudioFormat.CHANNEL_OUT_MONO
-        }
-        val encoding = if (audio.bitsPerSample == 8) {
-            AudioFormat.ENCODING_PCM_8BIT
-        } else {
-            AudioFormat.ENCODING_PCM_16BIT
-        }
-        val bytesPerSample = (audio.bitsPerSample / 8).coerceAtLeast(1)
-        val frameBytes = (audio.channels.coerceAtLeast(1) * bytesPerSample).coerceAtLeast(1)
-        val totalFrames = (audio.pcmBytes.size / frameBytes).coerceAtLeast(1)
-        val minBuf = AudioTrack.getMinBufferSize(audio.sampleRateHz, channelMask, encoding)
-            .coerceAtLeast(4096)
-
-        val useStatic = audio.pcmBytes.size <= 1_500_000
-        val track = runCatching {
-            val bufSize = if (useStatic) audio.pcmBytes.size.coerceAtLeast(minBuf) else minBuf
-            AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(encoding)
-                        .setSampleRate(audio.sampleRateHz)
-                        .setChannelMask(channelMask)
-                        .build()
-                )
-                .setBufferSizeInBytes(bufSize)
-                .setTransferMode(if (useStatic) AudioTrack.MODE_STATIC else AudioTrack.MODE_STREAM)
-                .build()
-        }.getOrNull()
-
-        if (track == null) {
-            _statusDetail.value = "Audio output busy — text shown on screen"
-            if (completePipelineOnEnd && speechGeneration.get() == token) {
-                onSpeechCompleted(followUpListen)
-            }
-            return
-        }
-
-        activeAudioTrack = track
-        var playbackFailed = false
-        runCatching {
-            if (useStatic) {
-                var writtenTotal = 0
-                while (writtenTotal < audio.pcmBytes.size && speechGeneration.get() == token) {
-                    val w = track.write(audio.pcmBytes, writtenTotal, audio.pcmBytes.size - writtenTotal)
-                    if (w <= 0) break
-                    writtenTotal += w
-                }
-                if (writtenTotal <= 0) {
-                    playbackFailed = true
-                } else {
-                    _statusDetail.value = "Speaking (${currentPersonality.label})"
-                    track.play()
-                    val startedAt = System.currentTimeMillis()
-                    val expectedDurationMs = (totalFrames * 1000L / audio.sampleRateHz.coerceAtLeast(8000)) + 90L
-                    while (speechGeneration.get() == token) {
-                        val playedFrames = runCatching { track.playbackHeadPosition }.getOrDefault(totalFrames)
-                        if (playedFrames >= totalFrames - 32) break
-                        if (System.currentTimeMillis() - startedAt > expectedDurationMs + 900L) break
-
-                        val byteOffset = (playedFrames * frameBytes).coerceIn(0, (audio.pcmBytes.size - 2).coerceAtLeast(0))
-                        val winLen = minOf(1024, audio.pcmBytes.size - byteOffset)
-                        if (winLen >= 2) {
-                            _rmsLevel.value = computePcmRms(audio.pcmBytes, byteOffset, winLen)
-                        }
-                        Thread.sleep(15L)
-                    }
-                }
-            } else {
-                _statusDetail.value = "Speaking (${currentPersonality.label})"
-                track.play()
-                val chunk = 2048
-                var offset = 0
-                while (offset < audio.pcmBytes.size && speechGeneration.get() == token) {
-                    val len = minOf(chunk, audio.pcmBytes.size - offset)
-                    val written = track.write(audio.pcmBytes, offset, len)
-                    if (written <= 0) break
-                    _rmsLevel.value = computePcmRms(audio.pcmBytes, offset, len)
-                    offset += written
-                }
-                val startDrain = System.currentTimeMillis()
-                while (speechGeneration.get() == token) {
-                    val head = runCatching { track.playbackHeadPosition }.getOrDefault(totalFrames)
-                    if (head >= totalFrames - 64) break
-                    if (System.currentTimeMillis() - startDrain > 2000L) break
-                    Thread.sleep(15L)
-                }
-            }
+        val player = SessionAudioPlayer(token)
+        try {
+            player.writeChunk(audio)
             if (speechGeneration.get() == token) {
-                runCatching { track.stop() }
+                player.drainAndClose()
+            } else {
+                player.forceRelease()
             }
-        }.onFailure {
-            playbackFailed = true
-        }
-
-        runCatching { track.release() }
-        if (activeAudioTrack === track) activeAudioTrack = null
-
-        if (playbackFailed && speechGeneration.get() == token) {
-            _statusDetail.value = "Audio playback interrupted"
+        } finally {
+            player.forceRelease()
         }
 
         if (completePipelineOnEnd && speechGeneration.get() == token) {
@@ -1413,9 +1478,12 @@ class JarvisVoiceEngine(
                     lastRecognizerActivityMs = System.currentTimeMillis()
                     if (standbyMonitorJob?.isActive != true) _rmsLevel.value = 0f
 
-                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()?.trim().orEmpty()
-                        .ifBlank { lastSessionPartialTranscript.trim() }
+                    val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val text = if (_phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY && candidates.isNotEmpty()) {
+                        ContextualWakeDetector.evaluateCandidates(candidates, inActiveConversation = false).first
+                    } else {
+                        candidates.firstOrNull()?.trim().orEmpty()
+                    }.ifBlank { lastSessionPartialTranscript.trim() }
                     lastSessionPartialTranscript = ""
                     handleRecognizedText(text, isFinal = true)
                 }
@@ -1423,16 +1491,18 @@ class JarvisVoiceEngine(
                 override fun onPartialResults(partialResults: Bundle?) {
                     if (currentRecognizerIsPipe) pipeSessionReceivedCallbacks = true
                     lastRecognizerActivityMs = System.currentTimeMillis()
-                    val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()?.trim().orEmpty()
-                    if (text.isNotBlank()) {
-                        lastSessionPartialTranscript = text
-                        _partialTranscript.value = text
-                        if (_phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY) {
-                            val eval = ContextualWakeDetector.evaluate(text, inActiveConversation = false)
-                            if (eval.intent == WakeIntent.DIRECT_WAKE) {
-                                _statusDetail.value = "Yes, Sir..."
-                            }
+                    val candidates = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val (bestText, eval) = if (_phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY && candidates.isNotEmpty()) {
+                        ContextualWakeDetector.evaluateCandidates(candidates, inActiveConversation = false)
+                    } else {
+                        val first = candidates.firstOrNull()?.trim().orEmpty()
+                        first to WakeEvalResult(WakeIntent.NONE, "")
+                    }
+                    if (bestText.isNotBlank()) {
+                        lastSessionPartialTranscript = bestText
+                        _partialTranscript.value = bestText
+                        if (_phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY && eval.intent == WakeIntent.DIRECT_WAKE) {
+                            _statusDetail.value = "Yes, Boss..."
                         }
                     }
                 }
@@ -1581,7 +1651,7 @@ class JarvisVoiceEngine(
                         val silenceGap = now - pipeLastVoiceMs
                         val shouldFinishUtterance = !writtenOk ||
                             !isPipeSessionActive ||
-                            (elapsed >= 400L && silenceGap >= 1_100L) ||
+                            (elapsed >= 350L && silenceGap >= 850L) ||
                             elapsed >= 15_000L
 
                         if (shouldFinishUtterance) {
@@ -1741,15 +1811,23 @@ class JarvisVoiceEngine(
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLocale.toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, speechLocale.toLanguageTag())
             if (useOfflineOnly) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L)
-            // Allow natural pauses; Android recognition services may treat these as hints.
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+            // Keep standby snappier so wake utterances commit rapidly without chopping phrases
+            val inStandby = _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (inStandby) 950L else 1350L
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (inStandby) 1350L else 1950L
+            )
             if (readFd != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
@@ -2062,8 +2140,10 @@ class JarvisVoiceEngine(
                         _phase.value = VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE
                         lastActiveCommandEnteredAtMs = System.currentTimeMillis()
                         continuousSession = true
-                        val tod = ContextualWakeDetector.timeOfDayGreeting()
-                        speak("$tod, Sir — I'm listening.", followUpListen = true)
+                        val reply = onProvideWakeGreeting?.invoke()?.takeIf { it.isNotBlank() }
+                            ?: WakeGreetingCatalog.nextFallbackGreeting()
+                        _statusDetail.value = reply.take(64)
+                        speak(reply, followUpListen = true)
                     }
                 }
                 WakeIntent.NONE -> {
@@ -2232,7 +2312,7 @@ class JarvisVoiceEngine(
     companion object {
         internal fun splitIntoSpeechSentences(text: String): List<String> {
             val clean = text.trim()
-            if (clean.length <= 125) return listOf(clean)
+            if (clean.length <= 76) return listOf(clean)
 
             val rawParts = clean.split(Regex("(?<=[.!?])\\s+"))
                 .map { it.trim() }
@@ -2241,9 +2321,11 @@ class JarvisVoiceEngine(
 
             val expanded = mutableListOf<String>()
             rawParts.forEachIndexed { idx, part ->
-                // Split an extra-long opening sentence at a natural clause break (~45..115 chars) so speech starts ASAP
-                if (idx == 0 && part.length > 125) {
-                    val clauseSplit = findNaturalClauseBreak(part, minPos = 42, maxPos = 115)
+                // Split opening sentence early (~28..76 chars) so first speech starts almost instantly
+                if (idx == 0 && part.length > 76) {
+                    val clauseSplit = findNaturalClauseBreak(part, minPos = 28, maxPos = 76)
+                        .takeIf { it > 0 }
+                        ?: findWordBreakNear(part, minPos = 32, targetPos = 68)
                     if (clauseSplit > 0) {
                         expanded.add(part.substring(0, clauseSplit).trim())
                         val tail = part.substring(clauseSplit).trim()
@@ -2256,9 +2338,9 @@ class JarvisVoiceEngine(
 
             val merged = mutableListOf<String>()
             var idx = 0
-            // Keep opening chunk responsive (<= 115 chars), only merging tiny openers like "Yes, Sir."
+            // Keep opening chunk short and responsive (<= 76 chars)
             val first = expanded[0]
-            if (expanded.size > 1 && first.length <= 28 && first.length + 1 + expanded[1].length <= 115) {
+            if (expanded.size > 1 && first.length <= 24 && first.length + 1 + expanded[1].length <= 76) {
                 merged.add("$first ${expanded[1]}")
                 idx = 2
             } else {
@@ -2269,7 +2351,7 @@ class JarvisVoiceEngine(
             val current = StringBuilder()
             while (idx < expanded.size) {
                 val part = expanded[idx]
-                if (current.isNotEmpty() && current.length + 1 + part.length > 210) {
+                if (current.isNotEmpty() && current.length + 1 + part.length > 185) {
                     merged.add(current.toString().trim())
                     current.setLength(0)
                 }
@@ -2290,6 +2372,15 @@ class JarvisVoiceEngine(
                 if ((ch == ',' || ch == ';' || ch == '—' || ch == ':') && next == ' ') {
                     return i + 2
                 }
+            }
+            return -1
+        }
+
+        private fun findWordBreakNear(sentence: String, minPos: Int, targetPos: Int): Int {
+            val upper = minOf(targetPos, sentence.length - 12)
+            if (upper <= minPos) return -1
+            for (i in upper downTo minPos) {
+                if (sentence[i] == ' ') return i + 1
             }
             return -1
         }

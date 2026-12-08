@@ -174,9 +174,9 @@ class NvidiaMagpieTtsClient(private val httpClient: OkHttpClient) {
         }
         if (firstActive == -1 || lastActive < firstActive) return pcm
 
-        // Keep 18ms leading breath so speech begins cleanly without click, and 75ms natural sentence pause tail
-        val leadPadFrames = (sampleRateHz * 18L / 1000L).toInt().coerceAtLeast(1)
-        val tailPadFrames = (sampleRateHz * 75L / 1000L).toInt().coerceAtLeast(1)
+        // Keep 10ms leading breath so speech begins cleanly without click, and 36ms smooth tail between streamed chunks
+        val leadPadFrames = (sampleRateHz * 10L / 1000L).toInt().coerceAtLeast(1)
+        val tailPadFrames = (sampleRateHz * 36L / 1000L).toInt().coerceAtLeast(1)
         val startFrame = (firstActive - leadPadFrames).coerceAtLeast(0)
         val endFrameExclusive = (lastActive + 1 + tailPadFrames).coerceAtMost(totalFrames)
         val startByte = startFrame * frameBytes

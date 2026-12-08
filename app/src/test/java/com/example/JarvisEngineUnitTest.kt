@@ -28,6 +28,8 @@ import com.example.plugins.PluginCategory
 import com.example.security.SecretsConfig
 import com.example.voice.ContextualWakeDetector
 import com.example.voice.JarvisVoiceEngine
+import com.example.voice.WakeGreetingCatalog
+import com.example.voice.WakeGreetingContext
 import com.example.voice.WakeIntent
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
@@ -1523,5 +1525,89 @@ class JarvisEngineUnitTest {
         assertNull(PluginCatalog.detectPluginIntent("What is GitHub?", builtIn))
         assertNull(PluginCatalog.detectPluginIntent("Search Wikipedia for Slack", builtIn))
         assertNull(PluginCatalog.detectPluginIntent("Open Gmail", builtIn))
+    }
+
+    @Test
+    fun `universal wake detector catches all wake phrases, phonetic near-matches, and n-best candidates while guarding false positives`() {
+        val universalWakes = listOf(
+            "Hey Boss",
+            "OK Assistant, what's the weather",
+            "Wake up",
+            "Hey AI",
+            "Yo Chief open YouTube",
+            "Xerox what time is it",
+            "Cyrus open Spotify",
+            "Zurich check battery",
+            "Hey Zyrex",
+            "Sir Rex lock screen",
+            "Can you Zirex check the news"
+        )
+        universalWakes.forEach { phrase ->
+            val res = ContextualWakeDetector.evaluate(phrase)
+            assertEquals("Expected DIRECT_WAKE for: $phrase", WakeIntent.DIRECT_WAKE, res.intent)
+        }
+
+        // N-best hypothesis fallback when #1 STT candidate mishears "Hey ZYRAX"
+        val (pickedText, pickedEval) = ContextualWakeDetector.evaluateCandidates(
+            listOf("Hey X open Chrome", "Hey Zyrax open Chrome")
+        )
+        assertEquals("Hey Zyrax open Chrome", pickedText)
+        assertEquals(WakeIntent.DIRECT_WAKE, pickedEval.intent)
+        assertEquals("open Chrome", pickedEval.remainder)
+
+        // Common English rhyming words must never trigger false phonetic wakes
+        assertFalse(ContextualWakeDetector.soundsLikeZyrax("six"))
+        assertFalse(ContextualWakeDetector.soundsLikeZyrax("box"))
+        assertFalse(ContextualWakeDetector.soundsLikeZyrax("relax"))
+        assertFalse(ContextualWakeDetector.soundsLikeZyrax("direct"))
+        assertEquals(WakeIntent.NONE, ContextualWakeDetector.evaluate("Let's relax for six minutes").intent)
+    }
+
+    @Test
+    fun `wake greeting catalog has thousands of combinations, non-repeating replies, and tight speech chunking`() {
+        assertTrue(
+            "Expected >= 3000 wake greeting combinations, got ${WakeGreetingCatalog.totalCombinationCount()}",
+            WakeGreetingCatalog.totalCombinationCount() >= 3000
+        )
+
+        val seen = mutableListOf<String>()
+        repeat(15) {
+            seen += WakeGreetingCatalog.nextGreeting(
+                WakeGreetingContext(
+                    hourOfDay = 9,
+                    unreadNotificationsCount = if (it % 2 == 0) 3 else 0,
+                    missedCallsCount = if (it == 2) 1 else 0,
+                    connectedPluginsCount = 2
+                )
+            )
+        }
+        // Adjacent greetings must never repeat verbatim
+        for (i in 1 until seen.size) {
+            assertTrue("Adjacent greeting repeated: ${seen[i]}", seen[i] != seen[i - 1])
+        }
+
+        // Fast opening sentence chunk keeps first speech onset responsive (<= 80 chars)
+        val longIntro = "The latest market analysis shows strong bullish momentum across technology stocks, and Bitcoin is trading near key support levels right now."
+        val chunks = JarvisVoiceEngine.splitIntoSpeechSentences(longIntro)
+        assertTrue("Expected fast opening split into multiple chunks", chunks.size >= 2)
+        assertTrue("Opening chunk too long (${chunks.first().length} chars)", chunks.first().length <= 80)
+
+        // Magpie edge silence trimmer removes dead air tightly
+        val sampleRate = 16000
+        val totalSamples = sampleRate // 1 second = 16000 mono frames
+        val bb = ByteBuffer.allocate(totalSamples * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until totalSamples) {
+            val v: Short = if (i in 6000..9000) 4500 else 0
+            bb.putShort(v)
+        }
+        val trimmed = NvidiaMagpieTtsClient(OkHttpClient()).trimSilenceEdges(
+            pcm = bb.array(),
+            sampleRateHz = sampleRate,
+            channels = 1,
+            bitsPerSample = 16
+        )
+        val trimmedFrames = trimmed.size / 2
+        // Expected active = 3001 frames + 160 lead (10ms) + 576 tail (36ms) ~= 3737 frames << 16000
+        assertTrue("Expected tight trimmed PCM (< 4500 frames), got $trimmedFrames", trimmedFrames in 3500..4500)
     }
 }

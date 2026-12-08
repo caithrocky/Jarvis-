@@ -49,6 +49,9 @@ class JarvisVoiceService : Service() {
                 runCatching { app.preferencesRepository.setWakeWordEnabled(false) }
             }
             runCatching { app.voiceEngine.stopAllListening() }
+            if (!app.commandCoordinator.manualOrbPinned) {
+                runCatching { JarvisFloatingOrbService.stop(this) }
+            }
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             JarvisQuickListenTileService.syncTileState(this)
             stopSelf()
@@ -102,17 +105,20 @@ class JarvisVoiceService : Service() {
             }
         }
 
-        // Ensure Mini Orb overlay daemon stands ready in collapsed standby when app is closed & permission granted
-        serviceScope.launch {
-            val s = runCatching { app.preferencesRepository.settingsFlow.first() }.getOrNull()
-            if (s != null &&
-                s.wakeWordEnabled &&
-                s.floatingOrbEnabled &&
-                !app.commandCoordinator.isAppInForeground &&
-                Settings.canDrawOverlays(this@JarvisVoiceService)
-            ) {
-                runCatching {
-                    JarvisFloatingOrbService.start(this@JarvisVoiceService, expandBubble = false)
+        val fromQuickTile = intent?.getBooleanExtra(EXTRA_FROM_QUICK_TILE, false) == true
+        if (!fromQuickTile) {
+            // Ensure Mini Orb overlay daemon stands ready in collapsed standby when app is closed & permission granted
+            serviceScope.launch {
+                val s = runCatching { app.preferencesRepository.settingsFlow.first() }.getOrNull()
+                if (s != null &&
+                    s.wakeWordEnabled &&
+                    s.floatingOrbEnabled &&
+                    !app.commandCoordinator.isAppInForeground &&
+                    Settings.canDrawOverlays(this@JarvisVoiceService)
+                ) {
+                    runCatching {
+                        JarvisFloatingOrbService.start(this@JarvisVoiceService, expandBubble = false)
+                    }
                 }
             }
         }
@@ -186,6 +192,7 @@ class JarvisVoiceService : Service() {
     companion object {
         const val ACTION_START = "com.example.voice.ACTION_START"
         const val ACTION_STOP = "com.example.voice.ACTION_STOP"
+        const val EXTRA_FROM_QUICK_TILE = "extra_from_quick_tile"
 
         @Volatile
         var isServiceRunning: Boolean = false
@@ -200,7 +207,11 @@ class JarvisVoiceService : Service() {
             }.getOrDefault(false)
         }
 
-        fun start(context: Context, allowFromResumedActivity: Boolean = false) {
+        fun start(
+            context: Context,
+            allowFromResumedActivity: Boolean = false,
+            fromQuickTile: Boolean = false
+        ) {
             if (!allowFromResumedActivity && !isProcessForegroundEligible()) {
                 AccessibilityDiagnostics.recordNonFatalError(
                     "JarvisVoiceService.start",
@@ -212,6 +223,7 @@ class JarvisVoiceService : Service() {
             }
             val intent = Intent(context, JarvisVoiceService::class.java).apply {
                 action = ACTION_START
+                putExtra(EXTRA_FROM_QUICK_TILE, fromQuickTile)
             }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

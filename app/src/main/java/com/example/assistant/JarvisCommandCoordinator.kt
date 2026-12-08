@@ -33,6 +33,8 @@ import com.example.security.SecureCredentialStore
 import com.example.voice.JarvisFloatingOrbService
 import com.example.voice.JarvisVoiceEngine
 import com.example.voice.SpeakerMatchState
+import com.example.voice.WakeGreetingCatalog
+import com.example.voice.WakeGreetingContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -174,6 +176,9 @@ class JarvisCommandCoordinator(
     @Volatile
     private var torchEnabledState: Boolean = false
 
+    @Volatile
+    private var cachedActiveAutomationsCount: Int = 0
+
     private var taskResetJob: Job? = null
     private var activeCommandJob: Job? = null
     private var hudHeadlineClearJob: Job? = null
@@ -256,6 +261,7 @@ class JarvisCommandCoordinator(
         val notifs = NotificationVaultBridge.notifications.value
         val missed = notifs.count { it.isMissedCall }
         val automations = runCatching { localRepo.getActiveScheduledAutomations() }.getOrDefault(emptyList())
+        cachedActiveAutomationsCount = automations.size
         val apps = runCatching { localRepo.getAllDeviceAppsSnapshot() }.getOrDefault(emptyList())
         val habits = runCatching { localRepo.getTopHabits() }.getOrDefault(emptyList())
         val isOnline = runCatching { OfflineAssistantEngine.isNetworkConnected(context) }.getOrDefault(true)
@@ -320,6 +326,27 @@ class JarvisCommandCoordinator(
             onBargeIn = {
                 orbLifecycle.touchActivity()
                 updateTaskProgress(TaskStage.RECOGNIZING, "Interrupted", "Listening to you, Sir...")
+            },
+            onProvideWakeGreeting = {
+                val notifs = NotificationVaultBridge.notifications.value
+                val missed = notifs.count { it.isMissedCall }
+                val topSender = notifs.firstOrNull()?.let { n ->
+                    n.title.takeIf { it.isNotBlank() } ?: n.appLabel.takeIf { it.isNotBlank() }
+                }
+                val bm = runCatching { context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager }.getOrNull()
+                val batPct = runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) }
+                    .getOrNull()?.takeIf { it in 0..100 } ?: -1
+                WakeGreetingCatalog.nextGreeting(
+                    WakeGreetingContext(
+                        hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
+                        unreadNotificationsCount = notifs.size,
+                        missedCallsCount = missed,
+                        topUnreadAppOrSender = topSender,
+                        connectedPluginsCount = pluginRepository?.connectedPlugins?.value?.size ?: 0,
+                        activeAutomationsCount = cachedActiveAutomationsCount,
+                        batteryPercent = batPct
+                    )
+                )
             }
         )
     }
@@ -775,16 +802,18 @@ class JarvisCommandCoordinator(
                                 sawBracketInStream = true
                             } else if (visiblePartial.length > streamedSentenceCursor) {
                                 val unseen = visiblePartial.substring(streamedSentenceCursor)
-                                val sentenceBreak = findSentenceBoundary(unseen)
+                                val sentenceBreak = findSentenceBoundary(
+                                    unseen,
+                                    isOpeningChunk = (streamSpeechToken == -1)
+                                )
                                 if (sentenceBreak > 0) {
                                     val sentence = unseen.substring(0, sentenceBreak).trim()
                                     streamedSentenceCursor += sentenceBreak
                                     if (sentence.length >= 6) {
                                         if (streamSpeechToken == -1) {
-                                            preSearchCueJob?.let { cue ->
-                                                runCatching { kotlinx.coroutines.runBlocking { cue.join() } }
-                                            }
-                                            streamSpeechToken = voiceEngine.beginStreamingSpeechSession()
+                                            streamSpeechToken = voiceEngine.beginStreamingSpeechSession(
+                                                waitBeforeSpeakJob = preSearchCueJob
+                                            )
                                         }
                                         voiceEngine.enqueueStreamingSpeechSentence(streamSpeechToken, sentence)
                                     }
@@ -1333,12 +1362,24 @@ class JarvisCommandCoordinator(
         }
     }
 
-    private fun findSentenceBoundary(text: String): Int {
+    private fun findSentenceBoundary(text: String, isOpeningChunk: Boolean = false): Int {
         for (i in text.indices) {
             val ch = text[i]
             if (ch == '.' || ch == '!' || ch == '?') {
+                val prev = text.getOrNull(i - 1)
                 val next = text.getOrNull(i + 1)
-                if (next == ' ' || next == '\n') {
+                val isDecimal = ch == '.' && prev?.isDigit() == true && next?.isDigit() == true
+                if (!isDecimal && (next == ' ' || next == '\n')) {
+                    return i + 2
+                }
+            }
+        }
+        // Start first-chunk Magpie synthesis promptly on long opening clauses instead of waiting for 150+ chars
+        if (isOpeningChunk && text.length >= 62) {
+            for (i in 34 until minOf(text.length - 1, 78)) {
+                val ch = text[i]
+                val next = text.getOrNull(i + 1)
+                if ((ch == ',' || ch == ';' || ch == '—') && next == ' ') {
                     return i + 2
                 }
             }
