@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -218,8 +219,22 @@ fun JarvisApp(viewModel: JarvisViewModel) {
     }
 
     val openAccessibilitySettings = {
-        runCatching {
-            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        val componentKey = "${context.packageName}/${com.example.assistant.JarvisAccessibilityService::class.java.name}"
+        val deepIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            putExtra(":settings:fragment_args_key", componentKey)
+            putExtra(
+                ":settings:show_fragment_args",
+                Bundle().apply { putString(":settings:fragment_args_key", componentKey) }
+            )
+        }
+        val opened = runCatching {
+            context.startActivity(deepIntent)
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
         }
         Unit
     }

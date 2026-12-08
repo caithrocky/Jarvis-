@@ -91,6 +91,49 @@ fun ScreenHelperDisclosureDialog(
         Unit
     }
 
+    val installingSource = remember(context) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                context.packageManager.getInstallSourceInfo(context.packageName).installingPackageName
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getInstallerPackageName(context.packageName)
+            }
+        }.getOrNull().orEmpty()
+    }
+    val installedViaBrowserOrSideload = remember(installingSource) {
+        installingSource != "com.android.vending" &&
+            (installingSource.isBlank() ||
+                installingSource.contains("chrome", ignoreCase = true) ||
+                installingSource.contains("browser", ignoreCase = true) ||
+                installingSource.contains("packageinstaller", ignoreCase = true) ||
+                installingSource.contains("documentsui", ignoreCase = true) ||
+                installingSource.contains("download", ignoreCase = true))
+    }
+
+    val openPlayStoreSessionInstallers = {
+        val openedMarket = runCatching {
+            context.startActivity(
+                Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("market://search?q=APK+Installer")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            true
+        }.getOrDefault(false)
+        if (!openedMarket) {
+            runCatching {
+                context.startActivity(
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://play.google.com/store/search?q=APK+Installer&c=apps")
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
+        Unit
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -168,11 +211,26 @@ fun ScreenHelperDisclosureDialog(
                         text = "Turning on ZYRAX in Android Accessibility Settings lets ZYRAX read visible screen items, analyze open websites or apps, fill saved credentials on command, guide ID photo or OTP steps, tap buttons, scroll, zoom, and perform Back/Home navigation. Passwords remain encrypted on your device.",
                         style = MaterialTheme.typography.bodyMedium
                     )
-                    Text(
-                        text = "Tip: To prevent Android or HiOS Phone Master from stopping ZYRAX in the background, exempt Battery Optimization and allow Auto-start in App Info.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = jc.mutedSlate
-                    )
+                    if (installedViaBrowserOrSideload) {
+                        Text(
+                            text = "Missing 3-Dot Button for Restricted Settings?",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = WarningAmber
+                        )
+                        Text(
+                            text = "Android hides the 3-dot menu until the block is triggered first:\n" +
+                                "1. Tap \"Open Accessibility Settings\" below -> tap ZYRAX -> press OK on \"Restricted setting\".\n" +
+                                "2. Tap \"Open App Info\" -> tap Force Stop (on Infinix/Tecno HiOS) -> the 3 dots (⋮) -> Allow restricted settings appear.\n" +
+                                "3. Still missing on HiOS? Reinstall the ZYRAX APK using a session APK Installer from Google Play instead of Chrome.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        Text(
+                            text = "Tip: To prevent Android or HiOS Phone Master from stopping ZYRAX in the background, exempt Battery Optimization and allow Auto-start in App Info.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = jc.mutedSlate
+                        )
+                    }
                     OutlinedButton(
                         onClick = {
                             onDismiss()
@@ -198,7 +256,24 @@ fun ScreenHelperDisclosureDialog(
                             .minimumInteractiveComponentSize()
                             .testTag("dialog_battery_info_btn")
                     ) {
-                        Text("Open App Info & Auto-Start")
+                        Text(
+                            if (installedViaBrowserOrSideload) "Step 2: Open App Info (Force Stop & ⋮)"
+                            else "Open App Info & Auto-Start"
+                        )
+                    }
+                    if (installedViaBrowserOrSideload) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                openPlayStoreSessionInstallers()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("dialog_play_apk_installer_btn")
+                        ) {
+                            Text("Bypass Chrome Lock (Play APK Installer)")
+                        }
                     }
                 }
             }
@@ -213,7 +288,10 @@ fun ScreenHelperDisclosureDialog(
                     .minimumInteractiveComponentSize()
                     .testTag("dialog_open_accessibility_btn")
             ) {
-                Text("Open Accessibility Settings")
+                Text(
+                    if (!needsRepair && installedViaBrowserOrSideload) "Step 1: Open Accessibility Settings"
+                    else "Open Accessibility Settings"
+                )
             }
         },
         dismissButton = {
