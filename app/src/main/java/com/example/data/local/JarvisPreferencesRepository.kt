@@ -74,6 +74,7 @@ class JarvisPreferencesRepository(private val context: Context) {
 
     private object Keys {
         val MODEL_ID = stringPreferencesKey("selected_model_id")
+        val MODEL_USER_SELECTED = booleanPreferencesKey("selected_model_user_selected")
         val VOICE_PERSONALITY = stringPreferencesKey("voice_personality")
         val VOICE_SPEED = floatPreferencesKey("voice_speed")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
@@ -150,8 +151,14 @@ class JarvisPreferencesRepository(private val context: Context) {
         } ?: VoicePersonality.JARVIS_CLASSIC
 
         val defaultRisk = RiskLimits()
+        val hasExplicitModelChoice = prefs[Keys.MODEL_USER_SELECTED] == true
+        val effectiveModelId = if (hasExplicitModelChoice) {
+            AiModelOption.normalizeModelId(prefs[Keys.MODEL_ID])
+        } else {
+            AiModelOption.DEFAULT_MODEL_ID
+        }
         JarvisUserSettings(
-            selectedModelId = AiModelOption.normalizeModelId(prefs[Keys.MODEL_ID]),
+            selectedModelId = effectiveModelId,
             voicePersonality = personality,
             voiceSpeed = prefs[Keys.VOICE_SPEED] ?: personality.rate,
             wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: true,
@@ -202,7 +209,10 @@ class JarvisPreferencesRepository(private val context: Context) {
     }
 
     suspend fun updateModelId(modelId: String) {
-        context.jarvisDataStore.edit { it[Keys.MODEL_ID] = AiModelOption.normalizeModelId(modelId) }
+        context.jarvisDataStore.edit {
+            it[Keys.MODEL_ID] = AiModelOption.normalizeModelId(modelId)
+            it[Keys.MODEL_USER_SELECTED] = true
+        }
     }
 
     suspend fun updateVoicePersonality(personality: VoicePersonality) {

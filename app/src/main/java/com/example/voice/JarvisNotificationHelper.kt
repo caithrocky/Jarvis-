@@ -100,4 +100,37 @@ object JarvisNotificationHelper {
             NotificationManagerCompat.from(context).notify(id, notification)
         }
     }
+
+    const val RESUME_LISTENER_NOTIFICATION_ID = 1002
+
+    fun postResumeListenerNotification(context: Context) {
+        ensureChannels(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        val activateIntent = PendingIntent.getActivity(
+            context,
+            RESUME_LISTENER_NOTIFICATION_ID,
+            Intent(context, QuickListenActivationActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, ALERTS_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_zyrax_tile)
+            .setContentTitle("ZYRAX Always-Listen Ready")
+            .setContentText("Tap once (or toggle ZYRAX Listen tile) to resume hands-free wake detection")
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(activateIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(RESUME_LISTENER_NOTIFICATION_ID, notification)
+        }
+    }
 }

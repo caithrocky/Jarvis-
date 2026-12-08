@@ -325,35 +325,47 @@ data class AiModelOption(
     companion object {
         val catalog = listOf(
             AiModelOption(
-                id = "nvidia/nemotron-3.5-super-vl-120b-a12b",
-                displayName = "Nemotron 3.5 Super VL 120B",
-                roleDescription = "Primary reasoning, multimodal & financial intelligence"
+                id = "nvidia/nemotron-3-ultra-550b-a55b",
+                displayName = "Nemotron 3 Ultra 550B (Default)",
+                roleDescription = "Smartest NVIDIA NIM flagship (550B MoE) — deepest intent, reasoning & agent control"
             ),
             AiModelOption(
-                id = "nvidia/llama-3.3-nemotron-super-49b-v1",
-                displayName = "Nemotron Super 49B v1",
-                roleDescription = "Multi-step quantitative & strategy evaluation"
+                id = "deepseek-ai/deepseek-v3.2",
+                displayName = "DeepSeek V3.2",
+                roleDescription = "Frontier reasoning, complex nuance & multi-step tool intelligence"
+            ),
+            AiModelOption(
+                id = "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                displayName = "Nemotron 3.5 Super VL 120B",
+                roleDescription = "High-speed multimodal & vision-language assistant"
+            ),
+            AiModelOption(
+                id = "nvidia/llama-3.3-nemotron-super-49b-v1.5",
+                displayName = "Nemotron Super 49B v1.5",
+                roleDescription = "Fast quantitative, trading & strategy evaluation"
+            ),
+            AiModelOption(
+                id = "meta/llama-3.3-70b-instruct",
+                displayName = "Llama 3.3 70B (NIM)",
+                roleDescription = "Crisp general dialogue & instruction following"
             ),
             AiModelOption(
                 id = "nvidia/nemotron-mini-4b-instruct",
-                displayName = "Nemotron Mini 4B",
-                roleDescription = "Ultra-low-latency voice dialogue & quick summaries"
-            ),
-            AiModelOption(
-                id = "meta/llama-3.1-70b-instruct",
-                displayName = "Llama 3.1 70B (NIM)",
-                roleDescription = "Compatible NVIDIA NIM general reasoning fallback"
+                displayName = "Nemotron Mini 4B (Fast Fallback)",
+                roleDescription = "Ultra-low-latency emergency fallback only if larger models time out"
             )
         )
 
-        const val DEFAULT_MODEL_ID = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        const val DEFAULT_MODEL_ID = "nvidia/nemotron-3-ultra-550b-a55b"
 
         fun normalizeModelId(rawId: String?): String {
             val trimmed = rawId?.trim().orEmpty()
             return when {
                 trimmed.isEmpty() -> DEFAULT_MODEL_ID
-                trimmed == "nemotron-3.5-super-vl-120b-a12b" -> DEFAULT_MODEL_ID
+                trimmed == "nemotron-3-ultra-550b-a55b" -> DEFAULT_MODEL_ID
+                trimmed == "nemotron-3.5-super-vl-120b-a12b" -> "nvidia/nemotron-3.5-super-vl-120b-a12b"
                 trimmed == "nvidia/llama-3.1-nemotron-70b-instruct" -> DEFAULT_MODEL_ID
+                trimmed == "nvidia/llama-3.3-nemotron-super-49b-v1" -> "nvidia/llama-3.3-nemotron-super-49b-v1.5"
                 else -> trimmed
             }
         }

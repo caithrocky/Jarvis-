@@ -16,6 +16,7 @@ import com.example.assistant.AccessibilityDiagnostics
 import com.example.assistant.AccessibilityHealthState
 import com.example.assistant.FuturisticMissionSuggestion
 import com.example.assistant.JarvisAccessibilityClient
+import com.example.assistant.JarvisAccessibilityService
 import com.example.assistant.JarvisSystemAssistant
 import com.example.assistant.ModelInstallStage
 import com.example.assistant.NotificationVaultBridge
@@ -36,6 +37,7 @@ import com.example.domain.model.VoicePersonality
 import com.example.security.SecretsConfig
 import com.example.security.SecureCredentialStore
 import com.example.voice.JarvisFloatingOrbService
+import com.example.voice.JarvisQuickListenTileService
 import com.example.voice.JarvisVoiceService
 import com.example.voice.SpeakerMatchState
 import com.example.voice.VoicePipelinePhase
@@ -106,7 +108,8 @@ data class JarvisUiState(
     val nvidiaNimKeySource: String = "Not Set",
     val offlineModelsState: OfflineModelsUiState = OfflineModelsUiState(),
     val isLfmOfflineReady: Boolean = false,
-    val isVoskOfflineReady: Boolean = false
+    val isVoskOfflineReady: Boolean = false,
+    val pendingMicPermissionRequest: Int = 0
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -158,8 +161,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshSystemCapabilitiesState() {
         val overlayOk = Settings.canDrawOverlays(app)
-        val accSnapshot = AccessibilityDiagnostics.refreshAndEvaluate(app, null)
-        val screenOk = accSnapshot.state.isHealthy && JarvisAccessibilityClient.isConnected.value
+        val activeAcc = JarvisAccessibilityService.activeInstance()
+        val accSnapshot = AccessibilityDiagnostics.refreshAndEvaluate(app, activeAcc)
+        val screenOk = accSnapshot.state.isHealthy &&
+            (activeAcc != null || JarvisAccessibilityClient.isConnected.value)
         viewModelScope.launch {
             JarvisAccessibilityClient.syncDiagnostics(app)
         }
@@ -447,6 +452,21 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(snackbarMessage = "ZYRAX System Assistant ready, Sir.") }
     }
 
+    fun triggerMicPermissionFromTile() {
+        _uiState.update {
+            it.copy(
+                pendingMicPermissionRequest = it.pendingMicPermissionRequest + 1,
+                snackbarMessage = "Allow Microphone so ZYRAX Listen Quick Tile works anywhere."
+            )
+        }
+    }
+
+    fun requestAddQuickSettingsTile(activityOrContext: Context) {
+        JarvisQuickListenTileService.requestAddTileToSystem(activityOrContext) { outcomeMsg ->
+            _uiState.update { it.copy(snackbarMessage = outcomeMsg) }
+        }
+    }
+
     fun clearSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
@@ -511,6 +531,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 voiceEngine.stopAllListening()
                 localRepo.logAiActivity("VOICE_SERVICE", "Always-on Hey ZYRAX listener stopped")
             }
+            JarvisQuickListenTileService.syncTileState(app)
         }
     }
 
@@ -522,6 +543,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             JarvisVoiceService.start(app)
             voiceEngine.startAlwaysOnWakeWordLoop()
         }
+        JarvisQuickListenTileService.syncTileState(app)
     }
 
     fun sendUserQuery(rawPrompt: String, fromVoice: Boolean = false) {

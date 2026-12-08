@@ -36,17 +36,18 @@ data class WakeEvalResult(
 object ContextualWakeDetector {
 
     private val fullNameVariants = setOf(
-        "zyrax", "zyrex", "zirax", "zayrax", "zyrox", "cyrax", "xirax", "zairax", "zyraxs"
+        "zyrax", "zyrex", "zirax", "zayrax", "zyrox", "cyrax", "xirax", "zairax", "zyraxs",
+        "zerax", "zarax", "sirax"
     )
     private val distinctiveNicknames = setOf("zy", "zee", "rax", "zax", "zyx", "raxxy")
     private val guardedNicknames = setOf("z", "boss", "chief", "buddy", "copilot")
     private val allNicknames = distinctiveNicknames + guardedNicknames
 
-    private val fullNamePattern = "(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zyraxs)"
+    private val fullNamePattern = "(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zyraxs|zerax|zarax|sirax)"
     private val allNamePattern =
-        "(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zyraxs|zy|zee|rax|zax|zyx|raxxy|z|boss|chief|buddy|copilot)"
+        "(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zyraxs|zerax|zarax|sirax|zy|zee|rax|zax|zyx|raxxy|z|boss|chief|buddy|copilot)"
     private val wakeLeadPattern =
-        "(?:hey|ok|okay|hi|hello|yo|wake\\s+up|arise|good\\s+morning|good\\s+afternoon|good\\s+evening|listen|talk\\s+to\\s+me|come\\s+in|excuse\\s+me)"
+        "(?:hey|ok|okay|hi|hello|yo|calling|wake\\s+up|arise|are\\s+you\\s+(?:there|awake|up|listening)|good\\s+morning|good\\s+afternoon|good\\s+evening|listen|talk\\s+to\\s+me|come\\s+in|excuse\\s+me)"
 
     private val directGreetingRegex = Regex(
         "^(?:.*\\b)?($wakeLeadPattern)[,\\s]+$allNamePattern\\b[:,.!?\\s]*(.*)$",
@@ -70,8 +71,15 @@ object ContextualWakeDetector {
         RegexOption.IGNORE_CASE
     )
 
-    private val trailingDirectRegex = Regex(
-        "^(.+?),\\s*(?:zyrax|zyrex|zirax|zayrax|zyrox|cyrax|xirax|zairax|zyraxs|zy|zee|rax|zax|zyx|raxxy|boss|chief|copilot)[.!?]*$",
+    // Punctuated suffix for any nickname ("Open Clock, Boss", "Open Instagram, Zyrax")
+    private val trailingPunctuatedRegex = Regex(
+        "^(.+?),\\s*$allNamePattern[.!?]*$",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Unpunctuated trailing full-name or distinctive nickname ("Open Instagram Zyrax", "Check battery Rax")
+    private val trailingUnpunctuatedRegex = Regex(
+        "^(.+?)\\s+(?:$fullNamePattern|zy|zee|rax|zax|zyx|raxxy)[.!?]*$",
         RegexOption.IGNORE_CASE
     )
 
@@ -179,10 +187,31 @@ object ContextualWakeDetector {
             }
         }
 
-        // Polite suffix summon: "Open Instagram, Zyrax" or "Open Clock, Rax"
-        trailingDirectRegex.find(trimmed)?.let { m ->
+        // Polite suffix summon with comma: "Open Instagram, Zyrax" or "Open Clock, Rax"
+        trailingPunctuatedRegex.find(trimmed)?.let { m ->
             val prefix = m.groupValues[1].trim()
             if (prefix.isNotBlank() && !casualThirdPersonLeads.any { lower.contains(it) }) {
+                return WakeEvalResult(WakeIntent.DIRECT_WAKE, prefix)
+            }
+        }
+
+        // Natural speech trailing summon without comma: "Open Instagram Zyrax", "What time is it Zyrax"
+        trailingUnpunctuatedRegex.find(trimmed)?.let { m ->
+            val prefix = m.groupValues[1].trim()
+            val prefixLower = prefix.lowercase(Locale.US)
+            val isThirdPersonPreposition = prefixLower.endsWith(" about") ||
+                prefixLower.endsWith(" named") ||
+                prefixLower.endsWith(" called") ||
+                prefixLower.endsWith(" of") ||
+                prefixLower.endsWith(" from") ||
+                prefixLower == "it is" ||
+                prefixLower == "it's" ||
+                prefixLower == "that is" ||
+                prefixLower == "that's"
+            if (prefix.isNotBlank() &&
+                !isThirdPersonPreposition &&
+                !casualThirdPersonLeads.any { lower.contains(it) }
+            ) {
                 return WakeEvalResult(WakeIntent.DIRECT_WAKE, prefix)
             }
         }

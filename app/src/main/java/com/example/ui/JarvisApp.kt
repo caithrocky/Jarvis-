@@ -172,6 +172,11 @@ fun JarvisApp(viewModel: JarvisViewModel) {
             requestVoicePermissions()
         }
     }
+    LaunchedEffect(uiState.pendingMicPermissionRequest) {
+        if (uiState.pendingMicPermissionRequest > 0) {
+            requestVoicePermissions()
+        }
+    }
     LaunchedEffect(hasMicPermission, settings.wakeWordEnabled) {
         if (hasMicPermission && settings.wakeWordEnabled) {
             viewModel.ensureAlwaysListeningRunning(hasMicPermission)
@@ -436,7 +441,8 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onDeleteLfmModel = viewModel::deleteLfmOfflineModel,
                                             onDownloadVoskModel = viewModel::downloadVoskOfflineModel,
                                             onCancelVoskDownload = viewModel::cancelVoskDownload,
-                                            onDeleteVoskModel = viewModel::deleteVoskOfflineModel
+                                            onDeleteVoskModel = viewModel::deleteVoskOfflineModel,
+                                            onAddQuickSettingsTile = { viewModel.requestAddQuickSettingsTile(context) }
                                         )
 
                                         JarvisSection.HOME -> Unit

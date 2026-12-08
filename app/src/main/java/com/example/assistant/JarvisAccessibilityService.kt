@@ -329,7 +329,13 @@ class JarvisAccessibilityService : AccessibilityService() {
             serviceScope.launch {
                 delay(280L)
                 if (instance === this@JarvisAccessibilityService && _isConnected.value) {
-                    runHealthProbe()
+                    val ok = runHealthProbe()
+                    if (!ok) {
+                        delay(850L)
+                        if (instance === this@JarvisAccessibilityService && _isConnected.value) {
+                            runHealthProbe()
+                        }
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -2935,9 +2941,11 @@ class JarvisAccessibilityService : AccessibilityService() {
             val dm = resources.displayMetrics
             val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
             val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val maxW = (w - 1f).coerceAtLeast(2f)
+            val maxH = (h - 1f).coerceAtLeast(2f)
             val cx = w * 0.50f
             val cy = h * 0.50f
-            val sep = 72f
+            val sep = (minOf(w, h) * 0.08f).coerceIn(36f, 72f)
             val dir = direction.lowercase(Locale.US).trim()
             val (dx, dy) = when (dir) {
                 "up" -> 0f to h * 0.26f * distanceFraction.coerceIn(0.3f, 1.2f)
@@ -2946,10 +2954,14 @@ class JarvisAccessibilityService : AccessibilityService() {
                 else -> 0f to -h * 0.26f * distanceFraction.coerceIn(0.3f, 1.2f)
             }
             val horizontal = dir == "left" || dir == "right"
-            val p1Start = if (horizontal) cx - dx to cy - sep else cx - sep to cy - dy
-            val p1End = if (horizontal) cx + dx to cy - sep else cx - sep to cy + dy
-            val p2Start = if (horizontal) cx - dx to cy + sep else cx + sep to cy - dy
-            val p2End = if (horizontal) cx + dx to cy + sep else cx + sep to cy + dy
+            val p1Start = (if (horizontal) (cx - dx) else (cx - sep)).coerceIn(1f, maxW) to
+                (if (horizontal) (cy - sep) else (cy - dy)).coerceIn(1f, maxH)
+            val p1End = (if (horizontal) (cx + dx) else (cx - sep)).coerceIn(1f, maxW) to
+                (if (horizontal) (cy - sep) else (cy + dy)).coerceIn(1f, maxH)
+            val p2Start = (if (horizontal) (cx - dx) else (cx + sep)).coerceIn(1f, maxW) to
+                (if (horizontal) (cy + sep) else (cy - dy)).coerceIn(1f, maxH)
+            val p2End = (if (horizontal) (cx + dx) else (cx + sep)).coerceIn(1f, maxW) to
+                (if (horizontal) (cy + sep) else (cy + dy)).coerceIn(1f, maxH)
 
             runCatching {
                 overlayManager?.showMultiTouchRipples(
@@ -3350,6 +3362,8 @@ class JarvisAccessibilityService : AccessibilityService() {
 
             val builder = GestureDescription.Builder()
             val starts = mutableListOf<Pair<Float, Float>>()
+            val maxW = (w - 1f).coerceAtLeast(2f)
+            val maxH = (h - 1f).coerceAtLeast(2f)
             for (idx in -1..1) {
                 val offset = idx * spacing
                 val (sx, sy, ex, ey) = when (dir) {
@@ -3358,8 +3372,12 @@ class JarvisAccessibilityService : AccessibilityService() {
                     "right" -> listOf(cx + w * 0.24f, cy + offset, cx - w * 0.24f, cy + offset)
                     else -> listOf(cx + offset, cy + h * 0.20f, cx + offset, cy - h * 0.18f)
                 }
-                starts.add(sx to sy)
-                val p = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+                val csx = sx.coerceIn(1f, maxW)
+                val csy = sy.coerceIn(1f, maxH)
+                val cex = ex.coerceIn(1f, maxW)
+                val cey = ey.coerceIn(1f, maxH)
+                starts.add(csx to csy)
+                val p = Path().apply { moveTo(csx, csy); lineTo(cex, cey) }
                 builder.addStroke(GestureDescription.StrokeDescription(p, 0L, 280L))
             }
             runCatching { overlayManager?.showMultiTouchRipples(starts, "3-Finger Swipe $dir") }
@@ -3502,12 +3520,14 @@ class JarvisAccessibilityService : AccessibilityService() {
             val dm = resources.displayMetrics
             val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
             val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val maxW = (w - 1f).coerceAtLeast(2f)
+            val maxH = (h - 1f).coerceAtLeast(2f)
             val regionRect = if (regionSpec.isNotBlank()) resolveAnyTargetRect(regionSpec)?.first else null
             val box = regionRect ?: Rect((w * 0.20f).toInt(), (h * 0.25f).toInt(), (w * 0.80f).toInt(), (h * 0.75f).toInt())
-            val cx = box.centerX().toFloat()
-            val cy = box.centerY().toFloat()
-            val rx = (box.width() * 0.36f).coerceIn(48f, w * 0.34f)
-            val ry = (box.height() * 0.34f).coerceIn(48f, h * 0.24f)
+            val cx = box.centerX().toFloat().coerceIn(24f, (maxW - 24f).coerceAtLeast(24f))
+            val cy = box.centerY().toFloat().coerceIn(24f, (maxH - 24f).coerceAtLeast(24f))
+            val rx = (box.width() * 0.36f).coerceIn(36f, w * 0.34f)
+            val ry = (box.height() * 0.34f).coerceIn(36f, h * 0.24f)
 
             val shape = shapeName.lowercase(Locale.US).trim().replace('-', '_').replace(' ', '_')
             val path = Path()
@@ -3518,8 +3538,8 @@ class JarvisAccessibilityService : AccessibilityService() {
                     val steps = 20
                     for (i in 0..steps) {
                         val a = -PI / 2.0 - 2.0 * PI * (i.toDouble() / steps)
-                        val px = cx + (rx * cos(a)).toFloat()
-                        val py = cy + (ry * sin(a)).toFloat()
+                        val px = (cx + (rx * cos(a)).toFloat()).coerceIn(1f, maxW)
+                        val py = (cy + (ry * sin(a)).toFloat()).coerceIn(1f, maxH)
                         if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
                     }
                 }
@@ -3528,8 +3548,8 @@ class JarvisAccessibilityService : AccessibilityService() {
                     val steps = 20
                     for (i in 0..steps) {
                         val a = -PI / 2.0 + 2.0 * PI * (i.toDouble() / steps)
-                        val px = cx + (rx * cos(a)).toFloat()
-                        val py = cy + (ry * sin(a)).toFloat()
+                        val px = (cx + (rx * cos(a)).toFloat()).coerceIn(1f, maxW)
+                        val py = (cy + (ry * sin(a)).toFloat()).coerceIn(1f, maxH)
                         if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
                     }
                 }
@@ -3538,8 +3558,8 @@ class JarvisAccessibilityService : AccessibilityService() {
                     val steps = 14
                     for (i in 0..steps) {
                         val t = i.toFloat() / steps
-                        val px = (cx - rx) + 2f * rx * t
-                        val py = cy + ry * 0.5f * (1f - (2f * t - 1f) * (2f * t - 1f))
+                        val px = ((cx - rx) + 2f * rx * t).coerceIn(1f, maxW)
+                        val py = (cy + ry * 0.5f * (1f - (2f * t - 1f) * (2f * t - 1f))).coerceIn(1f, maxH)
                         if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
                     }
                 }
@@ -3548,29 +3568,29 @@ class JarvisAccessibilityService : AccessibilityService() {
                     val steps = 14
                     for (i in 0..steps) {
                         val t = i.toFloat() / steps
-                        val px = (cx - rx) + 2f * rx * t
-                        val py = cy - ry * 0.5f * (1f - (2f * t - 1f) * (2f * t - 1f))
+                        val px = ((cx - rx) + 2f * rx * t).coerceIn(1f, maxW)
+                        val py = (cy - ry * 0.5f * (1f - (2f * t - 1f) * (2f * t - 1f))).coerceIn(1f, maxH)
                         if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
                     }
                 }
                 "zigzag", "wave" -> {
                     label = "Zigzag"
-                    path.moveTo(cx - rx, cy - ry * 0.6f)
-                    path.lineTo(cx + rx * 0.4f, cy - ry * 0.1f)
-                    path.lineTo(cx - rx * 0.4f, cy + ry * 0.3f)
-                    path.lineTo(cx + rx, cy + ry * 0.7f)
+                    path.moveTo((cx - rx).coerceIn(1f, maxW), (cy - ry * 0.6f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.4f).coerceIn(1f, maxW), (cy - ry * 0.1f).coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.4f).coerceIn(1f, maxW), (cy + ry * 0.3f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx).coerceIn(1f, maxW), (cy + ry * 0.7f).coerceIn(1f, maxH))
                 }
                 "checkmark", "check" -> {
                     label = "Checkmark"
-                    path.moveTo(cx - rx * 0.7f, cy)
-                    path.lineTo(cx - rx * 0.15f, cy + ry * 0.55f)
-                    path.lineTo(cx + rx * 0.8f, cy - ry * 0.65f)
+                    path.moveTo((cx - rx * 0.7f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.15f).coerceIn(1f, maxW), (cy + ry * 0.55f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.8f).coerceIn(1f, maxW), (cy - ry * 0.65f).coerceIn(1f, maxH))
                 }
                 else -> {
                     label = "L-Swipe"
-                    path.moveTo(cx - rx * 0.4f, cy - ry * 0.7f)
-                    path.lineTo(cx - rx * 0.4f, cy + ry * 0.6f)
-                    path.lineTo(cx + rx * 0.7f, cy + ry * 0.6f)
+                    path.moveTo((cx - rx * 0.4f).coerceIn(1f, maxW), (cy - ry * 0.7f).coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.4f).coerceIn(1f, maxW), (cy + ry * 0.6f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.7f).coerceIn(1f, maxW), (cy + ry * 0.6f).coerceIn(1f, maxH))
                 }
             }
 

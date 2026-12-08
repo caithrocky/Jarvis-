@@ -349,6 +349,7 @@ object AccessibilityDiagnostics {
         isConnectedFlag = actuallyConnected
         if (actuallyConnected) {
             isConnectingFlag = false
+            clearPersistedMalfunction(appContext)
         }
         val systemBound = if (permEnabled && !actuallyConnected && !isConnectingFlag) {
             isBoundInSystemServiceList(appContext)

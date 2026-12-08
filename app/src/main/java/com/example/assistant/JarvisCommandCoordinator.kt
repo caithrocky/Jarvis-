@@ -207,16 +207,18 @@ class JarvisCommandCoordinator(
                 )
             }
         }
-        runCatching {
-            val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
-            cm?.registerTorchCallback(
-                object : CameraManager.TorchCallback() {
-                    override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
-                        torchEnabledState = enabled
-                    }
-                },
-                android.os.Handler(android.os.Looper.getMainLooper())
-            )
+        scope.launch(Dispatchers.Main.immediate) {
+            runCatching {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                cm?.registerTorchCallback(
+                    object : CameraManager.TorchCallback() {
+                        override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                            torchEnabledState = enabled
+                        }
+                    },
+                    android.os.Handler(android.os.Looper.getMainLooper())
+                )
+            }
         }
         scope.launch(Dispatchers.IO) {
             val greeting = buildFreshGreetingBrief()
@@ -657,7 +659,7 @@ class JarvisCommandCoordinator(
                 "\\b(explain|detailed|detail|step by step|guide|compare|analyze|analysis|write|essay|code|summarize|summary|list all|why)\\b",
                 RegexOption.IGNORE_CASE
             ).containsMatchIn(prompt)
-            val chatMaxTokens = if (!looksLikeTask && !looksLikeDeepRequest) 640 else 2048
+            val chatMaxTokens = if (!looksLikeTask && !looksLikeDeepRequest) 768 else 2048
             var streamSpeechToken = -1
             var streamedSentenceCursor = 0
             var sawBracketInStream = false
@@ -683,15 +685,15 @@ class JarvisCommandCoordinator(
                     maxTokens = chatMaxTokens,
                     compactPrompt = false,
                     fastConversational = !looksLikeTask,
-                    primaryFirstTokenWaitMs = 5_500L,
-                    primaryTotalWaitMs = if (looksLikeTask) 22_000L else 18_000L,
-                    fallbackTotalWaitMs = 9_500L,
-                    onFallbackTriggered = {
+                    primaryFirstTokenWaitMs = 12_000L,
+                    primaryTotalWaitMs = if (looksLikeTask) 26_000L else 22_000L,
+                    fallbackTotalWaitMs = 12_000L,
+                    onFallbackTriggered = { fallbackModelName ->
                         streamSpeechToken = -1
                         streamedSentenceCursor = 0
                         sawBracketInStream = false
                         _streamingReply.value = ""
-                        updateTaskProgress(TaskStage.PLANNING, "Fast AI Fallback", "Switching to fast Nemotron 4B...")
+                        updateTaskProgress(TaskStage.PLANNING, "Smart AI Fallback", "Switching to $fallbackModelName...")
                     },
                     onPartialToken = { partial ->
                         val (visiblePartial, _) = JarvisSystemAssistant.extractAndStripAiActions(partial)
@@ -1991,12 +1993,12 @@ class JarvisCommandCoordinator(
                     history = emptyList(),
                     memories = emptyList(),
                     snapshot = snapshot,
-                    maxTokens = 240,
+                    maxTokens = 260,
                     compactPrompt = true,
                     fastConversational = false,
-                    primaryFirstTokenWaitMs = 4_800L,
-                    primaryTotalWaitMs = 9_500L,
-                    fallbackTotalWaitMs = 7_500L,
+                    primaryFirstTokenWaitMs = 9_500L,
+                    primaryTotalWaitMs = 16_000L,
+                    fallbackTotalWaitMs = 10_000L,
                     onPartialToken = {}
                 )
                 if (nimRes !is JarvisAiResult.Success && canUseLfmOffline) {
@@ -2607,12 +2609,22 @@ class JarvisCommandCoordinator(
         primaryFirstTokenWaitMs: Long,
         primaryTotalWaitMs: Long,
         fallbackTotalWaitMs: Long,
-        onFallbackTriggered: () -> Unit = {},
+        onFallbackTriggered: (String) -> Unit = {},
         onPartialToken: (String) -> Unit
     ): JarvisAiResult {
         val resolvedPrimary = AiModelOption.normalizeModelId(primaryModelId)
-        val fastModelId = "nvidia/nemotron-mini-4b-instruct"
-        if (resolvedPrimary == fastModelId) {
+        val fallbackChain = buildList {
+            if (resolvedPrimary != "nvidia/nemotron-3.5-super-vl-120b-a12b") {
+                add("nvidia/nemotron-3.5-super-vl-120b-a12b" to "Nemotron 3.5 Super 120B")
+            }
+            if (resolvedPrimary != "nvidia/llama-3.3-nemotron-super-49b-v1.5") {
+                add("nvidia/llama-3.3-nemotron-super-49b-v1.5" to "Nemotron Super 49B")
+            }
+            if (resolvedPrimary != "nvidia/nemotron-mini-4b-instruct") {
+                add("nvidia/nemotron-mini-4b-instruct" to "Nemotron Mini 4B")
+            }
+        }
+        if (fallbackChain.isEmpty()) {
             return withTimeoutOrNull(primaryTotalWaitMs) {
                 nimClient.chatWithStreaming(
                     userPrompt = userPrompt,
@@ -2628,7 +2640,7 @@ class JarvisCommandCoordinator(
             } ?: JarvisAiResult.Error("Cloud response timed out, Sir — please try again.")
         }
 
-        val firstTokenArrived = java.util.concurrent.atomic.AtomicBoolean(false)
+        val streamActive = java.util.concurrent.atomic.AtomicBoolean(false)
         val primaryResult: JarvisAiResult = coroutineScope {
             val primaryJob = async {
                 withTimeoutOrNull(primaryTotalWaitMs) {
@@ -2641,8 +2653,9 @@ class JarvisCommandCoordinator(
                         maxTokens = maxTokens,
                         compactPrompt = compactPrompt,
                         fastConversational = fastConversational,
+                        onStreamActivity = { streamActive.set(true) },
                         onPartialToken = { partial ->
-                            if (partial.isNotBlank()) firstTokenArrived.set(true)
+                            if (partial.isNotBlank()) streamActive.set(true)
                             onPartialToken(partial)
                         }
                     )
@@ -2650,12 +2663,12 @@ class JarvisCommandCoordinator(
             }
             val watchdogJob = launch {
                 delay(primaryFirstTokenWaitMs)
-                if (!firstTokenArrived.get() && primaryJob.isActive) {
+                if (!streamActive.get() && primaryJob.isActive) {
                     primaryJob.cancel()
                 }
             }
             val awaited = runCatching { primaryJob.await() }.getOrElse {
-                JarvisAiResult.Error("Primary cloud model stalled before first token.")
+                JarvisAiResult.Error("Primary cloud model stalled before connecting.")
             }
             watchdogJob.cancel()
             awaited
@@ -2669,21 +2682,26 @@ class JarvisCommandCoordinator(
             return primaryResult
         }
 
-        onFallbackTriggered()
-        val fallbackAttempt = withTimeoutOrNull(fallbackTotalWaitMs) {
-            nimClient.chatWithStreaming(
-                userPrompt = userPrompt,
-                modelId = fastModelId,
-                history = history,
-                memories = memories,
-                snapshot = snapshot,
-                maxTokens = minOf(maxTokens, 768),
-                compactPrompt = compactPrompt,
-                fastConversational = fastConversational,
-                onPartialToken = onPartialToken
-            )
+        for ((fallbackModelId, fallbackLabel) in fallbackChain) {
+            onFallbackTriggered(fallbackLabel)
+            val fallbackAttempt = withTimeoutOrNull(fallbackTotalWaitMs) {
+                nimClient.chatWithStreaming(
+                    userPrompt = userPrompt,
+                    modelId = fallbackModelId,
+                    history = history,
+                    memories = memories,
+                    snapshot = snapshot,
+                    maxTokens = maxTokens,
+                    compactPrompt = compactPrompt,
+                    fastConversational = fastConversational,
+                    onPartialToken = onPartialToken
+                )
+            }
+            if (fallbackAttempt is JarvisAiResult.Success) {
+                return fallbackAttempt
+            }
         }
-        return if (fallbackAttempt is JarvisAiResult.Success) fallbackAttempt else primaryResult
+        return primaryResult
     }
 
     private fun looksLikeDeviceTaskRequest(prompt: String): Boolean {

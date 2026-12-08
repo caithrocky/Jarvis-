@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Intent
 import android.os.Bundle
+import android.service.quicksettings.TileService
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -12,6 +13,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.assistant.SessionUiDirective
 import com.example.ui.JarvisApp
+import com.example.ui.JarvisSection
 import com.example.ui.JarvisViewModel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -74,8 +76,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_ASSIST) {
-            viewModel.onAssistTriggered()
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_ASSIST -> viewModel.onAssistTriggered()
+            TileService.ACTION_QS_TILE_PREFERENCES -> viewModel.navigateTo(JarvisSection.SETTINGS)
         }
+        if (intent.getBooleanExtra(EXTRA_REQUEST_MIC_FROM_TILE, false)) {
+            viewModel.triggerMicPermissionFromTile()
+        }
+    }
+
+    companion object {
+        const val EXTRA_REQUEST_MIC_FROM_TILE = "extra_request_mic_from_tile"
     }
 }

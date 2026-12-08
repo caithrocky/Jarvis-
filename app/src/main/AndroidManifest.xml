@@ -129,7 +129,19 @@
                 <action android:name="android.intent.action.ASSIST" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
         </activity>
+
+        <activity
+            android:name=".voice.QuickListenActivationActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <service
             android:name=".voice.JarvisVoiceService"
@@ -146,6 +158,21 @@
 
         <!-- Keep accessibility isolated from the heavy UI/voice process.
              JarvisApplication intentionally skips database, network and model startup in :a11y. -->
+        <service
+            android:name=".voice.JarvisQuickListenTileService"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@drawable/ic_zyrax_tile"
+            android:label="@string/quick_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
         <service
             android:name=".assistant.JarvisAccessibilityService"
             android:process=":a11y"

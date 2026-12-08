@@ -9,4 +9,9 @@
     <string name="accessibility_service_summary">Voice screen reading, taps, gestures &amp; quick settings</string>
     <string name="floating_orb_channel_name">ZYRAX Floating Orb</string>
     <string name="floating_orb_channel_desc">Controls for the translucent floating ZYRAX mini-orb overlay</string>
+    <string name="quick_tile_label">ZYRAX Listen</string>
+    <string name="quick_tile_subtitle_on">Always listening</string>
+    <string name="quick_tile_subtitle_off">Paused • App can stay closed</string>
+    <string name="quick_tile_subtitle_muted">Muted • Tap to resume</string>
+    <string name="quick_tile_subtitle_no_mic">Allow microphone</string>
 </resources>

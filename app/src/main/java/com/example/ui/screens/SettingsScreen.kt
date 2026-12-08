@@ -132,7 +132,8 @@ fun SettingsScreen(
     onDeleteLfmModel: () -> Unit,
     onDownloadVoskModel: () -> Unit,
     onCancelVoskDownload: () -> Unit,
-    onDeleteVoskModel: () -> Unit
+    onDeleteVoskModel: () -> Unit,
+    onAddQuickSettingsTile: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val jc = LocalJarvisColors.current
@@ -216,26 +217,47 @@ fun SettingsScreen(
                     granted = isBatteryUnrestricted && uiState.isScreenHelperEnabled && uiState.hasOverlayPermission,
                     actionLabel = if (isBatteryUnrestricted) "Unrestricted" else "Install",
                     onAction = {
-                        val launched = runCatching {
-                            context.startActivity(
-                                Intent(
-                                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                    Uri.parse("package:${context.packageName}")
+                        if (isBatteryUnrestricted) {
+                            onAddQuickSettingsTile()
+                        } else {
+                            val launched = runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
                                 )
-                            )
-                            true
-                        }.getOrDefault(false)
-                        if (!launched) {
-                            runCatching {
-                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                true
+                            }.getOrDefault(false)
+                            if (!launched) {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                }
                             }
                         }
                     },
                     testTag = "install_device_plugin_btn"
                 )
+                PermissionHealthRow(
+                    label = "System Quick Tile (ZYRAX Listen)",
+                    granted = settings.wakeWordEnabled && hasMicPermission && !uiState.isMicMuted,
+                    actionLabel = "Add Tile",
+                    onAction = onAddQuickSettingsTile,
+                    statusText = if (settings.wakeWordEnabled && hasMicPermission && !uiState.isMicMuted) {
+                        "Listening • Toggle from swipe-down Quick Settings even when ZYRAX is closed"
+                    } else {
+                        "Add \"ZYRAX Listen\" to Quick Settings for 1-tap background listening"
+                    },
+                    statusColor = if (settings.wakeWordEnabled && hasMicPermission && !uiState.isMicMuted) {
+                        ProfitEmerald
+                    } else {
+                        ArcCyan
+                    },
+                    testTag = "add_quick_tile_btn"
+                )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Built-In Plugin & Boot Auto-Recovery: Keeps \"Hey ZYRAX\" and Mini Orb auto-launch active even when ZYRAX is closed from Recents or after a reboot.",
+                    text = "Built-In Plugin & Quick Settings Tile: Keeps \"Hey ZYRAX\" and calling ZYRAX by name active even when the app is off or after a reboot.",
                     style = MaterialTheme.typography.bodySmall,
                     color = jc.mutedSlate
                 )

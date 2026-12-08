@@ -43,12 +43,14 @@ class JarvisVoiceService : Service() {
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_STOP) {
+            isServiceRunning = false
             releaseSleepWakeLock()
             serviceScope.launch {
                 runCatching { app.preferencesRepository.setWakeWordEnabled(false) }
             }
             runCatching { app.voiceEngine.stopAllListening() }
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            JarvisQuickListenTileService.syncTileState(this)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -80,14 +82,18 @@ class JarvisVoiceService : Service() {
         }.getOrDefault(false)
 
         if (!foregroundStarted) {
+            isServiceRunning = false
             releaseSleepWakeLock()
+            JarvisQuickListenTileService.syncTileState(this)
             stopSelf()
             return START_NOT_STICKY
         }
 
+        isServiceRunning = true
         app.commandCoordinator.attachVoiceEngineCallbacks()
         app.voiceEngine.startAlwaysOnWakeWordLoop()
         syncSleepWakeLock(app)
+        JarvisQuickListenTileService.syncTileState(this)
 
         // Keep CPU audio loop alive while sleep-listening unless explicitly muted
         serviceScope.launch {
@@ -168,8 +174,10 @@ class JarvisVoiceService : Service() {
     }
 
     override fun onDestroy() {
+        isServiceRunning = false
         releaseSleepWakeLock()
         serviceScope.cancel()
+        JarvisQuickListenTileService.syncTileState(this)
         super.onDestroy()
     }
 
@@ -179,7 +187,11 @@ class JarvisVoiceService : Service() {
         const val ACTION_START = "com.example.voice.ACTION_START"
         const val ACTION_STOP = "com.example.voice.ACTION_STOP"
 
-        private fun isProcessForegroundEligible(): Boolean {
+        @Volatile
+        var isServiceRunning: Boolean = false
+            private set
+
+        fun isProcessForegroundEligible(): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
             val info = android.app.ActivityManager.RunningAppProcessInfo()
             return runCatching {
@@ -188,8 +200,8 @@ class JarvisVoiceService : Service() {
             }.getOrDefault(false)
         }
 
-        fun start(context: Context) {
-            if (!isProcessForegroundEligible()) {
+        fun start(context: Context, allowFromResumedActivity: Boolean = false) {
+            if (!allowFromResumedActivity && !isProcessForegroundEligible()) {
                 AccessibilityDiagnostics.recordNonFatalError(
                     "JarvisVoiceService.start",
                     IllegalStateException("Skipped background FGS launch on API ${Build.VERSION.SDK_INT}"),
@@ -218,10 +230,18 @@ class JarvisVoiceService : Service() {
         }
 
         fun stop(context: Context) {
+            isServiceRunning = false
             val intent = Intent(context, JarvisVoiceService::class.java).apply {
                 action = ACTION_STOP
             }
-            runCatching { context.startService(intent) }
+            val stopSent = runCatching {
+                context.startService(intent)
+                true
+            }.getOrDefault(false)
+            if (!stopSent) {
+                runCatching { context.stopService(Intent(context, JarvisVoiceService::class.java)) }
+            }
+            JarvisQuickListenTileService.syncTileState(context)
         }
     }
 }

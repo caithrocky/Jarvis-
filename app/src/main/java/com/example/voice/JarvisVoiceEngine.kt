@@ -144,6 +144,8 @@ class JarvisVoiceEngine(
 
     private var alwaysOnEnabled = false
     private var continuousSession = false
+    @Volatile
+    private var followUpExpiresAtMs = 0L
     private var useNeuralNimTts = true
     @Volatile
     private var allowRoboticLocalFallback = false
@@ -274,6 +276,7 @@ class JarvisVoiceEngine(
                 startAlwaysOnWakeWordLoop()
             }
         }
+        JarvisQuickListenTileService.syncTileState(context)
     }
 
     fun toggleMute(): Boolean {
@@ -373,6 +376,7 @@ class JarvisVoiceEngine(
             (standbyMonitorJob?.isActive == true || isRecognizerListening)
         alwaysOnEnabled = true
         continuousSession = false
+        followUpExpiresAtMs = 0L
         sessionChimePlayed = false
         _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
         _statusDetail.value = if (shouldUseVoskOfflineStt()) {
@@ -385,6 +389,7 @@ class JarvisVoiceEngine(
             mainHandler.post { ensureSpeechRecognizer() }
             startContinuousStandbyMonitor()
         }
+        JarvisQuickListenTileService.syncTileState(context)
     }
 
     fun startSingleCommandCapture(keepConversationLoop: Boolean = true, playChime: Boolean = false) {
@@ -400,6 +405,7 @@ class JarvisVoiceEngine(
         interruptSpeech()
         stopContinuousStandbyMonitor()
         continuousSession = keepConversationLoop
+        followUpExpiresAtMs = if (keepConversationLoop) System.currentTimeMillis() + 20_000L else 0L
         followUpDirectTryActive = false
         _phase.value = VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE
         lastActiveCommandEnteredAtMs = System.currentTimeMillis()
@@ -417,6 +423,7 @@ class JarvisVoiceEngine(
         if (alwaysOnEnabled) {
             _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
             continuousSession = expectFollowUp
+            followUpExpiresAtMs = if (expectFollowUp) System.currentTimeMillis() + 20_000L else 0L
             _statusDetail.value = if (expectFollowUp) {
                 "Listening for follow-up, Sir..."
             } else {
@@ -607,6 +614,7 @@ class JarvisVoiceEngine(
     fun stopAllListening() {
         alwaysOnEnabled = false
         continuousSession = false
+        followUpExpiresAtMs = 0L
         followUpDirectTryActive = false
         watchdogJob?.cancel()
         watchdogJob = null
@@ -625,6 +633,7 @@ class JarvisVoiceEngine(
             runCatching { speechRecognizer?.destroy() }
             speechRecognizer = null
         }
+        JarvisQuickListenTileService.syncTileState(context)
     }
 
     private fun closeAndCancelStreamingChannel() {
@@ -1207,6 +1216,7 @@ class JarvisVoiceEngine(
             } else if (alwaysOnEnabled) {
                 // Always stay inside silent AudioRecord standby with zero mic chime
                 continuousSession = followUpListen
+                followUpExpiresAtMs = if (followUpListen) System.currentTimeMillis() + 20_000L else 0L
                 _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
                 _statusDetail.value = if (followUpListen) {
                     "Listening for follow-up, Sir..."
@@ -1216,6 +1226,7 @@ class JarvisVoiceEngine(
                 startContinuousStandbyMonitor()
             } else {
                 continuousSession = false
+                followUpExpiresAtMs = 0L
                 _phase.value = VoicePipelinePhase.STOPPED
                 _statusDetail.value = "Voice standby"
             }
@@ -1623,14 +1634,15 @@ class JarvisVoiceEngine(
                                 voskSawSpeech = false
                                 _partialTranscript.value = ""
                                 voskOfflineStt.resetSession()
+                                val activeFollowUp = continuousSession && nowMs <= followUpExpiresAtMs
                                 val eval = ContextualWakeDetector.evaluate(
                                     finalUtterance,
-                                    inActiveConversation = _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE || userFacingActive || continuousSession
+                                    inActiveConversation = _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE || userFacingActive || activeFollowUp
                                 )
                                 val shouldExitStandbyLoop = eval.intent == WakeIntent.DIRECT_WAKE ||
                                     _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE ||
                                     userFacingActive ||
-                                    continuousSession
+                                    activeFollowUp
                                 val captured = finalUtterance
                                 mainHandler.post { handleRecognizedText(captured, isFinal = true) }
                                 if (shouldExitStandbyLoop) {
@@ -2055,10 +2067,16 @@ class JarvisVoiceEngine(
                     }
                 }
                 WakeIntent.NONE -> {
-                    if (userFacingActive || continuousSession) {
+                    val activeFollowUp = continuousSession && System.currentTimeMillis() <= followUpExpiresAtMs
+                    if (!activeFollowUp) {
+                        continuousSession = false
+                        followUpExpiresAtMs = 0L
+                    }
+                    if (userFacingActive || activeFollowUp) {
                         _phase.value = VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE
                         lastActiveCommandEnteredAtMs = System.currentTimeMillis()
                         continuousSession = true
+                        followUpExpiresAtMs = System.currentTimeMillis() + 20_000L
                         _statusDetail.value = "On it, Sir..."
                         onCommandCaptured?.invoke(text)
                     } else if (alwaysOnEnabled) {
@@ -2127,6 +2145,17 @@ class JarvisVoiceEngine(
                 if (_phase.value == VoicePipelinePhase.SPEAKING_RESPONSE) continue
 
                 val now = System.currentTimeMillis()
+                if (continuousSession && followUpExpiresAtMs > 0L && now > followUpExpiresAtMs) {
+                    continuousSession = false
+                    followUpExpiresAtMs = 0L
+                    if (_phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY) {
+                        _statusDetail.value = if (shouldUseVoskOfflineStt()) {
+                            "Offline Voice (Vosk) • Listening for \"Hey ZYRAX\""
+                        } else {
+                            "Always listening for \"Hey ZYRAX\""
+                        }
+                    }
+                }
                 val stalledRecognizer = isRecognizerListening &&
                     (now - lastRecognizerActivityMs > 25_000L)
                 val stuckActivePhase = _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE &&

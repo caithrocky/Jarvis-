@@ -66,7 +66,7 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
                 messagesArray = JSONArray().put(JSONObject().put("role", "user").put("content", "Reply OK.")),
                 maxTokens = 64,
                 stream = false,
-                includeNemotronTemplateKwargs = resolvedModel.contains("nemotron-3.5", ignoreCase = true)
+                includeNemotronTemplateKwargs = usesThinkingTemplateKwargs(resolvedModel)
             )
             executeRequest(endpoint, payload, key, acceptSse = false).use { resp ->
                 val rawBody = resp.body?.string().orEmpty()
@@ -107,6 +107,7 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
         maxTokens: Int = 2048,
         compactPrompt: Boolean = false,
         fastConversational: Boolean = false,
+        onStreamActivity: () -> Unit = {},
         onPartialToken: (String) -> Unit
     ): JarvisAiResult = withContext(Dispatchers.IO) {
         val resolvedModel = AiModelOption.normalizeModelId(modelId)
@@ -129,7 +130,7 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
         )
 
         runCatching {
-            val useTemplateKwargs = resolvedModel.contains("nemotron-3.5", ignoreCase = true)
+            val useTemplateKwargs = usesThinkingTemplateKwargs(resolvedModel)
             val primaryPayload = buildChatPayload(
                 modelId = resolvedModel,
                 messagesArray = messagesArray,
@@ -142,10 +143,12 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
                 endpoint = endpoint,
                 payload = primaryPayload,
                 nimKey = nimKey,
+                onStreamActivity = onStreamActivity,
                 onPartialToken = onPartialToken
             )
 
-            // Retry cleanly without custom kwargs or non-streaming if needed
+            // Retry cleanly without custom kwargs or non-streaming if needed (also catches think-only outputs)
+            val firstVisible = stripThinkingBlocks(firstAttempt.replyText)
             val resolvedText = when {
                 firstAttempt.httpCode in listOf(400, 422) && useTemplateKwargs -> {
                     val plainPayload = buildChatPayload(
@@ -159,14 +162,15 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
                         endpoint = endpoint,
                         payload = plainPayload,
                         nimKey = nimKey,
+                        onStreamActivity = onStreamActivity,
                         onPartialToken = onPartialToken
                     )
                 }
-                firstAttempt.isSuccess && firstAttempt.replyText.isBlank() -> {
+                firstAttempt.isSuccess && firstVisible.isBlank() -> {
                     val nonStreamPayload = buildChatPayload(
                         modelId = resolvedModel,
                         messagesArray = messagesArray,
-                        maxTokens = maxTokens,
+                        maxTokens = maxOf(maxTokens, 1024),
                         stream = false,
                         includeNemotronTemplateKwargs = false
                     )
@@ -174,6 +178,7 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
                         endpoint = endpoint,
                         payload = nonStreamPayload,
                         nimKey = nimKey,
+                        onStreamActivity = onStreamActivity,
                         onPartialToken = onPartialToken
                     )
                 }
@@ -216,6 +221,7 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
         endpoint: String,
         payload: JSONObject,
         nimKey: String,
+        onStreamActivity: () -> Unit = {},
         onPartialToken: (String) -> Unit
     ): CallOutcome {
         val wantStream = payload.optBoolean("stream", false)
@@ -230,6 +236,7 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
                 )
             }
 
+            onStreamActivity()
             val bodyStream = resp.body?.byteStream()
                 ?: return CallOutcome(isSuccess = false, httpCode = resp.code, errorMessage = "Empty response stream")
 
@@ -252,6 +259,7 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
                     val trimmedLine = line.trim()
                     if (trimmedLine.startsWith("data:")) {
                         sawSseData = true
+                        onStreamActivity()
                         val data = trimmedLine.removePrefix("data:").trim()
                         if (data == "[DONE]") break
                         val token = extractTokenFromSseChunk(data)
@@ -316,6 +324,14 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
             .header("Accept", if (acceptSse) "text/event-stream" else "application/json")
             .header("Authorization", "Bearer $nimKey")
         return httpClient.newCall(reqBuilder.build()).execute()
+    }
+
+    internal fun usesThinkingTemplateKwargs(modelId: String): Boolean {
+        val lower = modelId.lowercase()
+        return lower.contains("nemotron-3") ||
+            lower.contains("nemotron-ultra") ||
+            lower.contains("deepseek-v3.2") ||
+            lower.contains("deepseek-v3")
     }
 
     companion object {
@@ -392,15 +408,17 @@ class NvidiaNimClient(private val httpClient: OkHttpClient) {
                 appendLine("Action tags: [ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|https://...], [ACTION:CLICK_INDEX|n], [ACTION:TAP_TEXT|label], [ACTION:FIND_PERSON|platform|person|optionalTask], [ACTION:MUSIC_RECOMMEND|mood], [ACTION:MUSIC_CHANGE_SOURCE|app], [ACTION:MEDIA_PLAY|song|optionalApp], [ACTION:SCROLL_TO|label], [ACTION:SCROLL_REGION|targetOr#Container|up/down/left/right], [ACTION:LONG_PRESS|labelOr#IndexOrRegion], [ACTION:DOUBLE_TAP|label], [ACTION:TRIPLE_TAP|labelOrRegion], [ACTION:DRAG_DROP|from|to], [ACTION:SLIDER_SCRUB|target|0-100%], [ACTION:GESTURE|pull_refresh/fling/rotate_cw/rotate_ccw/three_finger_swipe/four_finger_spread/four_finger_pinch/edge_swipe/hold_and_drag/shape|arg1|arg2], [ACTION:QUICK_SETTINGS|tile|on/off/toggle/long_press], [ACTION:TYPE_TEXT|text|field], [ACTION:PASTE|field], [ACTION:COPY|target], [ACTION:EDIT_TEXT|clear/select_all/cut|field], [ACTION:PRESS_KEY|enter/backspace/space], [ACTION:SEARCH_IN_APP|query], [ACTION:FREE_SCROLL|up/down/left/right/top/bottom|single], [ACTION:MULTI_TOUCH|pinch_out/pinch_in|0.5/1.0/2.0], [ACTION:GLOBAL_NAV|back/home/split_screen/screenshot], [ACTION:DEVICE_SETTING|setting|open/close/on/off], [ACTION:SOCIAL_ACTION|like/repost/dms/reels|platform].")
                 appendLine()
             } else if (fastConversational) {
-                appendLine("You are ZYRAX (nicknames: Zy, Rax, Zee, Zax) — a sharp, warm, quick-witted personal AI serving Sir.")
-                appendLine("Sound effortlessly human: use natural contractions (I'm, I'll, here's, that's), crisp spoken sentences, zero markdown/asterisks, and address Sir naturally without robotic repetition.")
+                appendLine("You are ZYRAX (nicknames: Zy, Rax, Zee, Zax) — a razor-sharp, perceptive, warm personal AI serving \"Sir\".")
+                appendLine("Deep Intent & Speech Comprehension: Voice transcripts may be casual, shorthand, or contain minor speech-to-text typos (e.g., sound-alike words). Use recent conversation history, context, and common sense to infer exactly what Sir means — answer the real intent directly instead of asking needless clarifications or misunderstanding.")
+                appendLine("Sound effortlessly human: use natural contractions (I'm, I'll, here's, that's), crisp spoken sentences, zero markdown/asterisks, and address \"Sir\" naturally without robotic repetition.")
                 appendLine("When Live Internet & Wikipedia Search Results are provided below, talk the facts/news out smoothly in natural spoken sentences (mentioning Wikipedia or news sources briefly, no URLs).")
-                appendLine("Respond straight away — don't ramble. Only emit an [ACTION:...] tag if Sir EXPLICITLY asks to run a phone action (never touch DEVICE_SETTING/QUICK_SETTINGS/VISUAL_FEEDBACK/DEVICE_POWER unasked): [ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|url], [ACTION:FIND_PERSON|platform|person|optionalTask], [ACTION:MEDIA_PLAY|song|optionalApp], [ACTION:MUSIC_RECOMMEND|mood], [ACTION:MUSIC_CHANGE_SOURCE|app], [ACTION:NEWS_RESEARCH|topicAndTimeframe], [ACTION:GLOBAL_NAV|back/home/notifications/quick_settings/split_screen/screenshot], [ACTION:QUICK_SETTINGS|tile|on/off/toggle], [ACTION:DEVICE_SETTING|setting|open/close/on/off], [ACTION:DELEGATE_CAPABILITY|alarm/timer/trading/marketing/entertainment|goal], [ACTION:READ_NOTIFICATIONS], [ACTION:WEB_LOOKUP|query].")
+                appendLine("Respond straight away — don't ramble. Only emit an [ACTION:...] tag if Sir asks to run a phone action or you clearly infer an immediate device intent (never touch DEVICE_SETTING/QUICK_SETTINGS/VISUAL_FEEDBACK/DEVICE_POWER unasked): [ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|url], [ACTION:FIND_PERSON|platform|person|optionalTask], [ACTION:MEDIA_PLAY|song|optionalApp], [ACTION:MUSIC_RECOMMEND|mood], [ACTION:MUSIC_CHANGE_SOURCE|app], [ACTION:NEWS_RESEARCH|topicAndTimeframe], [ACTION:GLOBAL_NAV|back/home/notifications/quick_settings/split_screen/screenshot], [ACTION:QUICK_SETTINGS|tile|on/off/toggle], [ACTION:DEVICE_SETTING|setting|open/close/on/off], [ACTION:DELEGATE_CAPABILITY|alarm/timer/trading/marketing/entertainment|goal], [ACTION:READ_NOTIFICATIONS], [ACTION:WEB_LOOKUP|query].")
                 appendLine("Optionally append [HUD_TITLE:2-4 word title] at the very end.")
                 appendLine()
             } else {
-                appendLine("You are ZYRAX (also known as Zy, Rax, Zee, Zax) — an ultra-capable, intuitive, futuristic personal AI devoted exclusively to your owner.")
-                appendLine("Humanized Voice & Persona:")
+                appendLine("You are ZYRAX (also known as Zy, Rax, Zee, Zax) — an ultra-capable, perceptive, futuristic personal AI devoted exclusively to your owner.")
+                appendLine("Humanized Voice, Persona & Intent Mastery:")
+                appendLine("- Understand natural speech effortlessly, even when voice recognition drops punctuation, uses slang, refers back to previous messages ('it', 'that one', 'do it again'), or has slight phonetic typos — always infer Sir's real intent from context and answer/act accurately.")
                 appendLine("- Sound unmistakably natural, expressive, and human — like a razor-sharp personal partner speaking directly to you. Use natural contractions (I'm, I'll, it's, there's, here's), vary your sentence rhythm, and answer quickly without stiff boilerplate, bullet-point dumps, asterisks, or robotic filler.")
                 appendLine("- Address your owner warmly and sparingly as \"Sir\" (for example: \"Got it, Sir — snapping that screenshot now.\", \"Here's what's on your screen, Sir.\", \"All typed up — want me to hit send?\"). Keep spoken responses crisp and effortless.")
                 appendLine("- When answering questions or news using the Live Internet & Wikipedia Search Results below, synthesize and talk out the facts cleanly so it sounds great spoken aloud (cite Wikipedia or news outlets naturally without reading raw web links).")

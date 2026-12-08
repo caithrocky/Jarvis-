@@ -26,24 +26,32 @@ class NvidiaNimClientTest {
     private val ttsClient = NvidiaMagpieTtsClient(OkHttpClient())
 
     @Test
-    fun `default and unprefixed nemotron 3_5 model IDs normalize cleanly`() {
-        assertEquals("nvidia/nemotron-3.5-super-vl-120b-a12b", AiModelOption.catalog.first().id)
+    fun `smartest nemotron 3 ultra 550b is default and model IDs normalize cleanly`() {
+        assertEquals("nvidia/nemotron-3-ultra-550b-a55b", AiModelOption.DEFAULT_MODEL_ID)
+        assertEquals("nvidia/nemotron-3-ultra-550b-a55b", AiModelOption.catalog.first().id)
+        assertTrue(AiModelOption.catalog.any { it.id == "deepseek-ai/deepseek-v3.2" })
+        assertEquals(
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            AiModelOption.normalizeModelId("nemotron-3-ultra-550b-a55b")
+        )
         assertEquals(
             "nvidia/nemotron-3.5-super-vl-120b-a12b",
             AiModelOption.normalizeModelId("nemotron-3.5-super-vl-120b-a12b")
         )
         assertEquals(
-            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3-ultra-550b-a55b",
             AiModelOption.normalizeModelId("nvidia/llama-3.1-nemotron-70b-instruct")
         )
         assertEquals(
-            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3-ultra-550b-a55b",
             AiModelOption.normalizeModelId(null)
         )
         assertEquals(
-            "nvidia/nemotron-mini-4b-instruct",
-            AiModelOption.normalizeModelId("nvidia/nemotron-mini-4b-instruct")
+            "nvidia/llama-3.3-nemotron-super-49b-v1.5",
+            AiModelOption.normalizeModelId("nvidia/llama-3.3-nemotron-super-49b-v1")
         )
+        assertTrue(client.usesThinkingTemplateKwargs("nvidia/nemotron-3-ultra-550b-a55b"))
+        assertTrue(client.usesThinkingTemplateKwargs("deepseek-ai/deepseek-v3.2"))
     }
 
     @Test

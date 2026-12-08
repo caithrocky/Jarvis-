@@ -54,11 +54,17 @@ class BootRecoveryReceiver : BroadcastReceiver() {
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
 
-                // Android 12+ (API 31+) restricts starting foreground services from background receivers/BOOT_COMPLETED
-                if (wakeEnabled && hasMic && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                    runCatching { JarvisVoiceService.start(context.applicationContext) }
-                        .onFailure { AccessibilityDiagnostics.recordNonFatalError("BootRecovery.startVoice", it, context.applicationContext, affectsAccessibilityHealth = false) }
+                // Android 12+ (API 31+) restricts starting microphone FGS from background receivers/BOOT_COMPLETED.
+                // Post a one-tap activation notification and sync Quick Tile so user can activate with a single tap.
+                if (wakeEnabled && hasMic) {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                        runCatching { JarvisVoiceService.start(context.applicationContext) }
+                            .onFailure { AccessibilityDiagnostics.recordNonFatalError("BootRecovery.startVoice", it, context.applicationContext, affectsAccessibilityHealth = false) }
+                    } else {
+                        runCatching { JarvisNotificationHelper.postResumeListenerNotification(context.applicationContext) }
+                    }
                 }
+                JarvisQuickListenTileService.syncTileState(context.applicationContext)
             } finally {
                 pendingResult.finish()
             }

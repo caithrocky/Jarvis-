@@ -15,10 +15,12 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -75,6 +77,8 @@ class JarvisFloatingOrbService : Service() {
 
     private var isExpanded = false
 
+    private var overlayContext: Context? = null
+
     override fun onCreate() {
         super.onCreate()
         activeServiceRef = java.lang.ref.WeakReference(this)
@@ -127,6 +131,7 @@ class JarvisFloatingOrbService : Service() {
                 .onFailure { runCatching { windowManager?.removeView(view) } }
         }
         rootContainer = null
+        overlayContext = null
         super.onDestroy()
     }
 
@@ -140,7 +145,6 @@ class JarvisFloatingOrbService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun createOverlayViews(): Boolean {
-        val wm = windowManager ?: return false
         val app = application as? JarvisApplication ?: return false
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -148,6 +152,22 @@ class JarvisFloatingOrbService : Service() {
             @Suppress("DEPRECATION")
             WindowManager.LayoutParams.TYPE_PHONE
         }
+
+        val uiCtx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                val defaultDisplay = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+                val displayCtx = if (defaultDisplay != null) createDisplayContext(defaultDisplay) else this
+                displayCtx.createWindowContext(overlayType, null)
+            }.getOrDefault(this)
+        } else {
+            this
+        }
+        overlayContext = uiCtx
+        val wm = (uiCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+            ?: windowManager
+            ?: return false
+        windowManager = wm
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -162,14 +182,14 @@ class JarvisFloatingOrbService : Service() {
         }
         layoutParams = params
 
-        val container = LinearLayout(this).apply {
+        val container = LinearLayout(uiCtx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.START
         }
 
         val orbW = dp(68)
         val orbH = dp(76)
-        val orb = DimensionalCompanionOrbView(this).apply {
+        val orb = DimensionalCompanionOrbView(uiCtx).apply {
             layoutParams = LinearLayout.LayoutParams(orbW, orbH)
             alpha = 0.98f
             contentDescription = "ZYRAX Floating Companion Orb"

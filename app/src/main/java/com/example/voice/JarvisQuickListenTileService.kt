@@ -1,0 +1,225 @@
+package com.example.voice
+
+import android.app.PendingIntent
+import android.app.StatusBarManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
+import androidx.annotation.RequiresApi
+import com.example.JarvisApplication
+import com.example.R
+import com.example.assistant.AccessibilityDiagnostics
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+/**
+ * System Quick Settings Tile (`ZYRAX Listen`) installed alongside the Built-In Device Plugin.
+ * Allows enabling or pausing always-on wake-word detection ("Hey ZYRAX" / "ZYRAX") directly from
+ * Android's swipe-down Quick Settings shade even when the ZYRAX app is closed.
+ */
+@RequiresApi(Build.VERSION_CODES.N)
+class JarvisQuickListenTileService : TileService() {
+
+    private val tileScope = CoroutineScope(
+        SupervisorJob() +
+            Dispatchers.Main.immediate +
+            AccessibilityDiagnostics.coroutineExceptionHandler("JarvisQuickListenTileService", affectsAccessibilityHealth = false)
+    )
+
+    override fun onTileAdded() {
+        super.onTileAdded()
+        refreshTileFromState()
+    }
+
+    override fun onStartListening() {
+        super.onStartListening()
+        refreshTileFromState()
+    }
+
+    override fun onClick() {
+        super.onClick()
+        val app = application as? JarvisApplication ?: return
+        tileScope.launch {
+            val prefsEnabled = runCatching {
+                app.preferencesRepository.settingsFlow.first().wakeWordEnabled
+            }.getOrDefault(false)
+            val hasMic = app.voiceEngine.hasMicPermission()
+            val isListeningLive = JarvisVoiceService.isServiceRunning ||
+                app.voiceEngine.phase.value != VoicePipelinePhase.STOPPED
+            val isActiveNow = prefsEnabled && hasMic && !app.voiceEngine.isMuted.value && isListeningLive
+
+            if (isActiveNow) {
+                runCatching { app.preferencesRepository.setWakeWordEnabled(false) }
+                app.voiceEngine.stopAllListening()
+                JarvisVoiceService.stop(this@JarvisQuickListenTileService)
+                applyTileVisual(
+                    state = Tile.STATE_INACTIVE,
+                    subtitle = getString(R.string.quick_tile_subtitle_off)
+                )
+            } else {
+                val activateAction = Runnable {
+                    tileScope.launch {
+                        if (!hasMic) {
+                            launchTrampolineAndCollapse(needsMicPermission = true)
+                            return@launch
+                        }
+                        runCatching { app.preferencesRepository.setWakeWordEnabled(true) }
+                        if (app.voiceEngine.isMuted.value) {
+                            app.voiceEngine.setMuted(false)
+                        }
+                        if (JarvisVoiceService.isProcessForegroundEligible() &&
+                            Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                        ) {
+                            JarvisVoiceService.start(this@JarvisQuickListenTileService)
+                            applyTileVisual(
+                                state = Tile.STATE_ACTIVE,
+                                subtitle = getString(R.string.quick_tile_subtitle_on)
+                            )
+                        } else {
+                            applyTileVisual(
+                                state = Tile.STATE_ACTIVE,
+                                subtitle = getString(R.string.quick_tile_subtitle_on)
+                            )
+                            launchTrampolineAndCollapse(needsMicPermission = false)
+                        }
+                    }
+                }
+                if (isLocked) {
+                    runCatching { unlockAndRun(activateAction) }
+                        .onFailure { activateAction.run() }
+                } else {
+                    activateAction.run()
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        tileScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun refreshTileFromState() {
+        val app = application as? JarvisApplication ?: return
+        tileScope.launch {
+            val prefsEnabled = runCatching {
+                app.preferencesRepository.settingsFlow.first().wakeWordEnabled
+            }.getOrDefault(false)
+            val hasMic = app.voiceEngine.hasMicPermission()
+            val isMuted = app.voiceEngine.isMuted.value
+            val isListeningLive = JarvisVoiceService.isServiceRunning ||
+                app.voiceEngine.phase.value != VoicePipelinePhase.STOPPED
+
+            val (targetState, subtitle) = when {
+                !hasMic -> Tile.STATE_INACTIVE to getString(R.string.quick_tile_subtitle_no_mic)
+                isMuted -> Tile.STATE_INACTIVE to getString(R.string.quick_tile_subtitle_muted)
+                prefsEnabled && isListeningLive -> Tile.STATE_ACTIVE to getString(R.string.quick_tile_subtitle_on)
+                prefsEnabled -> Tile.STATE_ACTIVE to getString(R.string.quick_tile_subtitle_on)
+                else -> Tile.STATE_INACTIVE to getString(R.string.quick_tile_subtitle_off)
+            }
+            applyTileVisual(targetState, subtitle)
+        }
+    }
+
+    private fun applyTileVisual(state: Int, subtitle: String) {
+        val tile = qsTile ?: return
+        tile.label = getString(R.string.quick_tile_label)
+        tile.icon = Icon.createWithResource(this, R.drawable.ic_zyrax_tile)
+        tile.state = state
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = subtitle
+        }
+        runCatching { tile.updateTile() }
+    }
+
+    private fun launchTrampolineAndCollapse(needsMicPermission: Boolean) {
+        val intent = Intent(this, QuickListenActivationActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            putExtra(QuickListenActivationActivity.EXTRA_NEEDS_MIC, needsMicPermission)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    9411,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                startActivityAndCollapse(pi)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(intent)
+            }
+        }.onFailure { err ->
+            AccessibilityDiagnostics.recordNonFatalError(
+                "QuickTile.startActivityAndCollapse",
+                err,
+                this,
+                affectsAccessibilityHealth = false
+            )
+            runCatching { startActivity(intent) }
+        }
+    }
+
+    companion object {
+        fun syncTileState(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+            val appCtx = context.applicationContext ?: context
+            runCatching {
+                requestListeningState(
+                    appCtx,
+                    ComponentName(appCtx, JarvisQuickListenTileService::class.java)
+                )
+            }
+        }
+
+        fun requestAddTileToSystem(
+            context: Context,
+            onOutcome: (String) -> Unit
+        ) {
+            val appCtx = context.applicationContext ?: context
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val sbm = context.getSystemService(StatusBarManager::class.java)
+                if (sbm == null) {
+                    onOutcome("Quick Settings manager unavailable — edit Quick Settings manually to add \"ZYRAX Listen\".")
+                    return
+                }
+                val component = ComponentName(appCtx, JarvisQuickListenTileService::class.java)
+                val label = appCtx.getString(R.string.quick_tile_label)
+                val icon = Icon.createWithResource(appCtx, R.drawable.ic_zyrax_tile)
+                runCatching {
+                    sbm.requestAddTileService(
+                        component,
+                        label,
+                        icon,
+                        context.mainExecutor
+                    ) { resultCode ->
+                        val msg = when (resultCode) {
+                            StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                                "ZYRAX Listen added to your Quick Settings! Toggle it anytime even when ZYRAX is closed."
+                            StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                                "ZYRAX Listen Quick Tile is already in your Quick Settings panel, Sir."
+                            StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED ->
+                                "Tile not added — you can add \"ZYRAX Listen\" anytime via Quick Settings Edit."
+                            else ->
+                                "Quick Settings tile request finished (code $resultCode)."
+                        }
+                        onOutcome(msg)
+                    }
+                }.onFailure {
+                    onOutcome("Swipe down twice -> Edit Quick Settings -> drag \"ZYRAX Listen\" into active tiles.")
+                }
+            } else {
+                onOutcome("Swipe down twice from the top of your screen, tap Edit, and drag \"ZYRAX Listen\" into Quick Settings.")
+            }
+        }
+    }
+}

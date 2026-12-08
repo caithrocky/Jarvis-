@@ -3,6 +3,8 @@ package com.example
 import com.example.analysis.RiskValidationResult
 import com.example.analysis.TechnicalAnalysisEngine
 import com.example.analysis.TradingRiskEngine
+import com.example.assistant.AccessibilityDiagnostics
+import com.example.assistant.AccessibilityHealthState
 import com.example.assistant.JarvisCommandCoordinator
 import com.example.assistant.JarvisSystemAssistant
 import com.example.assistant.MusicAppChoice
@@ -13,14 +15,18 @@ import com.example.assistant.SearchFeedbackCatalog
 import com.example.assistant.SystemIntentKind
 import com.example.data.remote.NewsAndResearchEngine
 import com.example.data.remote.NvidiaMagpieTtsClient
+import com.example.data.remote.NvidiaNimClient
 import com.example.data.remote.WebKnowledgeClient
 import com.example.data.remote.WebSearchSnippet
+import com.example.domain.model.AiModelOption
 import com.example.domain.model.OhlcCandle
 import com.example.domain.model.RiskLimits
 import com.example.domain.model.TradingOperatingMode
 import com.example.domain.model.formatModeSummary
 import com.example.security.SecretsConfig
+import com.example.voice.ContextualWakeDetector
 import com.example.voice.JarvisVoiceEngine
+import com.example.voice.WakeIntent
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1377,5 +1383,83 @@ class JarvisEngineUnitTest {
         assertEquals(SystemIntentKind.MEDIA_PLAY_SEARCH, specificPlay?.kind)
         assertEquals("Blinding Lights", specificPlay?.primaryArg)
         assertEquals("YouTube Music", specificPlay?.secondaryArg)
+    }
+
+    @Test
+    fun `accessibility diagnostics recovers cleanly once malfunction flag is cleared and trailing name calls wake assistant`() {
+        assertEquals(
+            AccessibilityHealthState.CONNECTED,
+            AccessibilityDiagnostics.resolveHealthState(
+                permissionEnabledInSettings = true,
+                isConnecting = false,
+                isServiceConnected = true,
+                hasOperationalProof = false,
+                malfunctionRecorded = false
+            )
+        )
+        assertEquals(
+            AccessibilityHealthState.OPERATIONAL,
+            AccessibilityDiagnostics.resolveHealthState(
+                permissionEnabledInSettings = true,
+                isConnecting = false,
+                isServiceConnected = true,
+                hasOperationalProof = true,
+                malfunctionRecorded = false
+            )
+        )
+        assertEquals(
+            AccessibilityHealthState.MALFUNCTION_DETECTED,
+            AccessibilityDiagnostics.resolveHealthState(
+                permissionEnabledInSettings = true,
+                isConnecting = false,
+                isServiceConnected = false,
+                hasOperationalProof = false,
+                malfunctionRecorded = true
+            )
+        )
+
+        // Calling ZYRAX by name naturally without commas
+        val unpunctuatedTrailing = ContextualWakeDetector.evaluate("Open Instagram Zyrax")
+        assertEquals(WakeIntent.DIRECT_WAKE, unpunctuatedTrailing.intent)
+        assertEquals("Open Instagram", unpunctuatedTrailing.remainder)
+
+        val questionTrailing = ContextualWakeDetector.evaluate("What time is it Zyrax?")
+        assertEquals(WakeIntent.DIRECT_WAKE, questionTrailing.intent)
+        assertEquals("What time is it", questionTrailing.remainder)
+
+        val callingGreeting = ContextualWakeDetector.evaluate("Are you there Zyrax")
+        assertEquals(WakeIntent.DIRECT_WAKE, callingGreeting.intent)
+
+        val phoneticWake = ContextualWakeDetector.evaluate("Calling Zerax")
+        assertEquals(WakeIntent.DIRECT_WAKE, phoneticWake.intent)
+
+        // Third-person casual narration must stay protected
+        assertEquals(
+            WakeIntent.CASUAL_MENTION,
+            ContextualWakeDetector.evaluate("We talked about Zyrax earlier").intent
+        )
+        assertEquals(
+            WakeIntent.CASUAL_MENTION,
+            ContextualWakeDetector.evaluate("I think Zyrax needs an update").intent
+        )
+    }
+
+    @Test
+    fun `smartest nvidia nim flagship model is default and preserves thinking controls`() {
+        assertEquals("nvidia/nemotron-3-ultra-550b-a55b", AiModelOption.DEFAULT_MODEL_ID)
+        assertEquals("nvidia/nemotron-3-ultra-550b-a55b", AiModelOption.catalog.first().id)
+        assertTrue(AiModelOption.catalog.any { it.id == "deepseek-ai/deepseek-v3.2" })
+        assertTrue(AiModelOption.catalog.any { it.id == "nvidia/nemotron-3.5-super-vl-120b-a12b" })
+        assertEquals("nvidia/nemotron-3-ultra-550b-a55b", AiModelOption.normalizeModelId(null))
+        assertEquals("nvidia/nemotron-3-ultra-550b-a55b", AiModelOption.normalizeModelId("nemotron-3-ultra-550b-a55b"))
+        assertEquals("nvidia/nemotron-3-ultra-550b-a55b", AiModelOption.normalizeModelId("nvidia/llama-3.1-nemotron-70b-instruct"))
+        assertEquals("nvidia/llama-3.3-nemotron-super-49b-v1.5", AiModelOption.normalizeModelId("nvidia/llama-3.3-nemotron-super-49b-v1"))
+
+        val client = NvidiaNimClient(OkHttpClient())
+        assertTrue(client.usesThinkingTemplateKwargs("nvidia/nemotron-3-ultra-550b-a55b"))
+        assertTrue(client.usesThinkingTemplateKwargs("nvidia/nemotron-3.5-super-vl-120b-a12b"))
+        assertTrue(client.usesThinkingTemplateKwargs("deepseek-ai/deepseek-v3.2"))
+        assertFalse(client.usesThinkingTemplateKwargs("meta/llama-3.3-70b-instruct"))
+        assertEquals("Here is your answer, Sir.", client.stripThinkingBlocks("<think>reasoning</think>\nHere is your answer, Sir."))
     }
 }

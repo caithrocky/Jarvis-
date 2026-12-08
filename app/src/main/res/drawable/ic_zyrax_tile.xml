@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFFFF">
+    <!-- Outer orbital halo -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M12,3.5A8.5,8.5 0 1,1 3.5,12A8.5,8.5 0 0,1 12,3.5Z"
+        android:strokeWidth="1.6"
+        android:strokeColor="#FFFFFFFF" />
+    <!-- Central AI microphone / wake core -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,6.8A2.2,2.2 0 0,0 9.8,9v3.2a2.2,2.2 0 0,0 4.4,0V9A2.2,2.2 0 0,0 12,6.8z" />
+    <!-- Acoustic cradle -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M8.3,12.2a3.7,3.7 0 0,0 7.4,0M12,15.9v2.2M9.8,18.1h4.4"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:strokeColor="#FFFFFFFF" />
+</vector>
