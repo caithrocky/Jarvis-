@@ -126,12 +126,16 @@ class PluginExecutionEngine(
                         if (endpoint.isBlank()) {
                             true to "Saved ${plugin.name} credentials securely in Keystore."
                         } else {
-                            val req = Request.Builder().url(endpoint).apply {
-                                if (config.apiToken.isNotBlank()) header("Authorization", "Bearer ${config.apiToken}")
-                            }.build()
+                            val req = buildConfiguredRequest(
+                                url = endpoint,
+                                method = "GET",
+                                config = config,
+                                plugin = plugin,
+                                promptPayload = "ping"
+                            )
                             httpClient.newCall(req).execute().use { resp ->
                                 if (resp.isSuccessful || resp.code in listOf(401, 405)) {
-                                    true to "${plugin.name} saved (HTTP ${resp.code})."
+                                    true to "${plugin.name} reachable (HTTP ${resp.code})."
                                 } else {
                                     true to "${plugin.name} saved (Endpoint returned HTTP ${resp.code})."
                                 }
@@ -601,21 +605,31 @@ class PluginExecutionEngine(
                 "${plugin.name} URL Needed"
             )
         }
-        val isWrite = plugin.authType == PluginAuthType.WEBHOOK_URL ||
-            Regex("\\b(send|post|create|trigger|run|update|delete|reply)\\b").containsMatchIn(lower)
-        if (isWrite) {
+        val effectiveMethod = config.httpMethod.ifBlank { plugin.defaultHttpMethod }.uppercase(Locale.US)
+        val isWriteMethod = effectiveMethod in setOf("PUT", "PATCH", "DELETE") ||
+            plugin.authType == PluginAuthType.WEBHOOK_URL ||
+            Regex("\\b(send|post|create|trigger|delete|reply|place|submit|execute order|modify)\\b").containsMatchIn(lower)
+        if (isWriteMethod && !plugin.isCustom) {
             val draft = PendingPluginActionDraft(plugin.id, plugin.name, "Run ${plugin.name}", endpoint, userPrompt.take(60), userPrompt)
             return PluginExecutionOutcome(true, "Ready to run that ${plugin.name} action, Sir. Confirm to execute.", "${plugin.name} Draft", true, draft)
         }
-        val req = Request.Builder().url(endpoint).apply {
-            if (config.apiToken.isNotBlank()) header("Authorization", "Bearer ${config.apiToken}")
-        }.build()
+        val req = buildConfiguredRequest(
+            url = endpoint,
+            method = effectiveMethod,
+            config = config,
+            plugin = plugin,
+            promptPayload = userPrompt
+        )
         return httpClient.newCall(req).execute().use { resp ->
-            val snippet = resp.body?.string().orEmpty().take(360)
+            val snippet = resp.body?.string().orEmpty().replace(Regex("\\s+"), " ").take(420)
             if (resp.isSuccessful) {
-                PluginExecutionOutcome(true, "${plugin.name} responded, Sir: ${snippet.ifBlank { "HTTP ${resp.code} OK" }}", plugin.name)
+                PluginExecutionOutcome(
+                    true,
+                    "${plugin.name} (${effectiveMethod}) responded, Sir: ${snippet.ifBlank { "HTTP ${resp.code} OK" }}",
+                    plugin.name
+                )
             } else {
-                PluginExecutionOutcome(false, "${plugin.name} returned HTTP ${resp.code}, Sir.", "${plugin.name} Error")
+                PluginExecutionOutcome(false, "${plugin.name} returned HTTP ${resp.code}, Sir${if (snippet.isNotBlank()) ": $snippet" else "."}", "${plugin.name} Error")
             }
         }
     }
@@ -623,13 +637,137 @@ class PluginExecutionEngine(
     private fun executeGenericPost(config: ConnectedPluginConfig, pluginName: String, bodyText: String): PluginExecutionOutcome {
         val endpoint = config.endpointUrl
         if (endpoint.isBlank()) return PluginExecutionOutcome(false, "Missing endpoint URL for $pluginName.", "$pluginName Error")
-        val json = JSONObject().put("prompt", bodyText).put("source", "ZYRAX")
-        val req = Request.Builder().url(endpoint).apply {
-            if (config.apiToken.isNotBlank()) header("Authorization", "Bearer ${config.apiToken}")
-        }.post(json.toString().toRequestBody("application/json".toMediaType())).build()
+        val method = config.httpMethod.uppercase(Locale.US).takeIf { it in setOf("POST", "PUT", "PATCH", "DELETE") } ?: "POST"
+        val req = buildConfiguredRequest(
+            url = endpoint,
+            method = method,
+            config = config,
+            plugin = null,
+            promptPayload = bodyText
+        )
         return httpClient.newCall(req).execute().use { resp ->
-            if (resp.isSuccessful) PluginExecutionOutcome(true, "Executed $pluginName action, Sir.", pluginName)
+            val snippet = resp.body?.string().orEmpty().take(300)
+            if (resp.isSuccessful) PluginExecutionOutcome(true, "Executed $pluginName ($method) action, Sir${if (snippet.isNotBlank()) ": $snippet" else "."}", pluginName)
             else PluginExecutionOutcome(false, "$pluginName returned HTTP ${resp.code}.", "$pluginName Error")
         }
+    }
+
+    internal fun buildConfiguredRequest(
+        url: String,
+        method: String,
+        config: ConnectedPluginConfig,
+        plugin: PluginDefinition?,
+        promptPayload: String
+    ): Request {
+        val normalizedMethod = method.trim().uppercase(Locale.US).ifBlank { "GET" }
+        val cleanEndpoint = interpolateEndpointUrl(url, promptPayload, normalizedMethod)
+        val builder = Request.Builder().url(cleanEndpoint)
+
+        val headerName = config.authHeaderName.ifBlank { plugin?.defaultAuthHeaderName ?: "Authorization" }
+        val prefix = config.authPrefix.ifBlank { "" }
+        if (config.apiToken.isNotBlank()) {
+            val authValue = if (prefix.isNotBlank()) "$prefix ${config.apiToken}" else config.apiToken
+            builder.header(headerName, authValue)
+        }
+
+        if (config.customHeadersJson.isNotBlank()) {
+            val parsedMap = runCatching {
+                val out = linkedMapOf<String, String>()
+                val headersObj = JSONObject(config.customHeadersJson)
+                val keys = headersObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val valStr = headersObj.optString(key)
+                    if (key.isNotBlank() && valStr.isNotBlank()) {
+                        out[key.trim()] = valStr
+                    }
+                }
+                out.toMap()
+            }.getOrElse {
+                parseFlatHeadersJsonFallback(config.customHeadersJson)
+            }
+            parsedMap.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) {
+                    builder.header(k, v)
+                }
+            }
+        }
+
+        when (normalizedMethod) {
+            "GET", "HEAD" -> builder.method(normalizedMethod, null)
+            "DELETE" -> {
+                val rawBody = buildBodyPayload(config, plugin, promptPayload)
+                if (rawBody.isBlank()) builder.delete() else builder.delete(rawBody.toRequestBody("application/json".toMediaType()))
+            }
+            else -> {
+                val rawBody = buildBodyPayload(config, plugin, promptPayload)
+                    .ifBlank { """{"prompt":"${escapeJsonString(promptPayload)}","source":"ZYRAX"}""" }
+                builder.method(normalizedMethod, rawBody.toRequestBody("application/json".toMediaType()))
+            }
+        }
+        return builder.build()
+    }
+
+    internal fun interpolateEndpointUrl(url: String, promptPayload: String, method: String): String {
+        val encoded = URLEncoder.encode(promptPayload, "UTF-8")
+        if (url.contains("{{prompt}}") || url.contains("{{query}}")) {
+            return url
+                .replace("{{prompt}}", encoded)
+                .replace("{{query}}", encoded)
+        }
+        return if (method == "GET" && promptPayload != "ping" && !url.contains("query=") && !url.contains("q=") && promptPayload.isNotBlank()) {
+            val sep = if ("?" in url) "&" else "?"
+            "${url}${sep}query=$encoded"
+        } else {
+            url
+        }
+    }
+
+    internal fun buildBodyPayload(
+        config: ConnectedPluginConfig,
+        plugin: PluginDefinition?,
+        promptPayload: String
+    ): String {
+        val template = config.bodyTemplate.ifBlank { plugin?.defaultBodyTemplate ?: "" }.trim()
+        val escapedPrompt = escapeJsonString(promptPayload)
+        if (template.isBlank()) {
+            return """{"prompt":"$escapedPrompt","source":"ZYRAX"}"""
+        }
+        return template
+            .replace("{{prompt}}", escapedPrompt)
+            .replace("{{input}}", escapedPrompt)
+            .replace("{{query}}", escapedPrompt)
+    }
+
+    private fun escapeJsonString(raw: String): String = buildString(raw.length + 8) {
+        raw.forEach { ch ->
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                else -> if (ch.code < 0x20) {
+                    append("\\u%04x".format(ch.code))
+                } else {
+                    append(ch)
+                }
+            }
+        }
+    }
+
+    private fun parseFlatHeadersJsonFallback(rawJson: String): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        val pairRegex = Regex(""""((?:\\.|[^"\\])+)"\s*:\s*"((?:\\.|[^"\\])*)"""")
+        pairRegex.findAll(rawJson).forEach { match ->
+            val key = match.groupValues[1].replace("\\\"", "\"").trim()
+            val value = match.groupValues[2].replace("\\\"", "\"").trim()
+            if (key.isNotBlank() && value.isNotBlank()) {
+                out[key] = value
+            }
+        }
+        return out
     }
 }

@@ -438,6 +438,7 @@ fun PluginBrowserDialog(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConnectPluginDialog(
     plugin: PluginDefinition,
@@ -445,8 +446,26 @@ fun ConnectPluginDialog(
     isVerifying: Boolean,
     verifyStatus: String?,
     onDismiss: () -> Unit,
-    onVerify: (accountLabel: String, apiToken: String, endpointUrl: String) -> Unit,
-    onSaveConnect: (accountLabel: String, apiToken: String, endpointUrl: String) -> Unit,
+    onVerify: (
+        accountLabel: String,
+        apiToken: String,
+        endpointUrl: String,
+        httpMethod: String,
+        authHeaderName: String,
+        authPrefix: String,
+        customHeadersJson: String,
+        bodyTemplate: String
+    ) -> Unit,
+    onSaveConnect: (
+        accountLabel: String,
+        apiToken: String,
+        endpointUrl: String,
+        httpMethod: String,
+        authHeaderName: String,
+        authPrefix: String,
+        customHeadersJson: String,
+        bodyTemplate: String
+    ) -> Unit,
     onDisconnect: () -> Unit
 ) {
     val context = LocalContext.current
@@ -454,6 +473,29 @@ fun ConnectPluginDialog(
     var apiToken by remember(plugin.id) { mutableStateOf(existingConfig?.apiToken.orEmpty()) }
     var endpointUrl by remember(plugin.id) {
         mutableStateOf(existingConfig?.endpointUrl?.ifBlank { plugin.defaultEndpointUrl } ?: plugin.defaultEndpointUrl)
+    }
+    var httpMethod by remember(plugin.id) {
+        mutableStateOf(existingConfig?.httpMethod?.ifBlank { plugin.defaultHttpMethod } ?: plugin.defaultHttpMethod)
+    }
+    var authHeaderName by remember(plugin.id) {
+        mutableStateOf(existingConfig?.authHeaderName?.ifBlank { plugin.defaultAuthHeaderName } ?: plugin.defaultAuthHeaderName)
+    }
+    var authPrefix by remember(plugin.id) {
+        mutableStateOf(existingConfig?.authPrefix ?: plugin.defaultAuthPrefix)
+    }
+    var customHeadersJson by remember(plugin.id) {
+        mutableStateOf(existingConfig?.customHeadersJson.orEmpty())
+    }
+    var bodyTemplate by remember(plugin.id) {
+        mutableStateOf(existingConfig?.bodyTemplate?.ifBlank { plugin.defaultBodyTemplate } ?: plugin.defaultBodyTemplate)
+    }
+    var showAdvancedConfig by remember(plugin.id) {
+        mutableStateOf(
+            plugin.isCustom ||
+                plugin.authType == PluginAuthType.API_ENDPOINT_AND_KEY ||
+                !existingConfig?.customHeadersJson.isNullOrBlank() ||
+                !existingConfig?.bodyTemplate.isNullOrBlank()
+        )
     }
     var showSecret by remember { mutableStateOf(false) }
 
@@ -516,12 +558,12 @@ fun ConnectPluginDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                if (needsEndpointField) {
+                if (needsEndpointField || showAdvancedConfig) {
                     OutlinedTextField(
                         value = endpointUrl,
                         onValueChange = { endpointUrl = it },
                         label = { Text("API Endpoint / Webhook URL") },
-                        placeholder = { Text("https://...") },
+                        placeholder = { Text("https://api.example.com/v1/run?q={{query}}") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -549,6 +591,60 @@ fun ConnectPluginDialog(
                     )
                 }
 
+                TextButton(
+                    onClick = { showAdvancedConfig = !showAdvancedConfig },
+                    modifier = Modifier.testTag("toggle_advanced_api_btn")
+                ) {
+                    Text(if (showAdvancedConfig) "Hide Private API Headers & Method" else "Configure Method, Headers & Payload")
+                }
+
+                if (showAdvancedConfig) {
+                    Text("HTTP Method", style = MaterialTheme.typography.labelSmall, color = ArcCyan)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("GET", "POST", "PUT", "PATCH", "DELETE").forEach { method ->
+                            FilterChip(
+                                selected = httpMethod.equals(method, ignoreCase = true),
+                                onClick = { httpMethod = method },
+                                label = { Text(method) }
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = authHeaderName,
+                            onValueChange = { authHeaderName = it },
+                            label = { Text("Auth Header") },
+                            placeholder = { Text("Authorization / X-API-Key") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.2f)
+                        )
+                        OutlinedTextField(
+                            value = authPrefix,
+                            onValueChange = { authPrefix = it },
+                            label = { Text("Prefix") },
+                            placeholder = { Text("Bearer or empty") },
+                            singleLine = true,
+                            modifier = Modifier.weight(0.8f)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = customHeadersJson,
+                        onValueChange = { customHeadersJson = it },
+                        label = { Text("Custom Headers JSON (optional)") },
+                        placeholder = { Text("""{"X-Client":"zyrax"}""") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!httpMethod.equals("GET", ignoreCase = true)) {
+                        OutlinedTextField(
+                            value = bodyTemplate,
+                            onValueChange = { bodyTemplate = it },
+                            label = { Text("JSON Body Template ({{prompt}})") },
+                            placeholder = { Text("""{"prompt":"{{prompt}}"}""") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
                 verifyStatus?.let { status ->
                     Text(
                         text = status,
@@ -565,14 +661,36 @@ fun ConnectPluginDialog(
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
-                    onClick = { onVerify(accountLabel, apiToken, endpointUrl) },
+                    onClick = {
+                        onVerify(
+                            accountLabel,
+                            apiToken,
+                            endpointUrl,
+                            httpMethod,
+                            authHeaderName,
+                            authPrefix,
+                            customHeadersJson,
+                            bodyTemplate
+                        )
+                    },
                     enabled = !isVerifying && (apiToken.isNotBlank() || endpointUrl.isNotBlank()),
                     modifier = Modifier.testTag("plugin_verify_btn")
                 ) {
                     Text(if (isVerifying) "Testing..." else "Verify")
                 }
                 Button(
-                    onClick = { onSaveConnect(accountLabel, apiToken, endpointUrl) },
+                    onClick = {
+                        onSaveConnect(
+                            accountLabel,
+                            apiToken,
+                            endpointUrl,
+                            httpMethod,
+                            authHeaderName,
+                            authPrefix,
+                            customHeadersJson,
+                            bodyTemplate
+                        )
+                    },
                     enabled = apiToken.isNotBlank() || endpointUrl.isNotBlank(),
                     modifier = Modifier.testTag("plugin_save_connect_btn")
                 ) {
@@ -608,7 +726,12 @@ fun AddCustomPluginDialog(
         endpointUrl: String,
         apiToken: String,
         accountLabel: String,
-        authType: PluginAuthType
+        authType: PluginAuthType,
+        httpMethod: String,
+        authHeaderName: String,
+        authPrefix: String,
+        customHeadersJson: String,
+        bodyTemplate: String
     ) -> Unit
 ) {
     var name by remember { mutableStateOf("") }
@@ -617,10 +740,15 @@ fun AddCustomPluginDialog(
     var apiToken by remember { mutableStateOf("") }
     var accountLabel by remember { mutableStateOf("") }
     var authType by remember { mutableStateOf(PluginAuthType.API_ENDPOINT_AND_KEY) }
+    var httpMethod by remember { mutableStateOf("POST") }
+    var authHeaderName by remember { mutableStateOf("Authorization") }
+    var authPrefix by remember { mutableStateOf("Bearer") }
+    var customHeadersJson by remember { mutableStateOf("") }
+    var bodyTemplate by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add Unlimited Custom Plugin") },
+        title = { Text("Add Private / Custom API Endpoint") },
         text = {
             Column(
                 modifier = Modifier
@@ -629,15 +757,15 @@ fun AddCustomPluginDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    "Connect any REST API, GraphQL service, Webhook, or remote MCP server — no plugin limit.",
+                    "Connect any private REST/GraphQL endpoint, trading webhook, internal server, or MCP — no plugin limit.",
                     style = MaterialTheme.typography.bodySmall,
                     color = LocalJarvisColors.current.mutedSlate
                 )
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Plugin Name") },
-                    placeholder = { Text("e.g. My CRM, Trading Webhook, Local MCP") },
+                    label = { Text("Endpoint / Plugin Name") },
+                    placeholder = { Text("e.g. My Signal Server, Desk OMS, Private MCP") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -647,7 +775,7 @@ fun AddCustomPluginDialog(
                     value = description,
                     onValueChange = { description = it },
                     label = { Text("What it does") },
-                    placeholder = { Text("Check CRM leads, trigger custom script...") },
+                    placeholder = { Text("Fetch portfolio risk, trigger proprietary order check...") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -665,6 +793,16 @@ fun AddCustomPluginDialog(
                         )
                     }
                 }
+                Text("HTTP Method", style = MaterialTheme.typography.labelSmall, color = ArcCyan)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("GET", "POST", "PUT", "PATCH", "DELETE").forEach { method ->
+                        FilterChip(
+                            selected = httpMethod == method,
+                            onClick = { httpMethod = method },
+                            label = { Text(method) }
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = endpointUrl,
                     onValueChange = { endpointUrl = it },
@@ -679,8 +817,42 @@ fun AddCustomPluginDialog(
                     OutlinedTextField(
                         value = apiToken,
                         onValueChange = { apiToken = it },
-                        label = { Text("API Token / Bearer Secret (optional)") },
+                        label = { Text("API Key / Secret (optional)") },
                         singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = authHeaderName,
+                            onValueChange = { authHeaderName = it },
+                            label = { Text("Auth Header") },
+                            placeholder = { Text("Authorization / X-API-Key") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.2f)
+                        )
+                        OutlinedTextField(
+                            value = authPrefix,
+                            onValueChange = { authPrefix = it },
+                            label = { Text("Prefix") },
+                            placeholder = { Text("Bearer or empty") },
+                            singleLine = true,
+                            modifier = Modifier.weight(0.8f)
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = customHeadersJson,
+                    onValueChange = { customHeadersJson = it },
+                    label = { Text("Custom Headers JSON (optional)") },
+                    placeholder = { Text("""{"X-Env":"prod"}""") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (httpMethod != "GET") {
+                    OutlinedTextField(
+                        value = bodyTemplate,
+                        onValueChange = { bodyTemplate = it },
+                        label = { Text("Body JSON Template ({{prompt}})") },
+                        placeholder = { Text("""{"query":"{{prompt}}"}""") },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -696,7 +868,19 @@ fun AddCustomPluginDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onCreatePlugin(name, description, endpointUrl, apiToken, accountLabel, authType)
+                    onCreatePlugin(
+                        name,
+                        description,
+                        endpointUrl,
+                        apiToken,
+                        accountLabel,
+                        authType,
+                        httpMethod,
+                        authHeaderName,
+                        authPrefix,
+                        customHeadersJson,
+                        bodyTemplate
+                    )
                 },
                 enabled = name.isNotBlank() && (endpointUrl.isNotBlank() || apiToken.isNotBlank()),
                 modifier = Modifier.testTag("custom_plugin_save_btn")

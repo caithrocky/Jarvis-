@@ -159,13 +159,28 @@ data class ScheduledAutomationEntity(
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "conversation_summaries")
+data class ConversationSummaryEntity(
+    @PrimaryKey val id: Long = 1L,
+    val summary: String,
+    val messageCountCovered: Int = 0,
+    val lastMessageTimestampMs: Long = 0L,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
 @Dao
 interface ConversationDao {
     @Query("SELECT * FROM conversation_messages ORDER BY timestampMs ASC")
     fun observeMessages(): Flow<List<ConversationMessageEntity>>
 
+    @Query("SELECT * FROM conversation_messages ORDER BY timestampMs ASC")
+    suspend fun getAllMessagesSnapshot(): List<ConversationMessageEntity>
+
     @Query("SELECT * FROM conversation_messages ORDER BY timestampMs DESC LIMIT :limit")
     suspend fun getRecentMessages(limit: Int): List<ConversationMessageEntity>
+
+    @Query("SELECT COUNT(*) FROM conversation_messages")
+    suspend fun countMessages(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: ConversationMessageEntity): Long
@@ -179,11 +194,17 @@ interface MemoryDao {
     @Query("SELECT * FROM memory_facts ORDER BY createdAtMs DESC")
     fun observeMemories(): Flow<List<MemoryFactEntity>>
 
-    @Query("SELECT * FROM memory_facts ORDER BY createdAtMs DESC LIMIT 20")
+    @Query("SELECT * FROM memory_facts ORDER BY createdAtMs DESC LIMIT 25")
     suspend fun getRecentMemories(): List<MemoryFactEntity>
+
+    @Query("SELECT * FROM memory_facts ORDER BY createdAtMs DESC")
+    suspend fun getAllMemoriesSnapshot(): List<MemoryFactEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMemory(memory: MemoryFactEntity): Long
+
+    @Query("UPDATE memory_facts SET category = :category, summary = :summary, createdAtMs = :createdAtMs WHERE id = :id")
+    suspend fun refreshMemoryById(id: Long, category: String, summary: String, createdAtMs: Long)
 
     @Query("UPDATE memory_facts SET summary = :summary WHERE id = :id")
     suspend fun updateMemoryById(id: Long, summary: String)
@@ -193,6 +214,21 @@ interface MemoryDao {
 
     @Query("DELETE FROM memory_facts")
     suspend fun clearAllMemories()
+}
+
+@Dao
+interface ConversationSummaryDao {
+    @Query("SELECT * FROM conversation_summaries WHERE id = 1 LIMIT 1")
+    fun observeSummary(): Flow<ConversationSummaryEntity?>
+
+    @Query("SELECT * FROM conversation_summaries WHERE id = 1 LIMIT 1")
+    suspend fun getSummary(): ConversationSummaryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSummary(entity: ConversationSummaryEntity)
+
+    @Query("DELETE FROM conversation_summaries")
+    suspend fun clearSummary()
 }
 
 @Dao
@@ -374,14 +410,16 @@ interface ScheduledAutomationDao {
         DeviceAppKnowledgeEntity::class,
         LearnedWorkflowEntity::class,
         OwnerHabitEntity::class,
-        ScheduledAutomationEntity::class
+        ScheduledAutomationEntity::class,
+        ConversationSummaryEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class JarvisDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
     abstract fun memoryDao(): MemoryDao
+    abstract fun conversationSummaryDao(): ConversationSummaryDao
     abstract fun monitoringTaskDao(): MonitoringTaskDao
     abstract fun orderAuditDao(): OrderAuditDao
     abstract fun alertNotificationDao(): AlertNotificationDao
@@ -415,6 +453,22 @@ abstract class JarvisDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `conversation_summaries` (
+                        `id` INTEGER PRIMARY KEY NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `messageCountCovered` INTEGER NOT NULL,
+                        `lastMessageTimestampMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): JarvisDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -422,7 +476,7 @@ abstract class JarvisDatabase : RoomDatabase() {
                     JarvisDatabase::class.java,
                     "jarvis_command_center.db"
                 )
-                    .addMigrations(MIGRATION_3_4)
+                    .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }

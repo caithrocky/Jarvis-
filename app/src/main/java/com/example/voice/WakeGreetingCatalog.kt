@@ -21,38 +21,38 @@ data class WakeGreetingContext(
 object WakeGreetingCatalog {
 
     private val honorifics = listOf(
-        "Sir",
+        "Rocky",
         "Boss",
-        "Chief",
-        "Commander"
+        "Sir",
+        "Chief"
     )
 
     private val quickConfirmStarters = listOf(
+        "Hey",
         "Yes",
         "Right here",
         "All ears",
         "Standing by",
-        "Online and ready",
+        "On it",
         "Loud and clear",
         "Ready when you are",
         "Locked in",
-        "At your command",
-        "Full attention",
+        "With you",
         "Systems hot",
         "Right with you"
     )
 
     private val quickConfirmClosers = listOf(
         "",
-        "What's the move?",
-        "Go ahead.",
-        "What are we tackling?",
-        "How can I help?",
-        "Talk to me.",
+        "what can I do for you?",
+        "what's the move?",
+        "go ahead.",
+        "what are we tackling?",
+        "how can I help?",
+        "talk to me.",
         "I'm listening.",
-        "Lay it on me.",
-        "Your call.",
-        "What do you need?"
+        "lay it on me.",
+        "what do you need?"
     )
 
     private val timeLeadMorning = listOf(

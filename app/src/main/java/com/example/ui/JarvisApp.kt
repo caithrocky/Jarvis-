@@ -389,8 +389,11 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onOrbTap = { viewModel.onOrbTapped(hasMicPermission) },
                                             onToggleMicMute = viewModel::toggleMicMute,
                                             onInterruptSpeech = { app.voiceEngine.interruptSpeech() },
+                                            onAddMemory = viewModel::addManualMemory,
+                                            onUpdateMemory = viewModel::updateMemory,
                                             onDeleteMemory = viewModel::deleteMemory,
                                             onClearMemories = viewModel::clearAllMemories,
+                                            onClearSummary = viewModel::clearConversationSummary,
                                             onExportMemoriesText = viewModel::buildMemoriesExportText,
                                             onClearChat = viewModel::clearChatHistory
                                         )
@@ -464,7 +467,11 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onConnectPlugin = viewModel::connectPlugin,
                                             onDisconnectPlugin = viewModel::disconnectPlugin,
                                             onAddCustomPlugin = viewModel::addCustomPlugin,
-                                            onRemoveCustomPlugin = viewModel::removeCustomPlugin
+                                            onRemoveCustomPlugin = viewModel::removeCustomPlugin,
+                                            onAddCustomNickname = viewModel::addCustomNickname,
+                                            onUpdateCustomNickname = viewModel::updateCustomNickname,
+                                            onRemoveCustomNickname = viewModel::removeCustomNickname,
+                                            onResetDefaultNicknames = viewModel::resetDefaultNicknames
                                         )
 
                                         JarvisSection.HOME -> Unit

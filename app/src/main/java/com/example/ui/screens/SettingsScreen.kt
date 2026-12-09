@@ -28,6 +28,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -43,6 +46,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -142,17 +146,24 @@ fun SettingsScreen(
     onAddQuickSettingsTile: () -> Unit = {},
     onOpenPluginConnect: (PluginDefinition) -> Unit = {},
     onDismissPluginConnect: () -> Unit = {},
-    onVerifyPluginConnection: (PluginDefinition, String, String, String) -> Unit = { _, _, _, _ -> },
-    onConnectPlugin: (PluginDefinition, String, String, String) -> Unit = { _, _, _, _ -> },
+    onVerifyPluginConnection: (PluginDefinition, String, String, String, String, String, String, String, String) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+    onConnectPlugin: (PluginDefinition, String, String, String, String, String, String, String, String) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
     onDisconnectPlugin: (String) -> Unit = {},
-    onAddCustomPlugin: (String, String, String, String, String, PluginAuthType) -> Unit = { _, _, _, _, _, _ -> },
-    onRemoveCustomPlugin: (String) -> Unit = {}
+    onAddCustomPlugin: (String, String, String, String, String, PluginAuthType, String, String, String, String, String) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
+    onRemoveCustomPlugin: (String) -> Unit = {},
+    onAddCustomNickname: (String) -> Unit = {},
+    onUpdateCustomNickname: (String, String) -> Unit = { _, _ -> },
+    onRemoveCustomNickname: (String) -> Unit = {},
+    onResetDefaultNicknames: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val jc = LocalJarvisColors.current
     var showScreenDisclosure by remember { mutableStateOf(false) }
     var showAllPluginsBrowser by remember { mutableStateOf(false) }
     var showAddCustomPluginDialog by remember { mutableStateOf(false) }
+    var showAddNicknameDialog by remember { mutableStateOf(false) }
+    var editingNicknameTarget by remember { mutableStateOf<String?>(null) }
+    var nicknameDraft by remember { mutableStateOf("") }
 
     val (installedVersionName, installedVersionCode) = remember {
         runCatching {
@@ -652,6 +663,86 @@ fun SettingsScreen(
                 ) {
                     Text("Preview ZYRAX Voice (\"Sir\")")
                 }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Wake Word Nicknames (${settings.customNicknames.size})", style = MaterialTheme.typography.labelLarge)
+                    TextButton(
+                        onClick = onResetDefaultNicknames,
+                        modifier = Modifier.testTag("reset_nicknames_btn")
+                    ) {
+                        Text("Reset Defaults")
+                    }
+                }
+                Text(
+                    "Say \"Hey <nickname>\" or just call any nickname to wake ZYRAX hands-free",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = jc.mutedSlate
+                )
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    settings.customNicknames.forEach { nick ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .border(1.dp, ArcCyan.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                                .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp)
+                        ) {
+                            Text(nick, style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                            IconButton(
+                                onClick = {
+                                    editingNicknameTarget = nick
+                                    nicknameDraft = nick
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("edit_nickname_$nick")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Edit,
+                                    contentDescription = "Edit nickname $nick",
+                                    tint = ElectricBlue,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onRemoveCustomNickname(nick) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("remove_nickname_$nick")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Remove nickname $nick",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = {
+                        nicknameDraft = ""
+                        showAddNicknameDialog = true
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("add_nickname_btn")
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add Custom Wake Nickname")
+                }
+
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(
                     onClick = {
@@ -997,10 +1088,18 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 SettingToggleRow(
                     title = "Persistent Conversational Memory",
-                    subtitle = "Remember preferences & follow-up context locally on device",
+                    subtitle = "Save durable facts, preferences & rolling thread summaries across restarts",
                     checked = settings.memoryEnabled,
                     onCheckedChange = onToggleMemory
                 )
+                if (uiState.rollingSummary.isNotBlank()) {
+                    Text(
+                        text = "Rolling Thread Summary Active (${uiState.rollingSummary.length} chars) — reloaded automatically at startup.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ProfitEmerald
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
                 SettingToggleRow(
                     title = "High-Contrast Obsidian HUD",
                     subtitle = "Pure black OLED contrast & brighter glow borders",
@@ -1010,7 +1109,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = onClearMemories, modifier = Modifier.weight(1f)) { Text("Clear Memories") }
-                    OutlinedButton(onClick = onClearChat, modifier = Modifier.weight(1f)) { Text("Clear History") }
+                    OutlinedButton(onClick = onClearChat, modifier = Modifier.weight(1f)) { Text("Archive & New Chat") }
                 }
             }
         }
@@ -1051,11 +1150,31 @@ fun SettingsScreen(
             isVerifying = uiState.isVerifyingPlugin,
             verifyStatus = uiState.pluginVerifyStatus,
             onDismiss = onDismissPluginConnect,
-            onVerify = { label, token, url ->
-                onVerifyPluginConnection(targetPlugin, label, token, url)
+            onVerify = { label, token, url, method, headerName, prefix, customHeaders, bodyTpl ->
+                onVerifyPluginConnection(
+                    targetPlugin,
+                    label,
+                    token,
+                    url,
+                    method,
+                    headerName,
+                    prefix,
+                    customHeaders,
+                    bodyTpl
+                )
             },
-            onSaveConnect = { label, token, url ->
-                onConnectPlugin(targetPlugin, label, token, url)
+            onSaveConnect = { label, token, url, method, headerName, prefix, customHeaders, bodyTpl ->
+                onConnectPlugin(
+                    targetPlugin,
+                    label,
+                    token,
+                    url,
+                    method,
+                    headerName,
+                    prefix,
+                    customHeaders,
+                    bodyTpl
+                )
             },
             onDisconnect = { onDisconnectPlugin(targetPlugin.id) }
         )
@@ -1064,9 +1183,80 @@ fun SettingsScreen(
     if (showAddCustomPluginDialog) {
         AddCustomPluginDialog(
             onDismiss = { showAddCustomPluginDialog = false },
-            onCreatePlugin = { name, desc, url, token, label, authType ->
-                onAddCustomPlugin(name, desc, url, token, label, authType)
+            onCreatePlugin = { name, desc, url, token, label, authType, method, headerName, prefix, customHeaders, bodyTpl ->
+                onAddCustomPlugin(
+                    name,
+                    desc,
+                    url,
+                    token,
+                    label,
+                    authType,
+                    method,
+                    headerName,
+                    prefix,
+                    customHeaders,
+                    bodyTpl
+                )
                 showAddCustomPluginDialog = false
+            }
+        )
+    }
+
+    if (showAddNicknameDialog || editingNicknameTarget != null) {
+        val editingOld = editingNicknameTarget
+        AlertDialog(
+            onDismissRequest = {
+                showAddNicknameDialog = false
+                editingNicknameTarget = null
+            },
+            title = {
+                Text(if (editingOld != null) "Edit Wake Nickname" else "Add Wake Nickname")
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Call ZYRAX by any custom name or alias (e.g. \"Atlas\", \"Nova\", \"Captain\").",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = jc.mutedSlate
+                    )
+                    OutlinedTextField(
+                        value = nicknameDraft,
+                        onValueChange = { nicknameDraft = it },
+                        label = { Text("Nickname") },
+                        placeholder = { Text("e.g. Atlas") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("nickname_input_field")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (editingOld != null) {
+                            onUpdateCustomNickname(editingOld, nicknameDraft)
+                        } else {
+                            onAddCustomNickname(nicknameDraft)
+                        }
+                        showAddNicknameDialog = false
+                        editingNicknameTarget = null
+                    },
+                    enabled = nicknameDraft.trim().length >= 2,
+                    modifier = Modifier.testTag("save_nickname_btn")
+                ) {
+                    Text(if (editingOld != null) "Update" else "Add")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showAddNicknameDialog = false
+                        editingNicknameTarget = null
+                    }
+                ) {
+                    Text("Cancel")
+                }
             }
         )
     }

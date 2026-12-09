@@ -2193,12 +2193,8 @@ class JarvisVoiceEngine(
     }
 
     internal fun sanitizeSpeechInput(raw: String): String {
-        return magpieTtsClient?.sanitizeForSpeech(raw) ?: raw
-            .replace(Regex("https?://\\S+"), "")
-            .replace(Regex("[*_`~#>]"), "")
-            .replace(Regex("\\s*[•|]\\s*"), ", ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        val preCleaned = magpieTtsClient?.sanitizeForSpeech(raw) ?: raw
+        return VoiceNaturalnessSanitizer.cleanForVoice(preCleaned)
     }
 
     private fun scheduleNextListen(delayMs: Long) {

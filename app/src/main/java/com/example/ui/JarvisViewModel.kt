@@ -118,7 +118,8 @@ data class JarvisUiState(
     val connectedPlugins: Map<String, ConnectedPluginConfig> = emptyMap(),
     val activePluginConnectTarget: PluginDefinition? = null,
     val pluginVerifyStatus: String? = null,
-    val isVerifyingPlugin: Boolean = false
+    val isVerifyingPlugin: Boolean = false,
+    val rollingSummary: String = ""
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -465,6 +466,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         viewModelScope.launch {
+            localRepo.latestConversationSummary.collect { summaryEntity ->
+                _uiState.update { it.copy(rollingSummary = summaryEntity?.summary.orEmpty()) }
+            }
+        }
+
+        viewModelScope.launch {
             settings.collect { s ->
                 voiceEngine.configureVoice(
                     s.voicePersonality,
@@ -473,6 +480,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     s.allowRoboticLocalTtsFallback
                 )
                 voiceEngine.setFluToleranceEnabled(s.voiceFluAdaptationEnabled)
+                com.example.voice.ContextualWakeDetector.setCustomNicknames(s.customNicknames)
             }
         }
     }
@@ -599,10 +607,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // Memory Management
-    fun addManualMemory(summary: String) {
-        if (summary.isBlank()) return
+    fun addManualMemory(summary: String, category: String = "preference") {
+        val clean = summary.trim()
+        if (clean.isBlank()) return
         viewModelScope.launch {
-            localRepo.saveMemory("preference", summary.trim())
+            localRepo.upsertMemoryFact(category, clean)
+            _uiState.update { it.copy(snackbarMessage = "Memory saved, Sir.") }
         }
     }
 
@@ -616,10 +626,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun buildMemoriesExportText(): String {
         val list = memories.value
-        if (list.isEmpty()) return "Z.Y.R.A.X Memory Vault is currently empty."
+        val summary = _uiState.value.rollingSummary
+        if (list.isEmpty() && summary.isBlank()) return "Z.Y.R.A.X Memory Vault is currently empty."
         return buildString {
             appendLine("Z.Y.R.A.X Long-Term Memory Export")
             appendLine("====================================")
+            if (summary.isNotBlank()) {
+                appendLine("Rolling Thread Summary:")
+                appendLine(summary)
+                appendLine()
+            }
             list.forEachIndexed { idx, fact ->
                 appendLine("${idx + 1}. [${fact.category}] ${fact.summary}")
             }
@@ -628,7 +644,56 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteMemory(id: Long) = viewModelScope.launch { localRepo.deleteMemory(id) }
     fun clearAllMemories() = viewModelScope.launch { localRepo.clearAllMemories() }
-    fun clearChatHistory() = viewModelScope.launch { localRepo.clearConversationHistory() }
+    fun clearConversationSummary() = viewModelScope.launch {
+        localRepo.clearConversationSummary()
+        _uiState.update { it.copy(snackbarMessage = "Thread summary cleared, Sir.") }
+    }
+    fun clearChatHistory() = viewModelScope.launch {
+        val msgs = localRepo.getAllMessagesSnapshot()
+        val existingSummary = localRepo.getLatestConversationSummary()?.summary.orEmpty()
+        val archive = com.example.assistant.MemoryConsolidator.buildSessionArchiveSummary(msgs, existingSummary).orEmpty()
+        localRepo.clearConversationHistory(archiveSummary = archive.takeIf { it.isNotBlank() })
+        _uiState.update {
+            it.copy(
+                snackbarMessage = if (archive.isNotBlank()) {
+                    "Chat cleared — key session context archived for future threads, Sir."
+                } else {
+                    "Chat history cleared, Sir."
+                }
+            )
+        }
+    }
+
+    // Wake Nicknames CRUD
+    fun addCustomNickname(nickname: String) = viewModelScope.launch {
+        val clean = nickname.trim()
+        if (clean.length < 2) {
+            _uiState.update { it.copy(snackbarMessage = "Enter a nickname of at least 2 characters, Sir.") }
+            return@launch
+        }
+        prefsRepo.addCustomNickname(clean)
+        _uiState.update { it.copy(snackbarMessage = "Added wake nickname \"$clean\", Sir.") }
+    }
+
+    fun updateCustomNickname(oldNickname: String, newNickname: String) = viewModelScope.launch {
+        val clean = newNickname.trim()
+        if (clean.length < 2) {
+            _uiState.update { it.copy(snackbarMessage = "Enter a nickname of at least 2 characters, Sir.") }
+            return@launch
+        }
+        prefsRepo.updateCustomNickname(oldNickname, clean)
+        _uiState.update { it.copy(snackbarMessage = "Updated nickname \"$oldNickname\" to \"$clean\", Sir.") }
+    }
+
+    fun removeCustomNickname(nickname: String) = viewModelScope.launch {
+        prefsRepo.removeCustomNickname(nickname)
+        _uiState.update { it.copy(snackbarMessage = "Removed nickname \"$nickname\", Sir.") }
+    }
+
+    fun resetDefaultNicknames() = viewModelScope.launch {
+        prefsRepo.resetDefaultNicknames()
+        _uiState.update { it.copy(snackbarMessage = "Restored default wake nicknames, Sir.") }
+    }
 
     // Settings updates
     fun updateModelId(id: String) = viewModelScope.launch { prefsRepo.updateModelId(id) }
@@ -1071,7 +1136,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         plugin: PluginDefinition,
         accountLabel: String,
         apiToken: String,
-        endpointUrl: String
+        endpointUrl: String,
+        httpMethod: String = plugin.defaultHttpMethod,
+        authHeaderName: String = plugin.defaultAuthHeaderName,
+        authPrefix: String = plugin.defaultAuthPrefix,
+        customHeadersJson: String = "",
+        bodyTemplate: String = plugin.defaultBodyTemplate
     ) {
         viewModelScope.launch {
             _uiState.update { it.copy(isVerifyingPlugin = true, pluginVerifyStatus = "Testing ${plugin.name} connection...") }
@@ -1079,7 +1149,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 pluginId = plugin.id,
                 accountLabel = accountLabel.trim(),
                 apiToken = apiToken.trim(),
-                endpointUrl = endpointUrl.trim()
+                endpointUrl = endpointUrl.trim(),
+                httpMethod = httpMethod.trim().ifBlank { plugin.defaultHttpMethod },
+                authHeaderName = authHeaderName.trim().ifBlank { plugin.defaultAuthHeaderName },
+                authPrefix = authPrefix.trim(),
+                customHeadersJson = customHeadersJson.trim(),
+                bodyTemplate = bodyTemplate.trim()
             )
             val (_, msg) = pluginEngine.verifyConnection(plugin, tempCfg)
             _uiState.update { it.copy(isVerifyingPlugin = false, pluginVerifyStatus = msg) }
@@ -1090,7 +1165,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         plugin: PluginDefinition,
         accountLabel: String,
         apiToken: String,
-        endpointUrl: String
+        endpointUrl: String,
+        httpMethod: String = plugin.defaultHttpMethod,
+        authHeaderName: String = plugin.defaultAuthHeaderName,
+        authPrefix: String = plugin.defaultAuthPrefix,
+        customHeadersJson: String = "",
+        bodyTemplate: String = plugin.defaultBodyTemplate
     ) {
         val cleanToken = apiToken.trim()
         val cleanEndpoint = endpointUrl.trim().ifBlank { plugin.defaultEndpointUrl }
@@ -1103,7 +1183,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 pluginId = plugin.id,
                 accountLabel = accountLabel.trim(),
                 apiToken = cleanToken,
-                endpointUrl = cleanEndpoint
+                endpointUrl = cleanEndpoint,
+                httpMethod = httpMethod.trim().ifBlank { plugin.defaultHttpMethod },
+                authHeaderName = authHeaderName.trim().ifBlank { plugin.defaultAuthHeaderName },
+                authPrefix = authPrefix.trim(),
+                customHeadersJson = customHeadersJson.trim(),
+                bodyTemplate = bodyTemplate.trim()
             )
         )
         viewModelScope.launch {
@@ -1137,7 +1222,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         endpointUrl: String,
         apiToken: String,
         accountLabel: String,
-        authType: PluginAuthType
+        authType: PluginAuthType,
+        httpMethod: String = "POST",
+        authHeaderName: String = "Authorization",
+        authPrefix: String = "Bearer",
+        customHeadersJson: String = "",
+        bodyTemplate: String = ""
     ) {
         val created = pluginRepo.addCustomPlugin(
             name = name,
@@ -1145,10 +1235,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             endpointUrl = endpointUrl,
             apiToken = apiToken,
             accountLabel = accountLabel,
-            authType = authType
+            authType = authType,
+            httpMethod = httpMethod,
+            authHeaderName = authHeaderName,
+            authPrefix = authPrefix,
+            customHeadersJson = customHeadersJson,
+            bodyTemplate = bodyTemplate
         )
         _uiState.update {
-            it.copy(snackbarMessage = "Added custom plugin \"${created.name}\", Sir.")
+            it.copy(snackbarMessage = "Added custom endpoint \"${created.name}\", Sir.")
         }
     }
 

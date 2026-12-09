@@ -39,7 +39,11 @@ data class PluginDefinition(
     val defaultEndpointUrl: String = "",
     val supportsRead: Boolean = true,
     val supportsWrite: Boolean = true,
-    val isCustom: Boolean = false
+    val isCustom: Boolean = false,
+    val defaultHttpMethod: String = "GET",
+    val defaultAuthHeaderName: String = "Authorization",
+    val defaultAuthPrefix: String = "Bearer",
+    val defaultBodyTemplate: String = ""
 )
 
 data class ConnectedPluginConfig(
@@ -48,6 +52,11 @@ data class ConnectedPluginConfig(
     val apiToken: String = "",
     val endpointUrl: String = "",
     val secondarySecret: String = "",
+    val httpMethod: String = "GET",
+    val authHeaderName: String = "Authorization",
+    val authPrefix: String = "Bearer",
+    val customHeadersJson: String = "",
+    val bodyTemplate: String = "",
     val connectedAtMs: Long = System.currentTimeMillis()
 )
 

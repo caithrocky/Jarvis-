@@ -5,14 +5,17 @@ import com.example.analysis.TechnicalAnalysisEngine
 import com.example.analysis.TradingRiskEngine
 import com.example.assistant.AccessibilityDiagnostics
 import com.example.assistant.AccessibilityHealthState
+import com.example.assistant.AppUiFlowGuide
 import com.example.assistant.JarvisCommandCoordinator
 import com.example.assistant.JarvisSystemAssistant
+import com.example.assistant.MemoryConsolidator
 import com.example.assistant.MusicAppChoice
 import com.example.assistant.MusicAssistantEngine
 import com.example.assistant.ParsedSystemCommand
 import com.example.assistant.SearchEffectCategory
 import com.example.assistant.SearchFeedbackCatalog
 import com.example.assistant.SystemIntentKind
+import com.example.data.local.ConversationMessageEntity
 import com.example.data.remote.NewsAndResearchEngine
 import com.example.data.remote.NvidiaMagpieTtsClient
 import com.example.data.remote.NvidiaNimClient
@@ -23,11 +26,16 @@ import com.example.domain.model.OhlcCandle
 import com.example.domain.model.RiskLimits
 import com.example.domain.model.TradingOperatingMode
 import com.example.domain.model.formatModeSummary
+import com.example.plugins.ConnectedPluginConfig
+import com.example.plugins.PluginAuthType
 import com.example.plugins.PluginCatalog
 import com.example.plugins.PluginCategory
+import com.example.plugins.PluginDefinition
+import com.example.plugins.PluginExecutionEngine
 import com.example.security.SecretsConfig
 import com.example.voice.ContextualWakeDetector
 import com.example.voice.JarvisVoiceEngine
+import com.example.voice.VoiceNaturalnessSanitizer
 import com.example.voice.WakeGreetingCatalog
 import com.example.voice.WakeGreetingContext
 import com.example.voice.WakeIntent
@@ -1600,14 +1608,156 @@ class JarvisEngineUnitTest {
             val v: Short = if (i in 6000..9000) 4500 else 0
             bb.putShort(v)
         }
+        val trimmed = trimmedFramesForTest(sampleRate)
+        // Expected active = 3001 frames + 160 lead (10ms) + 576 tail (36ms) ~= 3737 frames << 16000
+        assertTrue("Expected tight trimmed PCM (< 4500 frames), got $trimmed", trimmed in 3500..4500)
+    }
+
+    private fun trimmedFramesForTest(sampleRate: Int): Int {
+        val totalSamples = sampleRate // 1 second = 16000 mono frames
+        val bb = ByteBuffer.allocate(totalSamples * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until totalSamples) {
+            val v: Short = if (i in 6000..9000) 4500 else 0
+            bb.putShort(v)
+        }
         val trimmed = NvidiaMagpieTtsClient(OkHttpClient()).trimSilenceEdges(
             pcm = bb.array(),
             sampleRateHz = sampleRate,
             channels = 1,
             bitsPerSample = 16
         )
-        val trimmedFrames = trimmed.size / 2
-        // Expected active = 3001 frames + 160 lead (10ms) + 576 tail (36ms) ~= 3737 frames << 16000
-        assertTrue("Expected tight trimmed PCM (< 4500 frames), got $trimmedFrames", trimmedFrames in 3500..4500)
+        return trimmed.size / 2
+    }
+
+    @Test
+    fun `memory consolidator extracts durable facts, strips memory tags, and maintains rolling summaries`() {
+        val rawAi = "Got it Rocky. [MEMORY:trading|Trades EUR/USD using Thinkorswim and IBKR] Let's check the chart."
+        val parsed = MemoryConsolidator.extractAndStripMemoryTags(rawAi)
+        assertEquals("Got it Rocky.  Let's check the chart.", parsed.cleanText)
+        assertEquals(1, parsed.extractedFacts.size)
+        assertEquals("trading", parsed.extractedFacts.first().category)
+        assertTrue(parsed.extractedFacts.first().summary.contains("Thinkorswim"))
+
+        val extracted = MemoryConsolidator.extractDurableFacts(
+            "My name is Rocky and I trade EUR/USD on Thinkorswim with max risk 1.5% per trade"
+        )
+        assertTrue(extracted.any { it.category == "identity" && it.summary.contains("Rocky") })
+        assertTrue(extracted.any { it.category == "trading" && it.summary.contains("thinkorswim", ignoreCase = true) })
+        assertTrue(extracted.any { it.category == "strategy" && it.summary.contains("1.5%") })
+
+        val longMessages = (1..18).map { i ->
+            ConversationMessageEntity(
+                id = i.toLong(),
+                role = if (i % 2 == 1) "user" else "assistant",
+                content = if (i % 2 == 1) "Message turn $i about EUR/USD risk math" else "Verified reply $i",
+                modelUsed = "nvidia/nemotron",
+                isVoice = true,
+                toolSummary = if (i % 2 == 0) "Web Lookup" else null,
+                timestampMs = i * 1000L
+            )
+        }
+        val rolling = MemoryConsolidator.buildRollingSummary(longMessages, existingSummary = null, liveWindowSize = 12)
+        assertNotNull(rolling)
+        assertEquals(6, rolling!!.messageCountCovered)
+        assertTrue(rolling.summary.contains("Rolling thread summary"))
+        assertTrue(rolling.summary.contains("Message turn 1"))
+
+        val archived = MemoryConsolidator.buildSessionArchiveSummary(longMessages, rolling.summary)
+        assertNotNull(archived)
+        assertTrue(archived!!.contains("Message turn 17"))
+    }
+
+    @Test
+    fun `tool execution handles multi-step chaining and defaults empty open chrome urls`() {
+        val (_, chromeActions) = JarvisSystemAssistant.extractAndStripAiActions("[ACTION:OPEN_CHROME]")
+        assertEquals(1, chromeActions.size)
+        assertEquals(SystemIntentKind.OPEN_URL, chromeActions.first().kind)
+        assertEquals("https://www.google.com", chromeActions.first().primaryArg)
+
+        val chain = JarvisSystemAssistant.parseCommands("check EUR/USD on TradingView, screenshot it, send to Telegram")
+        assertEquals(3, chain.size)
+        assertEquals(SystemIntentKind.PLATFORM_SEARCH, chain[0].kind)
+        assertEquals("tradingview", chain[0].primaryArg)
+        assertEquals("EUR/USD", chain[0].secondaryArg)
+        assertEquals(SystemIntentKind.GLOBAL_NAV, chain[1].kind)
+        assertEquals("screenshot", chain[1].primaryArg)
+        assertEquals(SystemIntentKind.SHARE_TO_APP, chain[2].kind)
+        assertEquals("Telegram", chain[2].primaryArg)
+    }
+
+    @Test
+    fun `app ui flow guide provides verified playbooks and knowledge routing catches niche technicals`() {
+        val tosMatches = AppUiFlowGuide.findMatchingPlaybooks("How do I set a bracket order in Thinkorswim order ticket?")
+        assertTrue(tosMatches.any { it.id == "thinkorswim_order_ticket" })
+
+        val ibkrMatches = AppUiFlowGuide.findMatchingPlaybooks("Where is Mosaic vs Classic layout in IBKR TWS?")
+        assertTrue(ibkrMatches.any { it.id == "ibkr_tws_layout" })
+
+        val contextBlock = AppUiFlowGuide.formatContextForModel("Open IBKR TWS and check BookTrader")
+        assertTrue(contextBlock.contains("Interactive Brokers"))
+        assertTrue(contextBlock.contains("Transmit"))
+
+        assertTrue(JarvisCommandCoordinator.isOnlineOrKnowledgeQuery("Check custom indicator Pine Script v5 repainting edge case"))
+        assertTrue(JarvisCommandCoordinator.isOnlineOrKnowledgeQuery("Show me the math for Kelly criterion and VWAP"))
+    }
+
+    @Test
+    fun `private api plugin engine builds configurable headers, urls, and body payloads`() {
+        val engine = PluginExecutionEngine(OkHttpClient())
+        val config = ConnectedPluginConfig(
+            pluginId = "private_desk",
+            accountLabel = "Desk",
+            apiToken = "secret-key-99",
+            endpointUrl = "https://desk.internal/api/signal",
+            httpMethod = "POST",
+            authHeaderName = "X-Desk-Key",
+            authPrefix = "",
+            customHeadersJson = """{"X-Env":"prod","X-Client":"zyrax"}""",
+            bodyTemplate = """{"symbol":"{{prompt}}","mode":"live"}"""
+        )
+        val plugin = PluginDefinition(
+            id = "private_desk",
+            name = "Desk Signal API",
+            category = PluginCategory.CUSTOM,
+            description = "Proprietary API",
+            capabilities = listOf("Signals"),
+            triggerKeywords = listOf("desk signal"),
+            authType = PluginAuthType.API_ENDPOINT_AND_KEY,
+            docsUrl = "",
+            defaultEndpointUrl = "https://desk.internal/api/signal"
+        )
+        val urlGet = engine.interpolateEndpointUrl("https://desk.internal/v1?sym={{query}}", "EUR/USD", "GET")
+        assertEquals("https://desk.internal/v1?sym=EUR%2FUSD", urlGet)
+
+        val body = engine.buildBodyPayload(config, plugin, "EUR/USD breakout")
+        assertEquals("""{"symbol":"EUR/USD breakout","mode":"live"}""", body)
+
+        val request = engine.buildConfiguredRequest(config.endpointUrl, config.httpMethod, config, plugin, "EUR/USD")
+        assertEquals("POST", request.method)
+        assertEquals("secret-key-99", request.header("X-Desk-Key"))
+        assertEquals("prod", request.header("X-Env"))
+        assertEquals("zyrax", request.header("X-Client"))
+    }
+
+    @Test
+    fun `voice naturalness sanitizer strips ai speak and dynamic nicknames update wake detection`() {
+        val raw = "Certainly! **Here's a structured breakdown:**\n- Item one\n- Item two\nLet me know if you need anything else!"
+        val clean = VoiceNaturalnessSanitizer.cleanForVoice(raw)
+        assertFalse(clean.contains("**"))
+        assertFalse(clean.contains("Certainly", ignoreCase = true))
+        assertFalse(clean.contains("Let me know if you need", ignoreCase = true))
+        assertTrue(clean.contains("Item one"))
+
+        try {
+            ContextualWakeDetector.setCustomNicknames(listOf("Atlas", "Nova"))
+            val atlasWake = ContextualWakeDetector.evaluate("Hey Atlas check gold price")
+            assertEquals(WakeIntent.DIRECT_WAKE, atlasWake.intent)
+            assertEquals("check gold price", atlasWake.remainder)
+
+            val removedDefaultWake = ContextualWakeDetector.evaluate("Zee open Chrome")
+            assertEquals(WakeIntent.NONE, removedDefaultWake.intent)
+        } finally {
+            ContextualWakeDetector.resetDefaultNicknames()
+        }
     }
 }

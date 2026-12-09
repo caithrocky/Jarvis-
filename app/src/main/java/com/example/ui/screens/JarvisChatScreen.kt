@@ -21,8 +21,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
@@ -30,10 +34,13 @@ import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -76,8 +83,11 @@ fun JarvisChatScreen(
     onOrbTap: () -> Unit,
     onToggleMicMute: () -> Unit,
     onInterruptSpeech: () -> Unit,
+    onAddMemory: (String, String) -> Unit = { _, _ -> },
+    onUpdateMemory: (Long, String) -> Unit = { _, _ -> },
     onDeleteMemory: (Long) -> Unit,
     onClearMemories: () -> Unit,
+    onClearSummary: () -> Unit = {},
     onExportMemoriesText: () -> String,
     onClearChat: () -> Unit
 ) {
@@ -156,7 +166,12 @@ fun JarvisChatScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Memory: ${if (settings.memoryEnabled) "${memories.size} stored facts" else "Disabled"} • Live voice & web active",
+                        text = buildString {
+                            append("Memory: ")
+                            append(if (settings.memoryEnabled) "${memories.size} stored facts" else "Disabled")
+                            if (uiState.rollingSummary.isNotBlank()) append(" • Thread summary active")
+                            append(" • Live voice & web")
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = jc.mutedSlate
                     )
@@ -301,6 +316,11 @@ fun JarvisChatScreen(
     }
 
     if (showMemoryDialog) {
+        var newFactText by remember { mutableStateOf("") }
+        var newFactCategory by remember { mutableStateOf("preference") }
+        var editingMemory by remember { mutableStateOf<MemoryFactEntity?>(null) }
+        var editMemoryText by remember { mutableStateOf("") }
+
         AlertDialog(
             onDismissRequest = { showMemoryDialog = false },
             title = {
@@ -329,26 +349,116 @@ fun JarvisChatScreen(
                 }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 430.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
-                        text = "Tell ZYRAX \"remember that...\" anytime in conversation to store facts here.",
+                        text = "Persists facts, preferences, and rolling thread context across sessions.",
                         style = MaterialTheme.typography.bodySmall,
                         color = jc.mutedSlate
                     )
-                    if (memories.isEmpty()) {
-                        Text("No stored memories yet.", style = MaterialTheme.typography.bodyMedium, color = jc.mutedSlate)
-                    } else {
-                        memories.take(8).forEach { mem ->
+
+                    if (uiState.rollingSummary.isNotBlank()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0x3310264C))
+                                .border(1.dp, ArcCyan.copy(alpha = 0.28f), RoundedCornerShape(10.dp))
+                                .padding(10.dp)
+                        ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = mem.summary,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f)
-                                )
+                                Text("Rolling Thread Summary", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                                TextButton(onClick = onClearSummary) {
+                                    Text("Reset", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            Text(
+                                text = uiState.rollingSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFE0ECFF)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newFactText,
+                            onValueChange = { newFactText = it },
+                            label = { Text("Add durable fact or rule") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("add_memory_input")
+                        )
+                        IconButton(
+                            onClick = {
+                                if (newFactText.isNotBlank()) {
+                                    onAddMemory(newFactText.trim(), newFactCategory)
+                                    newFactText = ""
+                                }
+                            },
+                            enabled = newFactText.isNotBlank(),
+                            modifier = Modifier.testTag("add_memory_btn")
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = "Save memory fact", tint = ArcCyan)
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("preference", "trading", "identity", "endpoint").forEach { cat ->
+                            FilterChip(
+                                selected = newFactCategory == cat,
+                                onClick = { newFactCategory = cat },
+                                label = { Text(cat) }
+                            )
+                        }
+                    }
+
+                    if (memories.isEmpty()) {
+                        Text("No stored facts yet.", style = MaterialTheme.typography.bodyMedium, color = jc.mutedSlate)
+                    } else {
+                        memories.take(15).forEach { mem ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0x220D1F3C))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = mem.category.uppercase(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ArcCyan
+                                    )
+                                    Text(
+                                        text = mem.summary,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        editingMemory = mem
+                                        editMemoryText = mem.summary
+                                    }
+                                ) {
+                                    Icon(Icons.Filled.Edit, contentDescription = "Edit memory", tint = ArcCyan)
+                                }
                                 IconButton(onClick = { onDeleteMemory(mem.id) }) {
                                     Icon(Icons.Filled.Delete, contentDescription = "Delete memory", tint = AlertCrimson)
                                 }
@@ -356,8 +466,8 @@ fun JarvisChatScreen(
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onClearMemories) { Text("Clear Memories") }
-                        OutlinedButton(onClick = onClearChat) { Text("Clear Chat") }
+                        OutlinedButton(onClick = onClearMemories) { Text("Clear Facts") }
+                        OutlinedButton(onClick = onClearChat) { Text("Archive & New Chat") }
                     }
                 }
             },
@@ -365,5 +475,35 @@ fun JarvisChatScreen(
                 TextButton(onClick = { showMemoryDialog = false }) { Text("Done") }
             }
         )
+
+        editingMemory?.let { targetMem ->
+            AlertDialog(
+                onDismissRequest = { editingMemory = null },
+                title = { Text("Edit Memory") },
+                text = {
+                    OutlinedTextField(
+                        value = editMemoryText,
+                        onValueChange = { editMemoryText = it },
+                        label = { Text("Memory Fact") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            if (editMemoryText.isNotBlank()) {
+                                onUpdateMemory(targetMem.id, editMemoryText.trim())
+                            }
+                            editingMemory = null
+                        }
+                    ) {
+                        Text("Save")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { editingMemory = null }) { Text("Cancel") }
+                }
+            )
+        }
     }
 }

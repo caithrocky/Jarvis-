@@ -60,20 +60,26 @@ object ContextualWakeDetector {
         "write", "light", "night", "crash", "fresh", "press", "stress"
     )
 
-    private val distinctiveNicknames = setOf("zy", "zee", "rax", "zax", "zyx", "raxxy")
+    val defaultCustomNicknames = listOf("zy", "zee", "rax", "zax")
+
+    @Volatile
+    private var distinctiveNicknames: Set<String> = setOf("zy", "zee", "rax", "zax", "zyx", "raxxy")
     private val universalAssistAliases = setOf("assistant", "ai", "copilot", "boss", "chief", "sir", "partner", "buddy", "z")
-    private val allNicknames = distinctiveNicknames + universalAssistAliases
 
-    private val canonicalAliasPattern =
-        "(?:zyrax|zy|zee|rax|zax|zyx|raxxy|assistant|ai|copilot|boss|chief|sir|partner|buddy|z)"
+    @Volatile
+    private var allNicknames: Set<String> = distinctiveNicknames + universalAssistAliases
 
-    private val wakeLeadPattern =
+    @Volatile
+    private var customAliasAlternatives: String = "zy|zee|rax|zax|zyx|raxxy"
+
+    @Volatile
+    private var canonicalAliasPattern: String = buildCanonicalAliasPattern(distinctiveNicknames)
+
+    private const val wakeLeadPattern =
         "(?:hey|ok|okay|hi|hello|yo|hiya|sup|calling|wake\\s+up|arise|activate|are\\s+you\\s+(?:there|awake|up|listening)|you\\s+there|good\\s+morning|good\\s+afternoon|good\\s+evening|morning|listen(?:\\s+up)?|talk\\s+to\\s+me|speak\\s+to\\s+me|come\\s+in|excuse\\s+me|pardon\\s+me|yes)"
 
-    private val directGreetingRegex = Regex(
-        "^(?:.*\\b)?($wakeLeadPattern)[,\\s]+$canonicalAliasPattern\\b[:,.!?\\s]*(.*)$",
-        RegexOption.IGNORE_CASE
-    )
+    @Volatile
+    private var directGreetingRegex: Regex = buildDirectGreetingRegex(canonicalAliasPattern)
 
     private val standaloneWakePhraseRegex = Regex(
         "^(?:wake\\s+up(?:\\s+please)?|activate(?:\\s+voice)?|attention\\s+please|hey\\s+service|hey\\s+assistant|ok(?:ay)?\\s+assistant|hey\\s+ai|ok(?:ay)?\\s+ai)[,.!?\\s]*(.*)$",
@@ -85,25 +91,72 @@ object ContextualWakeDetector {
         RegexOption.IGNORE_CASE
     )
 
-    private val leadPunctuatedNicknameRegex = Regex(
-        "^(?:zy|zee|rax|zax|zyx|raxxy|z|boss|chief|sir|assistant|buddy|copilot)\\s*[,:]\\s*(.+)$",
+    @Volatile
+    private var leadPunctuatedNicknameRegex: Regex = buildLeadPunctuatedRegex(customAliasAlternatives)
+
+    @Volatile
+    private var leadDistinctiveNicknameRegex: Regex = buildLeadDistinctiveRegex(customAliasAlternatives)
+
+    @Volatile
+    private var trailingPunctuatedRegex: Regex = buildTrailingPunctuatedRegex(canonicalAliasPattern)
+
+    @Volatile
+    private var trailingUnpunctuatedRegex: Regex = buildTrailingUnpunctuatedRegex(customAliasAlternatives)
+
+    @Synchronized
+    fun setCustomNicknames(nicknames: List<String>) {
+        val cleaned = nicknames
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.length >= 2 }
+            .toSet()
+        distinctiveNicknames = cleaned
+        allNicknames = cleaned + universalAssistAliases
+        val escapedList = cleaned.sortedByDescending { it.length }.map { Regex.escape(it) }
+        customAliasAlternatives = escapedList.joinToString("|")
+        canonicalAliasPattern = buildCanonicalAliasPattern(cleaned)
+        directGreetingRegex = buildDirectGreetingRegex(canonicalAliasPattern)
+        leadPunctuatedNicknameRegex = buildLeadPunctuatedRegex(customAliasAlternatives)
+        leadDistinctiveNicknameRegex = buildLeadDistinctiveRegex(customAliasAlternatives)
+        trailingPunctuatedRegex = buildTrailingPunctuatedRegex(canonicalAliasPattern)
+        trailingUnpunctuatedRegex = buildTrailingUnpunctuatedRegex(customAliasAlternatives)
+    }
+
+    fun getCustomNicknames(): List<String> = distinctiveNicknames.toList().sorted()
+
+    fun resetDefaultNicknames() = setCustomNicknames(listOf("zy", "zee", "rax", "zax", "zyx", "raxxy"))
+
+    private fun buildCanonicalAliasPattern(custom: Set<String>): String {
+        val all = (listOf("zyrax") + custom.sortedByDescending { it.length } + universalAssistAliases)
+            .distinct()
+            .joinToString("|") { Regex.escape(it) }
+        return "(?:$all)"
+    }
+
+    private fun buildDirectGreetingRegex(canonicalPat: String) = Regex(
+        "^(?:.*\\b)?($wakeLeadPattern)[,\\s]+$canonicalPat\\b[:,.!?\\s]*(.*)$",
         RegexOption.IGNORE_CASE
     )
 
-    private val leadDistinctiveNicknameRegex = Regex(
-        "^(?:zy|zee|rax|zax|zyx|raxxy)\\s+(.+)$",
+    private fun buildLeadPunctuatedRegex(customAlt: String): Regex {
+        val univ = "z|boss|chief|sir|assistant|buddy|copilot"
+        val combined = if (customAlt.isNotBlank()) "$customAlt|$univ" else univ
+        return Regex("^(?:$combined)\\s*[,:]\\s*(.+)$", RegexOption.IGNORE_CASE)
+    }
+
+    private fun buildLeadDistinctiveRegex(customAlt: String): Regex {
+        if (customAlt.isBlank()) return Regex("^\\b\\B$")
+        return Regex("^(?:$customAlt)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    }
+
+    private fun buildTrailingPunctuatedRegex(canonicalPat: String) = Regex(
+        "^(.+?),\\s*$canonicalPat[.!?]*$",
         RegexOption.IGNORE_CASE
     )
 
-    private val trailingPunctuatedRegex = Regex(
-        "^(.+?),\\s*$canonicalAliasPattern[.!?]*$",
-        RegexOption.IGNORE_CASE
-    )
-
-    private val trailingUnpunctuatedRegex = Regex(
-        "^(.+?)\\s+(?:zyrax|zy|zee|rax|zax|zyx|raxxy|boss|sir)[.!?]*$",
-        RegexOption.IGNORE_CASE
-    )
+    private fun buildTrailingUnpunctuatedRegex(customAlt: String): Regex {
+        val tail = if (customAlt.isNotBlank()) "zyrax|$customAlt|boss|sir" else "zyrax|boss|sir"
+        return Regex("^(.+?)\\s+(?:$tail)[.!?]*$", RegexOption.IGNORE_CASE)
+    }
 
     private val embeddedFullNameRegex = Regex("\\bzyrax\\b", RegexOption.IGNORE_CASE)
 
@@ -146,6 +199,7 @@ object ContextualWakeDetector {
             .removeSuffix("'s")
             .replace(Regex("[^a-z]"), "")
         if (clean.length < 3) return false
+        if (clean in allNicknames) return false
         if (clean in exactNameVariants) return true
         if (clean in nonZyraxStopwords) return false
         if (clean.length !in 4..8) return false

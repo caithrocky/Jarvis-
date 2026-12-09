@@ -60,8 +60,13 @@ data class JarvisUserSettings(
     val allowRoboticLocalTtsFallback: Boolean = false,
     val preferredMusicSourceType: String = "",
     val preferredMusicAppPackage: String = "",
-    val preferredMusicAppLabel: String = ""
+    val preferredMusicAppLabel: String = "",
+    val customNicknames: List<String> = DEFAULT_CUSTOM_NICKNAMES
 ) {
+    companion object {
+        val DEFAULT_CUSTOM_NICKNAMES: List<String> = listOf("Zy", "Rax", "Zee", "Zax")
+    }
+
     val operatingMode: TradingOperatingMode
         get() = when {
             TradingOperatingMode.AUTOMATED in activeOperatingModes -> TradingOperatingMode.AUTOMATED
@@ -120,6 +125,7 @@ class JarvisPreferencesRepository(private val context: Context) {
         val PREFERRED_MUSIC_SOURCE_TYPE = stringPreferencesKey("preferred_music_source_type")
         val PREFERRED_MUSIC_APP_PACKAGE = stringPreferencesKey("preferred_music_app_package")
         val PREFERRED_MUSIC_APP_LABEL = stringPreferencesKey("preferred_music_app_label")
+        val CUSTOM_NICKNAMES_CSV = stringPreferencesKey("custom_wake_nicknames_csv")
     }
 
     val settingsFlow: Flow<JarvisUserSettings> = context.jarvisDataStore.data.map { prefs ->
@@ -204,8 +210,18 @@ class JarvisPreferencesRepository(private val context: Context) {
             allowRoboticLocalTtsFallback = prefs[Keys.ALLOW_ROBOTIC_LOCAL_TTS_FALLBACK] ?: false,
             preferredMusicSourceType = prefs[Keys.PREFERRED_MUSIC_SOURCE_TYPE] ?: "",
             preferredMusicAppPackage = prefs[Keys.PREFERRED_MUSIC_APP_PACKAGE] ?: "",
-            preferredMusicAppLabel = prefs[Keys.PREFERRED_MUSIC_APP_LABEL] ?: ""
+            preferredMusicAppLabel = prefs[Keys.PREFERRED_MUSIC_APP_LABEL] ?: "",
+            customNicknames = parseNicknamesCsv(prefs[Keys.CUSTOM_NICKNAMES_CSV])
         )
+    }
+
+    private fun parseNicknamesCsv(raw: String?): List<String> {
+        if (raw == null) return JarvisUserSettings.DEFAULT_CUSTOM_NICKNAMES
+        if (raw.isBlank()) return emptyList()
+        return raw.split("|")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
     }
 
     suspend fun updateModelId(modelId: String) {
@@ -453,6 +469,58 @@ class JarvisPreferencesRepository(private val context: Context) {
             it.remove(Keys.PREFERRED_MUSIC_SOURCE_TYPE)
             it.remove(Keys.PREFERRED_MUSIC_APP_PACKAGE)
             it.remove(Keys.PREFERRED_MUSIC_APP_LABEL)
+        }
+    }
+
+    suspend fun saveCustomNicknames(nicknames: List<String>) {
+        val cleaned = nicknames
+            .map { it.trim().replace("|", "") }
+            .filter { it.length >= 2 }
+            .distinctBy { it.lowercase() }
+            .take(24)
+        context.jarvisDataStore.edit {
+            it[Keys.CUSTOM_NICKNAMES_CSV] = cleaned.joinToString("|")
+        }
+    }
+
+    suspend fun addCustomNickname(nickname: String) {
+        val clean = nickname.trim().replace("|", "")
+        if (clean.length < 2) return
+        context.jarvisDataStore.edit { prefs ->
+            val cur = parseNicknamesCsv(prefs[Keys.CUSTOM_NICKNAMES_CSV]).toMutableList()
+            if (cur.none { it.equals(clean, ignoreCase = true) }) {
+                cur += clean
+                prefs[Keys.CUSTOM_NICKNAMES_CSV] = cur.take(24).joinToString("|")
+            }
+        }
+    }
+
+    suspend fun updateCustomNickname(oldNickname: String, newNickname: String) {
+        val cleanNew = newNickname.trim().replace("|", "")
+        if (cleanNew.length < 2) return
+        context.jarvisDataStore.edit { prefs ->
+            val cur = parseNicknamesCsv(prefs[Keys.CUSTOM_NICKNAMES_CSV]).toMutableList()
+            val idx = cur.indexOfFirst { it.equals(oldNickname.trim(), ignoreCase = true) }
+            if (idx >= 0) {
+                cur[idx] = cleanNew
+            } else if (cur.none { it.equals(cleanNew, ignoreCase = true) }) {
+                cur += cleanNew
+            }
+            prefs[Keys.CUSTOM_NICKNAMES_CSV] = cur.distinctBy { it.lowercase() }.take(24).joinToString("|")
+        }
+    }
+
+    suspend fun removeCustomNickname(nickname: String) {
+        context.jarvisDataStore.edit { prefs ->
+            val cur = parseNicknamesCsv(prefs[Keys.CUSTOM_NICKNAMES_CSV])
+                .filterNot { it.equals(nickname.trim(), ignoreCase = true) }
+            prefs[Keys.CUSTOM_NICKNAMES_CSV] = cur.joinToString("|")
+        }
+    }
+
+    suspend fun resetDefaultNicknames() {
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.CUSTOM_NICKNAMES_CSV] = JarvisUserSettings.DEFAULT_CUSTOM_NICKNAMES.joinToString("|")
         }
     }
 }

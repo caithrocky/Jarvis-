@@ -100,7 +100,9 @@ enum class SystemIntentKind {
     QUICK_SETTINGS_TILE,
     FIND_PERSON,
     MUSIC_RECOMMEND,
-    MUSIC_CHANGE_SOURCE
+    MUSIC_CHANGE_SOURCE,
+    SHARE_TO_APP,
+    PRIVATE_API
 }
 
 data class ParsedSystemCommand(
@@ -326,7 +328,7 @@ object JarvisSystemAssistant {
     }
 
     private val compoundActionLeadRegex = Regex(
-        "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+|would\\s+you\\s+)?(?:open|launch|start|run|go\\s+to|go\\s+back|go\\s+home|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+(?:up|for)|locate|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|three[- ]?finger|four[- ]?finger|edge\\s+swipe|draw|scroll|pan|swipe|zoom|pinch|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|call|dial|ring|video\\s+call|voice\\s+call|send\\s+(?:a\\s+)?(?:text|message|dm)|study|check|verify|screenshot|screen\\s+shot|screen\\s+capture|take\\s+(?:a\\s+)?screenshot|capture\\s+(?:the\\s+)?(?:screen|screenshot)|snap\\s+(?:a\\s+)?(?:screen|screenshot)|grab\\s+(?:a\\s+)?screenshot)\\b",
+        "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+|would\\s+you\\s+)?(?:open|launch|start|run|go\\s+to|go\\s+back|go\\s+home|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+(?:up|for)|locate|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|three[- ]?finger|four[- ]?finger|edge\\s+swipe|draw|scroll|pan|swipe|zoom|pinch|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|call|dial|ring|video\\s+call|voice\\s+call|send\\s+(?:a\\s+)?(?:text|message|dm)|send|post|forward|study|check|verify|screenshot|screen\\s+shot|screen\\s+capture|take\\s+(?:a\\s+)?screenshot|capture\\s+(?:the\\s+)?(?:screen|screenshot)|snap\\s+(?:a\\s+)?(?:screen|screenshot)|grab\\s+(?:a\\s+)?screenshot)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -371,15 +373,16 @@ object JarvisSystemAssistant {
         if (trimmed.isBlank()) return emptyList()
 
         val separatorRegex = Regex(
-            "(?:\\s*,\\s*then\\s+|\\s+and\\s+then\\s+|\\s+then\\s+|\\s*;\\s*|\\s*,\\s+and\\s+|\\s+and\\s+|\\s*&\\s*)",
+            "(?:\\s*,\\s*then\\s+|\\s+and\\s+then\\s+|\\s+then\\s+|\\s*;\\s*|\\s*,\\s+and\\s+|\\s+and\\s+|\\s*&\\s*|\\s*,\\s+(?=(?:please\\s+|then\\s+)?(?:open|launch|start|check|view|show|inspect|search|look|go|tap|tapp|tab|click|press|type|write|paste|copy|screenshot|screen\\s+shot|capture|take\\s+(?:a\\s+)?screenshot|snap|share|send|post|scroll|read|guide|fill|sign|close|back|home|ask|call|verify)\\b))",
             RegexOption.IGNORE_CASE
         )
         val rawSegments = trimmed.split(separatorRegex).map { it.trim() }.filter { it.isNotBlank() }
-        if (rawSegments.size in 2..4 && rawSegments.all { compoundActionLeadRegex.containsMatchIn(it) }) {
+        if (rawSegments.size in 2..6 && rawSegments.all { compoundActionLeadRegex.containsMatchIn(it) }) {
             var activeMessagingPlatform: String? = null
             var activeSocialPlatform: String? = null
             var activeBrowser = false
             var activeOpenedApp: String? = null
+            var hasScreenshotStep = false
             val parsedList = mutableListOf<ParsedSystemCommand>()
             var consumedAllSegments = false
 
@@ -399,7 +402,8 @@ object JarvisSystemAssistant {
                     inheritedMessagingPlatform = activeMessagingPlatform,
                     inheritedSocialPlatform = activeSocialPlatform,
                     inheritedBrowser = activeBrowser,
-                    inheritedApp = activeOpenedApp
+                    inheritedApp = activeOpenedApp,
+                    hasPriorScreenshot = hasScreenshotStep
                 ) ?: break
 
                 when (parsed.kind) {
@@ -412,6 +416,11 @@ object JarvisSystemAssistant {
                         messagingPlatformNames[appLower]?.let { activeMessagingPlatform = it }
                         if (appLower in socialPlatformNames) {
                             activeSocialPlatform = canonicalSocialPlatformName(appLower)
+                        }
+                    }
+                    SystemIntentKind.GLOBAL_NAV -> {
+                        if (parsed.primaryArg == "screenshot") {
+                            hasScreenshotStep = true
                         }
                     }
                     else -> Unit
@@ -511,8 +520,23 @@ object JarvisSystemAssistant {
         inheritedMessagingPlatform: String?,
         inheritedSocialPlatform: String?,
         inheritedBrowser: Boolean,
-        inheritedApp: String?
+        inheritedApp: String?,
+        hasPriorScreenshot: Boolean = false
     ): ParsedSystemCommand? {
+        val shareToAppMatch = Regex(
+            "^(?:please\\s+)?(?:send|share|post|forward)(?:\\s+(?:it|this|that|screenshot|image))?\\s+(?:to|on|via|in)\\s+(telegram|whatsapp|whats\\s+app|discord|slack|instagram|snapchat|gmail|messages|sms)(?:\\s+(?:saying|with\\s+caption|:)\\s+(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(seg)
+        if (shareToAppMatch != null && (hasPriorScreenshot || segLower.contains("share ") || segLower.contains("send to ") || segLower.contains("send it to "))) {
+            val rawPlat = shareToAppMatch.groupValues[1].trim().lowercase(Locale.US)
+            val canonical = messagingPlatformNames[rawPlat] ?: rawPlat.replaceFirstChar { it.uppercase() }
+            return ParsedSystemCommand(
+                SystemIntentKind.SHARE_TO_APP,
+                canonical,
+                shareToAppMatch.groupValues[2].trim()
+            )
+        }
+
         parseCommand(seg)?.let { direct ->
             if (direct.kind == SystemIntentKind.SOCIAL_ACTION && direct.secondaryArg.isBlank() && !inheritedSocialPlatform.isNullOrBlank()) {
                 return direct.copy(secondaryArg = inheritedSocialPlatform)
@@ -773,7 +797,7 @@ object JarvisSystemAssistant {
             lower.contains("next step on screen") ||
             lower == "next step"
         ) {
-            return ParsedSystemCommand(SystemIntentKind.GUIDE_SCREEN)
+            return ParsedSystemCommand(SystemIntentKind.GUIDE_SCREEN, trimmed)
         }
 
         when {
@@ -1297,7 +1321,7 @@ object JarvisSystemAssistant {
         }
 
         val topicFirstPlatformMatch = Regex(
-            "(?:search|look\\s+up|find|play)\\s+(.+?)\\s+(?:on|in)\\s+(youtube|yt|google|reddit|x|twitter|tiktok|instagram|github|wikipedia|wiki|amazon|play\\s+store|google\\s+play|binance|tradingview|duckduckgo|facebook|linkedin)$",
+            "(?:search|look\\s+up|find|play|check|view|show|inspect|pull\\s+up)\\s+(.+?)\\s+(?:on|in)\\s+(youtube|yt|google|reddit|x|twitter|tiktok|instagram|github|wikipedia|wiki|amazon|play\\s+store|google\\s+play|binance|tradingview|duckduckgo|facebook|linkedin)$",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (topicFirstPlatformMatch != null) {
@@ -1764,7 +1788,8 @@ object JarvisSystemAssistant {
     private fun isScreenshotPhrase(lower: String): Boolean {
         if (lower in setOf(
                 "ss", "take ss", "take a ss", "shoot screen", "shoot the screen",
-                "screenshot", "screen shot", "screenshot this", "screenshot now",
+                "screenshot", "screen shot", "screenshot it", "screen shot it",
+                "screenshot that", "screen shot that", "screenshot this", "screenshot now",
                 "screenshot the screen", "screenshot my screen", "screenshot this screen",
                 "take a screenshot", "take screenshot", "take a screen shot", "take screen shot",
                 "take a picture of my screen", "take picture of screen", "take photo of screen",
@@ -2317,7 +2342,7 @@ object JarvisSystemAssistant {
                     commands.add(ParsedSystemCommand(SystemIntentKind.GLOBAL_NAV, it))
                 }
                 "READ_SCREEN" -> commands.add(ParsedSystemCommand(SystemIntentKind.READ_SCREEN))
-                "GUIDE_SCREEN" -> commands.add(ParsedSystemCommand(SystemIntentKind.GUIDE_SCREEN))
+                "GUIDE_SCREEN" -> commands.add(ParsedSystemCommand(SystemIntentKind.GUIDE_SCREEN, parts.firstOrNull().orEmpty()))
                 "SIGNUP_ASSIST" -> commands.add(
                     ParsedSystemCommand(
                         SystemIntentKind.SIGNUP_ASSIST,
@@ -2360,16 +2385,23 @@ object JarvisSystemAssistant {
                 "WEB_LOOKUP" -> parts.firstOrNull()?.takeIf { it.isNotBlank() }?.let {
                     commands.add(ParsedSystemCommand(SystemIntentKind.WEB_LOOKUP, it))
                 }
-                "OPEN_URL", "OPEN_CHROME" -> parts.firstOrNull()?.takeIf { it.isNotBlank() }?.let { rawTarget ->
-                    val targetLower = rawTarget.lowercase(Locale.US)
-                    if (targetLower == "chrome" || targetLower == "google chrome") {
-                        commands.add(ParsedSystemCommand(SystemIntentKind.OPEN_APP, "Chrome"))
+                "OPEN_URL", "OPEN_CHROME" -> {
+                    val rawTarget = parts.firstOrNull()?.takeIf { it.isNotBlank() }
+                    if (rawTarget == null) {
+                        commands.add(ParsedSystemCommand(SystemIntentKind.OPEN_URL, DEFAULT_BROWSER_URL))
                     } else {
-                        val resolved = extractDirectUrlOrDomain(rawTarget) ?: websiteDirectory[targetLower]
-                        if (resolved != null) {
-                            commands.add(ParsedSystemCommand(SystemIntentKind.OPEN_URL, resolved))
+                        val targetLower = rawTarget.lowercase(Locale.US)
+                        if (targetLower == "chrome" || targetLower == "google chrome") {
+                            commands.add(ParsedSystemCommand(SystemIntentKind.OPEN_APP, "Chrome"))
+                        } else if (targetLower in setOf("default", "home", "homepage", "newtab", "new tab")) {
+                            commands.add(ParsedSystemCommand(SystemIntentKind.OPEN_URL, DEFAULT_BROWSER_URL))
                         } else {
-                            commands.add(ParsedSystemCommand(SystemIntentKind.OPEN_UNKNOWN_WEBSITE, rawTarget))
+                            val resolved = extractDirectUrlOrDomain(rawTarget) ?: websiteDirectory[targetLower]
+                            if (resolved != null) {
+                                commands.add(ParsedSystemCommand(SystemIntentKind.OPEN_URL, resolved))
+                            } else {
+                                commands.add(ParsedSystemCommand(SystemIntentKind.OPEN_UNKNOWN_WEBSITE, rawTarget))
+                            }
                         }
                     }
                 }
@@ -2572,11 +2604,25 @@ object JarvisSystemAssistant {
                         )
                     )
                 }
+                "SHARE_TO_APP" -> {
+                    val plat = parts.getOrNull(0)?.takeIf { it.isNotBlank() } ?: "Telegram"
+                    val note = parts.getOrElse(1) { "" }
+                    commands.add(ParsedSystemCommand(SystemIntentKind.SHARE_TO_APP, plat, note))
+                }
+                "PRIVATE_API" -> {
+                    val pluginTarget = parts.getOrNull(0)?.trim().orEmpty()
+                    val payload = parts.getOrElse(1) { "" }.trim()
+                    if (pluginTarget.isNotBlank()) {
+                        commands.add(ParsedSystemCommand(SystemIntentKind.PRIVATE_API, pluginTarget, payload))
+                    }
+                }
             }
         }
-        val cleaned = rawReply
-            .replace(actionTagRegex, "")
-            .replace(hudTitleTagRegex, "")
+        val cleaned = MemoryConsolidator.extractAndStripMemoryTags(
+            rawReply
+                .replace(actionTagRegex, "")
+                .replace(hudTitleTagRegex, "")
+        ).cleanText
             .replace(Regex("\\n{3,}"), "\n\n")
             .trim()
         return cleaned to commands
@@ -2616,13 +2662,24 @@ object JarvisSystemAssistant {
             "amazon" -> "Amazon" to "https://www.amazon.com/s?k=$encoded"
             "play store", "google play" -> "Play Store" to "https://play.google.com/store/search?q=$encoded&c=apps"
             "binance" -> "Binance" to "https://www.binance.com/en/markets/overview?q=$encoded"
-            "tradingview" -> "TradingView" to "https://www.tradingview.com/search/?query=$encoded"
+            "tradingview" -> {
+                val compactTicker = query.trim().uppercase(Locale.US).replace(Regex("[/\\s-]"), "")
+                val looksLikeTicker = compactTicker.matches(Regex("^[A-Z0-9]{2,12}$")) && !query.trim().contains(' ')
+                val tvUrl = if (looksLikeTicker) {
+                    "https://www.tradingview.com/chart/?symbol=${Uri.encode(compactTicker)}"
+                } else {
+                    "https://www.tradingview.com/search/?query=$encoded"
+                }
+                "TradingView" to tvUrl
+            }
             "duckduckgo" -> "DuckDuckGo" to "https://duckduckgo.com/?q=$encoded"
             "facebook" -> "Facebook" to "https://www.facebook.com/search/top/?q=$encoded"
             "linkedin" -> "LinkedIn" to "https://www.linkedin.com/search/results/all/?keywords=$encoded"
             else -> "Google" to "https://www.google.com/search?q=$encoded"
         }
     }
+
+    private const val DEFAULT_BROWSER_URL = "https://www.google.com"
 
     fun openWebsiteInChrome(context: Context, rawUrl: String, showFloatingOrb: Boolean = true): SystemExecutionResult {
         val safeUrl = WebKnowledgeClient.sanitizePublicHttpUrl(rawUrl)
@@ -2922,14 +2979,37 @@ object JarvisSystemAssistant {
             }
             SystemIntentKind.GUIDE_SCREEN -> {
                 val guide = JarvisAccessibilityClient.analyzeCurrentFlowStep(context)
-                if (guide == null) {
-                    SystemExecutionResult(
+                val playbook = AppUiFlowGuide.formatGuidedVoiceSummary(
+                    listOfNotNull(command.primaryArg, guide?.spokenGuidance).joinToString(" ")
+                )
+                when {
+                    guide != null && playbook != null -> SystemExecutionResult(
                         handled = true,
-                        replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can inspect the page and guide you step by step (like ID uploads, forms, or verifications).",
+                        replyText = "$playbook Current screen check: ${guide.spokenGuidance}",
+                        actionLabel = "Guided Playbook",
+                        launchedTarget = true
+                    )
+                    guide != null -> SystemExecutionResult(true, guide.spokenGuidance, "Step Guidance", true)
+                    playbook != null -> SystemExecutionResult(true, playbook, "App Flow Guide", true)
+                    else -> SystemExecutionResult(
+                        handled = true,
+                        replyText = "Turn on Screen Helper in Home or Settings first, Sir, or tell me the app screen name (like Thinkorswim order ticket or IBKR TWS) so I can walk you through step by step.",
                         actionLabel = "Screen Helper Needed"
                     )
+                }
+            }
+            SystemIntentKind.SHARE_TO_APP -> {
+                val targetApp = command.primaryArg.ifBlank { "Telegram" }
+                val launched = launchInstalledApp(context, targetApp)
+                if (launched.launchedTarget) {
+                    SystemExecutionResult(
+                        handled = true,
+                        replyText = "Opened $targetApp so you can select the chat and send your screenshot or update, Sir.",
+                        actionLabel = "$targetApp Share",
+                        launchedTarget = true
+                    )
                 } else {
-                    SystemExecutionResult(true, guide.spokenGuidance, "Step Guidance", true)
+                    launched
                 }
             }
             SystemIntentKind.SIGNUP_ASSIST -> handleCredentialAssist(context, command.primaryArg, command.secondaryArg, isSignIn = false)

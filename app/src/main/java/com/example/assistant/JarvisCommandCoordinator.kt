@@ -30,9 +30,11 @@ import com.example.plugins.PluginDefinition
 import com.example.plugins.PluginExecutionEngine
 import com.example.plugins.PluginRepository
 import com.example.security.SecureCredentialStore
+import com.example.voice.ContextualWakeDetector
 import com.example.voice.JarvisFloatingOrbService
 import com.example.voice.JarvisVoiceEngine
 import com.example.voice.SpeakerMatchState
+import com.example.voice.VoiceNaturalnessSanitizer
 import com.example.voice.WakeGreetingCatalog
 import com.example.voice.WakeGreetingContext
 import kotlinx.coroutines.CoroutineScope
@@ -55,13 +57,23 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Calendar
 import java.util.Locale
 
+private data class StepExecutionRecord(
+    val stepNumber: Int,
+    val actionName: String,
+    val target: String,
+    val success: Boolean,
+    val detail: String,
+    val foregroundPackage: String = ""
+)
+
 private data class ContextFetchBundle(
     val indexedMap: String,
     val screenSummary: String?,
     val learnedContext: String?,
     val webResult: com.example.data.remote.WebSearchResult?,
     val history: List<com.example.data.local.ConversationMessageEntity>,
-    val memories: List<com.example.data.local.MemoryFactEntity>
+    val memories: List<com.example.data.local.MemoryFactEntity>,
+    val rollingSummary: String?
 )
 
 private enum class MessageStage {
@@ -207,6 +219,9 @@ class JarvisCommandCoordinator(
     private val _pendingConfirmationSummary = MutableStateFlow<String?>(null)
     val pendingConfirmationSummary: StateFlow<String?> = _pendingConfirmationSummary.asStateFlow()
 
+    private val _rollingSummary = MutableStateFlow("")
+    val rollingSummary: StateFlow<String> = _rollingSummary.asStateFlow()
+
     private val _taskProgress = MutableStateFlow(TaskExecutionProgress())
     val taskProgress: StateFlow<TaskExecutionProgress> = _taskProgress.asStateFlow()
 
@@ -220,6 +235,7 @@ class JarvisCommandCoordinator(
         scope.launch {
             prefsRepo.settingsFlow.collectLatest { settings ->
                 voiceEngine.setFluToleranceEnabled(settings.voiceFluAdaptationEnabled)
+                ContextualWakeDetector.setCustomNicknames(settings.customNicknames)
                 orbLifecycle.setInactivityTimeoutSeconds(settings.orbInactivityTimeoutSeconds)
                 JarvisAccessibilityClient.applyVisualFeedbackSettingsAsync(
                     context = context,
@@ -243,6 +259,23 @@ class JarvisCommandCoordinator(
             }
         }
         scope.launch(Dispatchers.IO) {
+            val savedSummary = runCatching { localRepo.getLatestConversationSummary()?.summary.orEmpty() }.getOrDefault("")
+            val allMsgs = runCatching { localRepo.getAllMessagesSnapshot() }.getOrDefault(emptyList())
+            val warmResult = if (allMsgs.size > 12) {
+                MemoryConsolidator.buildRollingSummary(allMsgs, savedSummary, liveWindowSize = 12)
+            } else null
+            val warmSummary = if (warmResult != null && warmResult.summary.isNotBlank() && warmResult.summary != savedSummary) {
+                localRepo.saveConversationSummary(
+                    summary = warmResult.summary,
+                    messageCountCovered = warmResult.messageCountCovered,
+                    lastMessageTimestampMs = warmResult.lastMessageTimestampMs
+                )
+                warmResult.summary
+            } else {
+                savedSummary
+            }
+            _rollingSummary.value = warmSummary
+
             val greeting = buildFreshGreetingBrief()
             if (_lastUserPrompt.value.isBlank()) {
                 _lastAssistantReply.value = greeting
@@ -675,7 +708,10 @@ class JarvisCommandCoordinator(
                 }
                 val historyJob = async(Dispatchers.IO) { localRepo.getRecentMessages(12) }
                 val memJob = async(Dispatchers.IO) {
-                    if (currentSettings.memoryEnabled) localRepo.getRecentMemories() else emptyList()
+                    if (currentSettings.memoryEnabled) localRepo.getAllMemoriesSnapshot().take(24) else emptyList()
+                }
+                val summaryJob = async(Dispatchers.IO) {
+                    localRepo.getLatestConversationSummary()?.summary?.takeIf { it.isNotBlank() }
                 }
                 val diag = diagJob?.await()
                 val connectedNow = a11yFastConnected ||
@@ -708,7 +744,8 @@ class JarvisCommandCoordinator(
                     learnedContext = learnedJob.await(),
                     webResult = webJob.await(),
                     history = historyJob.await(),
-                    memories = memJob.await()
+                    memories = memJob.await(),
+                    rollingSummary = summaryJob.await()
                 )
             }
 
@@ -719,6 +756,8 @@ class JarvisCommandCoordinator(
             val webContext = webResult?.formatForPrompt()?.takeIf { it.isNotBlank() }
             val history = contextBundle.history
             val memories = contextBundle.memories
+            val rollingSummary = contextBundle.rollingSummary ?: _rollingSummary.value.takeIf { it.isNotBlank() }
+            val appFlowGuide = AppUiFlowGuide.formatContextForModel(prompt, screenSummary.orEmpty())
 
             if (!isOnline && (!canUseLfmOffline || OfflineAssistantEngine.canHandleLocally(prompt, memories, screenSummary))) {
                 val (baseOfflineReply, offlineTag) = OfflineAssistantEngine.answerOffline(
@@ -746,7 +785,10 @@ class JarvisCommandCoordinator(
                 internetSearchContext = webContext,
                 deviceKnowledgeSummary = learnedContext,
                 indexedScreenMap = indexedMap.takeIf { it.isNotBlank() },
-                connectedPluginSummary = buildConnectedPluginsPromptSummary()
+                connectedPluginSummary = buildConnectedPluginsPromptSummary(),
+                rollingConversationSummary = rollingSummary,
+                appFlowGuideContext = appFlowGuide,
+                customNicknames = currentSettings.customNicknames
             )
 
             // Prepare sentence-by-sentence streaming voice pipeline for non-task conversational replies;
@@ -846,6 +888,7 @@ class JarvisCommandCoordinator(
             val toolSummary: String?
             var usedActionOverrideNote = false
             var taskFailed = false
+            var explicitModelFacts: List<ExtractedMemoryFact> = emptyList()
 
             when (result) {
                 is JarvisAiResult.Success -> {
@@ -853,359 +896,33 @@ class JarvisCommandCoordinator(
                     if (!aiSelectedTitle.isNullOrBlank()) {
                         _aiHudHeadline.value = aiSelectedTitle
                     }
-                    val (cleanedReply, rawAiActions) = JarvisSystemAssistant.extractAndStripAiActions(hudStrippedReply)
+                    val (memoryStrippedReply, parsedModelFacts) = MemoryConsolidator.extractAndStripMemoryTags(hudStrippedReply)
+                    explicitModelFacts = parsedModelFacts
+                    val (cleanedReplyRaw, rawAiActions) = JarvisSystemAssistant.extractAndStripAiActions(memoryStrippedReply)
+                    val cleanedReply = VoiceNaturalnessSanitizer.stripAiBoilerplateKeepStructure(cleanedReplyRaw)
                     val parsedAiActions = rawAiActions.filter { isAiActionAllowedForPrompt(prompt, it) }
                     val actionsToRun = if (parsedAiActions.isNotEmpty()) {
                         parsedAiActions
                     } else {
                         JarvisSystemAssistant.parseCommands(prompt)
                     }
-                    val executedActionLabels = mutableListOf<String>()
-                    val actionNotes = mutableListOf<String>()
-                    if (webContext != null) executedActionLabels.add("Web Search")
-
-                    val hasSubstantiveAiAnswer = cleanedReply.isNotBlank() &&
-                        !cleanedReply.equals("Right away, Sir.", ignoreCase = true) &&
-                        !isUncertainOrMissingKnowledgeReply(cleanedReply) &&
-                        cleanedReply.length >= 24
-                    val blockScreenHelperFallback = willLookupOnline ||
-                        webContext != null ||
-                        isOnlineOrKnowledgeQuery(prompt) ||
-                        hasSubstantiveAiAnswer
-
-                    if (actionsToRun.isEmpty() && looksLikeTask && !blockScreenHelperFallback && !OfflineAssistantEngine.isConversationalGreeting(prompt)) {
-                        if (JarvisAccessibilityClient.isConnectedFast(context)) {
-                            updateTaskProgress(TaskStage.EXECUTING, "Autonomous Agent", prompt.take(44))
-                            val (autoOk, autoOutcome) = runAutonomousUiTask(prompt, currentSettings)
-                            executedActionLabels.add("Autonomous UI Agent")
-                            actionNotes.add(autoOutcome)
-                            if (!autoOk) taskFailed = true
-                        } else {
-                            taskFailed = true
-                            executedActionLabels.add("Screen Helper Needed")
-                            actionNotes.add(
-                                "I couldn't run that action automatically yet, Sir — enable ZYRAX Screen Helper in Accessibility Settings or name the exact app or contact step for me."
-                            )
-                        }
-                    } else if (actionsToRun.isNotEmpty()) {
-                        updateTaskProgress(
-                            TaskStage.EXECUTING,
-                            "Executing Actions",
-                            "${actionsToRun.size} step(s) queued",
-                            stepIndex = 0,
-                            totalSteps = actionsToRun.size
-                        )
-                    }
-
-                    for ((index, cmd) in actionsToRun.withIndex()) {
-                        if (abortRequested) break
-                        updateTaskProgress(
-                            TaskStage.EXECUTING,
-                            cmd.kind.name.replace('_', ' '),
-                            cmd.primaryArg.ifBlank { prompt.take(36) },
-                            stepIndex = index + 1,
-                            totalSteps = actionsToRun.size
-                        )
-                        val hasMoreSteps = index < actionsToRun.lastIndex
-                        when (cmd.kind) {
-                            SystemIntentKind.SWITCH_TO_MINI_ORB -> {
-                                val res = handleSwitchToMiniOrb()
-                                executedActionLabels.add(res.second)
-                                actionNotes.add(res.first)
-                            }
-                            SystemIntentKind.OPEN_FULL_APP -> {
-                                val res = handleOpenFullApp()
-                                executedActionLabels.add(res.second)
-                                actionNotes.add(res.first)
-                            }
-                            SystemIntentKind.ORB_CONTROL -> {
-                                val res = handleOrbControl(cmd.primaryArg)
-                                executedActionLabels.add(res.second)
-                                actionNotes.add(res.first)
-                            }
-                            SystemIntentKind.MUTE_MIC -> {
-                                val mute = cmd.primaryArg == "mute"
-                                voiceEngine.setMuted(mute)
-                                executedActionLabels.add("Mic Control")
-                                actionNotes.add(if (mute) "Microphone muted, Sir." else "Microphone unmuted, Sir.")
-                            }
-                            SystemIntentKind.INSTALL_APP -> {
-                                val res = handleAppInstallDiscovery(cmd.primaryArg)
-                                executedActionLabels.add(res.second)
-                                actionNotes.add(res.first)
-                            }
-                            SystemIntentKind.READ_NOTIFICATIONS -> {
-                                val res = handleReadNotifications(prompt)
-                                executedActionLabels.add(res.second)
-                                actionNotes.add(res.first)
-                            }
-                            SystemIntentKind.NEWS_RESEARCH -> {
-                                val (_, cueJob) = launchPreSearchEffect(
-                                    settings = currentSettings,
-                                    category = SearchEffectCategory.NEWS,
-                                    seedHint = cmd.primaryArg.ifBlank { prompt }
-                                )
-                                val briefing = newsEngine.fetchBriefing(cmd.primaryArg.ifBlank { prompt })
-                                cueJob?.join()
-                                executedActionLabels.add("News & Wikipedia")
-                                actionNotes.add(briefing.headlinesSummary)
-                            }
-                            SystemIntentKind.MEDIA_PLAY_SEARCH -> {
-                                val res = executeMusicRequestFlow(cmd.primaryArg, cmd.secondaryArg, currentSettings)
-                                executedActionLabels.add(res.label)
-                                actionNotes.add(res.reply)
-                                if (!res.success) taskFailed = true
-                            }
-                            SystemIntentKind.MUSIC_RECOMMEND -> {
-                                val res = executeMusicRecommendationFlow(cmd.primaryArg, cmd.secondaryArg, currentSettings)
-                                executedActionLabels.add(res.label)
-                                actionNotes.add(res.reply)
-                                if (!res.success) taskFailed = true
-                            }
-                            SystemIntentKind.MUSIC_CHANGE_SOURCE -> {
-                                val res = executeChangeMusicSourceFlow(cmd.primaryArg)
-                                executedActionLabels.add(res.label)
-                                actionNotes.add(res.reply)
-                            }
-                            SystemIntentKind.TEXT_CONTACT -> {
-                                val res = executeCrossPlatformTextFlow(cmd, currentSettings, fromVoice)
-                                executedActionLabels.add(res.second)
-                                actionNotes.add(res.first)
-                            }
-                            SystemIntentKind.FIND_PERSON -> {
-                                val res = executeFindPersonFlow(cmd, currentSettings, fromVoice)
-                                executedActionLabels.add(res.second)
-                                actionNotes.add(res.first)
-                                if (res.second.contains("Needed", ignoreCase = true) ||
-                                    res.second.contains("Not Found", ignoreCase = true) ||
-                                    res.second.contains("Blocked", ignoreCase = true)
-                                ) {
-                                    taskFailed = true
-                                }
-                            }
-                            SystemIntentKind.SOCIAL_ACTION -> {
-                                val res = executeSocialNavigationFlow(cmd)
-                                executedActionLabels.add(res.second)
-                                if (res.first.isNotBlank()) actionNotes.add(res.first)
-                            }
-                            SystemIntentKind.AUTONOMOUS_TASK -> {
-                                val (autoOk, autoOutcome) = runAutonomousUiTask(cmd.primaryArg.ifBlank { prompt }, currentSettings)
-                                executedActionLabels.add("Autonomous UI Agent")
-                                actionNotes.add(autoOutcome)
-                                if (!autoOk) taskFailed = true
-                            }
-                            SystemIntentKind.STUDY_DEVICE -> {
-                                val report = deviceLearningEngine.studyDeviceNow(force = true)
-                                executedActionLabels.add("Device Study")
-                                actionNotes.add(report.summaryMessage)
-                            }
-                            SystemIntentKind.VERIFY_VOICE -> {
-                                val vRes = voiceEngine.verifyOwnerVoiceBurst()
-                                executedActionLabels.add("Voice ID")
-                                actionNotes.add(vRes.detailMessage)
-                            }
-                            SystemIntentKind.OPEN_UNKNOWN_WEBSITE -> {
-                                val (_, cueJob) = launchPreSearchEffect(
-                                    settings = currentSettings,
-                                    category = SearchEffectCategory.GENERAL_WEB,
-                                    seedHint = cmd.primaryArg
-                                )
-                                val found = webClient.findWebsiteUrl(cmd.primaryArg)
-                                cueJob?.join()
-                                if (found != null) {
-                                    val openRes = JarvisSystemAssistant.openWebsiteInChrome(context, found)
-                                    executedActionLabels.add(openRes.actionLabel)
-                                    localRepo.logAiActivity("CHROME_OPEN", "Resolved ${cmd.primaryArg} -> $found")
-                                    if (!openRes.launchedTarget) {
-                                        taskFailed = true
-                                        actionNotes.add(openRes.replyText)
-                                    } else if (hasMoreSteps) {
-                                        waitForAppForeground("chrome", 3600L)
-                                    }
-                                } else {
-                                    awaitingWebsiteLinkFor = cmd.primaryArg
-                                    executedActionLabels.add("Ask Link")
-                                    actionNotes.add("I couldn't find the exact website address for \"${cmd.primaryArg}\", Sir. Tell me the domain and I'll open it in Chrome.")
-                                }
-                            }
-                            SystemIntentKind.WEB_LOOKUP -> {
-                                executedActionLabels.add("Wikipedia & Web Lookup")
-                                if (webResult == null && isOnline) {
-                                    val (_, cueJob) = launchPreSearchEffect(
-                                        settings = currentSettings,
-                                        category = SearchEffectCategory.WIKIPEDIA,
-                                        seedHint = cmd.primaryArg
-                                    )
-                                    val lookup = withTimeoutOrNull(3_000L) {
-                                        webClient.searchWikipediaAndWeb(cmd.primaryArg.ifBlank { prompt })
-                                    }
-                                    cueJob?.join()
-                                    val spokenLookup = lookup?.formatForUserReply().orEmpty()
-                                    if (spokenLookup.isNotBlank()) {
-                                        actionNotes.add("Here's what I found, Sir: $spokenLookup")
-                                    }
-                                }
-                            }
-                            SystemIntentKind.DEVICE_POWER -> {
-                                val powerRes = handleDevicePowerAction(cmd.primaryArg)
-                                executedActionLabels.add(powerRes.label)
-                                actionNotes.add(powerRes.reply)
-                                if (!powerRes.success) taskFailed = true
-                            }
-                            SystemIntentKind.UNLOCK_DEVICE -> {
-                                val unlockRes = initiateDeviceUnlockFlow(currentSettings)
-                                executedActionLabels.add(unlockRes.label)
-                                actionNotes.add(unlockRes.reply)
-                                if (!unlockRes.success) taskFailed = true
-                            }
-                            SystemIntentKind.SCHEDULE_TASK -> {
-                                val schedRes = handleScheduleTask(cmd)
-                                executedActionLabels.add(schedRes.label)
-                                actionNotes.add(schedRes.reply)
-                                if (!schedRes.success) taskFailed = true
-                            }
-                            SystemIntentKind.LIST_AUTOMATIONS -> {
-                                val listRes = handleListAutomations()
-                                executedActionLabels.add(listRes.label)
-                                actionNotes.add(listRes.reply)
-                            }
-                            SystemIntentKind.CANCEL_AUTOMATION -> {
-                                val cancelRes = handleCancelAutomation(cmd.primaryArg)
-                                executedActionLabels.add(cancelRes.label)
-                                actionNotes.add(cancelRes.reply)
-                                if (!cancelRes.success) taskFailed = true
-                            }
-                            SystemIntentKind.VISUAL_FEEDBACK_TOGGLE -> {
-                                val visRes = applyVisualFeedbackToggle(cmd, currentSettings)
-                                executedActionLabels.add(visRes.label)
-                                actionNotes.add(visRes.reply)
-                            }
-                            SystemIntentKind.DEVICE_SETTING_CONTROL -> {
-                                val setRes = handleDeviceSettingControl(cmd.primaryArg, cmd.secondaryArg)
-                                executedActionLabels.add(setRes.label)
-                                actionNotes.add(setRes.reply)
-                                if (!setRes.success) taskFailed = true
-                            }
-                            SystemIntentKind.DELEGATE_CAPABILITY -> {
-                                val delRes = handleDelegateCapability(cmd.primaryArg, cmd.secondaryArg, currentSettings)
-                                executedActionLabels.add(delRes.label)
-                                actionNotes.add(delRes.reply)
-                                if (!delRes.success) taskFailed = true
-                            }
-                            else -> {
-                                if ((cmd.kind == SystemIntentKind.SIGNIN_ASSIST || cmd.kind == SystemIntentKind.SIGNUP_ASSIST) &&
-                                    !verifyOwnerLockIfNeeded(currentSettings, fromVoice, "credential form filling")
-                                ) {
-                                    taskFailed = true
-                                    actionNotes.add("Voiceprint verification required to fill saved credentials under Sir's lock.")
-                                } else if (cmd.kind == SystemIntentKind.TAP_TEXT && JarvisAccessibilityClient.isConnectedFast(context)) {
-                                    val outcome = JarvisAccessibilityClient.clickNodeByTextSmart(context, cmd.primaryArg, allowAutoScroll = true)
-                                    executedActionLabels.add("Screen Tap")
-                                    localRepo.logAiActivity("SYSTEM_ACTION", "Screen Tap: ${outcome.message}")
-                                    if (!outcome.success) {
-                                        taskFailed = true
-                                        actionNotes.add(outcome.message)
-                                    } else if (hasMoreSteps) {
-                                        delay(240L)
-                                    }
-                                } else if (cmd.kind == SystemIntentKind.SCROLL_TO_TEXT && JarvisAccessibilityClient.isConnectedFast(context)) {
-                                    val outcome = JarvisAccessibilityClient.scrollAndFindText(context, cmd.primaryArg)
-                                    executedActionLabels.add("Scroll & Find")
-                                    localRepo.logAiActivity("SYSTEM_ACTION", "Scroll & Find: ${outcome.message}")
-                                    if (!outcome.success) {
-                                        taskFailed = true
-                                        actionNotes.add(outcome.message)
-                                    } else if (hasMoreSteps) {
-                                        delay(240L)
-                                    }
-                                } else {
-                                    val connectedNow = JarvisAccessibilityClient.isConnectedFast(context)
-                                    val beforePkg = if (connectedNow) JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty() else ""
-                                    val outcome = JarvisSystemAssistant.execute(context, cmd)
-                                    if (outcome.actionLabel.isNotBlank()) {
-                                        executedActionLabels.add(outcome.actionLabel)
-                                        localRepo.logAiActivity("SYSTEM_ACTION", "${outcome.actionLabel}: ${outcome.replyText}")
-                                    }
-                                    if (cmd.kind == SystemIntentKind.OPEN_APP && outcome.launchedTarget) {
-                                        deviceLearningEngine.recordAppInteraction(cmd.primaryArg)
-                                    }
-                                    if (!outcome.launchedTarget && cmd.kind in setOf(
-                                            SystemIntentKind.SET_ALARM,
-                                            SystemIntentKind.SET_TIMER,
-                                            SystemIntentKind.ADD_CALENDAR_EVENT
-                                        )
-                                    ) {
-                                        val capName = when (cmd.kind) {
-                                            SystemIntentKind.SET_ALARM -> "clock alarm"
-                                            SystemIntentKind.SET_TIMER -> "timer clock"
-                                            else -> "calendar"
-                                        }
-                                        val offer = offerAppDownload(capName, capName)
-                                        executedActionLabels.add(offer.label)
-                                        actionNotes.add(offer.reply)
-                                    } else {
-                                        val isActionableKind = cmd.kind in setOf(
-                                            SystemIntentKind.OPEN_APP,
-                                            SystemIntentKind.OPEN_URL,
-                                            SystemIntentKind.PLATFORM_SEARCH,
-                                            SystemIntentKind.WEB_SEARCH,
-                                            SystemIntentKind.SIGNIN_ASSIST,
-                                            SystemIntentKind.SIGNUP_ASSIST,
-                                            SystemIntentKind.TAP_TEXT,
-                                            SystemIntentKind.TYPE_TEXT,
-                                            SystemIntentKind.PASTE_TEXT,
-                                            SystemIntentKind.COPY_TEXT,
-                                            SystemIntentKind.EDIT_TEXT_ACTION,
-                                            SystemIntentKind.LONG_PRESS_TEXT,
-                                            SystemIntentKind.DOUBLE_TAP_TEXT,
-                                            SystemIntentKind.TRIPLE_TAP_TEXT,
-                                            SystemIntentKind.DRAG_DROP,
-                                            SystemIntentKind.SLIDER_SCRUB,
-                                            SystemIntentKind.PERFORM_GESTURE,
-                                            SystemIntentKind.QUICK_SETTINGS_TILE,
-                                            SystemIntentKind.SCROLL_TO_TEXT,
-                                            SystemIntentKind.SCROLL_REGION,
-                                            SystemIntentKind.PRESS_KEY,
-                                            SystemIntentKind.CLICK_NODE_INDEX,
-                                            SystemIntentKind.SEARCH_IN_APP,
-                                            SystemIntentKind.GLOBAL_NAV,
-                                            SystemIntentKind.SCROLL_SCREEN,
-                                            SystemIntentKind.FREE_ROAM_SCROLL,
-                                            SystemIntentKind.MULTI_TOUCH,
-                                            SystemIntentKind.APP_SETTINGS,
-                                            SystemIntentKind.OPEN_SETTINGS,
-                                            SystemIntentKind.MEDIA_PLAY_SEARCH,
-                                            SystemIntentKind.OPEN_CAMERA,
-                                            SystemIntentKind.OPEN_VIDEO_CAMERA,
-                                            SystemIntentKind.OPEN_MAPS,
-                                            SystemIntentKind.CALL_DIAL,
-                                            SystemIntentKind.SEND_SMS,
-                                            SystemIntentKind.SEND_EMAIL,
-                                            SystemIntentKind.SET_ALARM,
-                                            SystemIntentKind.SET_TIMER
-                                        )
-                                        if (outcome.launchedTarget &&
-                                            cmd.kind in setOf(SystemIntentKind.OPEN_APP, SystemIntentKind.OPEN_URL, SystemIntentKind.PLATFORM_SEARCH, SystemIntentKind.WEB_SEARCH)
-                                        ) {
-                                            val waitTarget = if (cmd.kind == SystemIntentKind.OPEN_APP) cmd.primaryArg else "chrome"
-                                            val maxWait = if (hasMoreSteps) 3600L else 2200L
-                                            val entered = waitForAppForeground(waitTarget, maxWait, beforePkg)
-                                            if (hasMoreSteps) {
-                                                delay(260L)
-                                            }
-                                            if (connectedNow && !entered && cmd.kind == SystemIntentKind.OPEN_APP && !waitTarget.equals("zyrax", ignoreCase = true)) {
-                                                taskFailed = true
-                                                actionNotes.add("I tried opening ${cmd.primaryArg}, Sir, but Android hasn't brought it onto the screen yet (check if your screen is locked or allow Background Pop-up permission for ZYRAX).")
-                                            }
-                                        } else if (isActionableKind && !outcome.launchedTarget && outcome.replyText.isNotBlank()) {
-                                            taskFailed = true
-                                            actionNotes.add(outcome.replyText)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    val actionExec = executePlannedActionsChain(
+                        prompt = prompt,
+                        actionsToRun = actionsToRun,
+                        cleanedReply = cleanedReply,
+                        currentSettings = currentSettings,
+                        fromVoice = fromVoice,
+                        looksLikeTask = looksLikeTask,
+                        willLookupOnline = willLookupOnline,
+                        webResult = webResult,
+                        webContext = webContext,
+                        a11yFastConnected = a11yFastConnected,
+                        isOnline = isOnline
+                    )
+                    val executedActionLabels = actionExec.executedActionLabels
+                    val actionNotes = actionExec.actionNotes
+                    val stepRecords = actionExec.stepRecords
+                    if (actionExec.taskFailed) taskFailed = true
 
                     val uncertainModelAnswer = actionNotes.isEmpty() &&
                         actionsToRun.isEmpty() &&
@@ -1230,16 +947,37 @@ class JarvisCommandCoordinator(
                         }
                     }
 
+                    // Action Feedback Loop: report real step outcomes back to the model so it knows what succeeded/failed without asking the user
+                    val synthesizedActionReply = if (stepRecords.isNotEmpty() && isOnline) {
+                        synthesizeActionFeedbackReply(
+                            userPrompt = prompt,
+                            records = stepRecords,
+                            baseSnapshot = snapshot,
+                            modelId = currentSettings.selectedModelId
+                        )
+                    } else null
+
                     val baseReply = cleanedReply.ifBlank { "Right away, Sir." }
-                    if (actionNotes.isNotEmpty()) {
-                        usedActionOverrideNote = true
-                        replyText = actionNotes.last()
-                    } else if (resolvedFallbackReply != null) {
-                        usedActionOverrideNote = true
-                        replyText = resolvedFallbackReply
-                    } else {
-                        replyText = baseReply
+                    val rawFinalReply = when {
+                        !synthesizedActionReply.isNullOrBlank() -> {
+                            usedActionOverrideNote = true
+                            synthesizedActionReply
+                        }
+                        stepRecords.size > 1 -> {
+                            usedActionOverrideNote = true
+                            buildDeterministicMultiStepSummary(stepRecords)
+                        }
+                        actionNotes.isNotEmpty() -> {
+                            usedActionOverrideNote = true
+                            actionNotes.last()
+                        }
+                        resolvedFallbackReply != null -> {
+                            usedActionOverrideNote = true
+                            resolvedFallbackReply
+                        }
+                        else -> baseReply
                     }
+                    replyText = VoiceNaturalnessSanitizer.stripAiBoilerplateKeepStructure(rawFinalReply).ifBlank { rawFinalReply }
 
                     // Flush remaining prose into streaming speech session if no action override replaced it
                     if (allowStreamingProse && streamSpeechToken != -1 && !usedActionOverrideNote && !taskFailed) {
@@ -1331,6 +1069,12 @@ class JarvisCommandCoordinator(
                 isVoice = fromVoice,
                 toolSummary = toolSummary
             )
+            consolidateMemoryAndRollingSummaryAsync(
+                prompt = prompt,
+                replyText = replyText,
+                memoryEnabled = currentSettings.memoryEnabled,
+                explicitFacts = explicitModelFacts
+            )
 
             _isProcessing.value = false
             _streamingReply.value = ""
@@ -1348,7 +1092,7 @@ class JarvisCommandCoordinator(
                         voiceEngine.interruptSpeech()
                     }
                     preSearchCueJob?.join()
-                    voiceEngine.speak(replyText.take(780), followUpListen = fromVoice)
+                    voiceEngine.speak(VoiceNaturalnessSanitizer.cleanForVoice(replyText).ifBlank { replyText }.take(780), followUpListen = fromVoice)
                 }
             } else {
                 voiceEngine.onCommandHandlingFinished(expectFollowUp = fromVoice)
@@ -1360,6 +1104,435 @@ class JarvisCommandCoordinator(
                 scheduleHudHeadlineClear()
             }
         }
+    }
+
+    private data class PlannedActionsExecutionResult(
+        val executedActionLabels: MutableList<String>,
+        val actionNotes: MutableList<String>,
+        val stepRecords: List<StepExecutionRecord>,
+        val taskFailed: Boolean
+    )
+
+    private suspend fun executePlannedActionsChain(
+        prompt: String,
+        actionsToRun: List<ParsedSystemCommand>,
+        cleanedReply: String,
+        currentSettings: JarvisUserSettings,
+        fromVoice: Boolean,
+        looksLikeTask: Boolean,
+        willLookupOnline: Boolean,
+        webResult: com.example.data.remote.WebSearchResult?,
+        webContext: String?,
+        a11yFastConnected: Boolean,
+        isOnline: Boolean
+    ): PlannedActionsExecutionResult {
+        val executedActionLabels = mutableListOf<String>()
+        val actionNotes = mutableListOf<String>()
+        val stepRecords = mutableListOf<StepExecutionRecord>()
+        var taskFailed = false
+        var prevScreenshotSuccess = false
+        var prerequisiteBlocked = false
+        if (webContext != null) executedActionLabels.add("Web Search")
+
+        val hasSubstantiveAiAnswer = cleanedReply.isNotBlank() &&
+            !cleanedReply.equals("Right away, Sir.", ignoreCase = true) &&
+            !isUncertainOrMissingKnowledgeReply(cleanedReply) &&
+            cleanedReply.length >= 24
+        val blockScreenHelperFallback = willLookupOnline ||
+            webContext != null ||
+            isOnlineOrKnowledgeQuery(prompt) ||
+            hasSubstantiveAiAnswer
+
+        if (actionsToRun.isEmpty() && looksLikeTask && !blockScreenHelperFallback && !OfflineAssistantEngine.isConversationalGreeting(prompt)) {
+            if (JarvisAccessibilityClient.isConnectedFast(context)) {
+                updateTaskProgress(TaskStage.EXECUTING, "Autonomous Agent", prompt.take(44))
+                val (autoOk, autoOutcome) = runAutonomousUiTask(prompt, currentSettings)
+                executedActionLabels.add("Autonomous UI Agent")
+                actionNotes.add(autoOutcome)
+                stepRecords.add(StepExecutionRecord(1, "AUTONOMOUS_TASK", prompt.take(48), autoOk, autoOutcome))
+                if (!autoOk) taskFailed = true
+            } else {
+                taskFailed = true
+                executedActionLabels.add("Screen Helper Needed")
+                val screenNeededMsg = "I couldn't run that action automatically yet, Sir — enable ZYRAX Screen Helper in Accessibility Settings or name the exact app or contact step for me."
+                actionNotes.add(screenNeededMsg)
+                stepRecords.add(StepExecutionRecord(1, "AUTONOMOUS_TASK", prompt.take(48), false, screenNeededMsg))
+            }
+        } else if (actionsToRun.isNotEmpty()) {
+            updateTaskProgress(
+                TaskStage.EXECUTING,
+                "Executing Actions",
+                "${actionsToRun.size} step(s) queued",
+                stepIndex = 0,
+                totalSteps = actionsToRun.size
+            )
+        }
+
+        for ((index, cmd) in actionsToRun.withIndex()) {
+            if (abortRequested || prerequisiteBlocked) break
+            updateTaskProgress(
+                TaskStage.EXECUTING,
+                cmd.kind.name.replace('_', ' '),
+                cmd.primaryArg.ifBlank { prompt.take(36) },
+                stepIndex = index + 1,
+                totalSteps = actionsToRun.size
+            )
+            val hasMoreSteps = index < actionsToRun.lastIndex
+            var stepOk = true
+            var stepLabel = cmd.kind.name
+            var stepDetail = ""
+
+            when (cmd.kind) {
+                SystemIntentKind.SWITCH_TO_MINI_ORB -> {
+                    val res = handleSwitchToMiniOrb()
+                    stepOk = res.second != "Overlay Permission Needed"
+                    stepLabel = res.second
+                    stepDetail = res.first
+                }
+                SystemIntentKind.OPEN_FULL_APP -> {
+                    val res = handleOpenFullApp()
+                    stepLabel = res.second
+                    stepDetail = res.first
+                }
+                SystemIntentKind.ORB_CONTROL -> {
+                    val res = handleOrbControl(cmd.primaryArg)
+                    stepLabel = res.second
+                    stepDetail = res.first
+                }
+                SystemIntentKind.MUTE_MIC -> {
+                    val mute = cmd.primaryArg == "mute"
+                    voiceEngine.setMuted(mute)
+                    stepLabel = "Mic Control"
+                    stepDetail = if (mute) "Microphone muted, Sir." else "Microphone unmuted, Sir."
+                }
+                SystemIntentKind.INSTALL_APP -> {
+                    val res = handleAppInstallDiscovery(cmd.primaryArg)
+                    stepLabel = res.second
+                    stepDetail = res.first
+                }
+                SystemIntentKind.READ_NOTIFICATIONS -> {
+                    val res = handleReadNotifications(prompt)
+                    stepOk = res.second != "Notification Access"
+                    stepLabel = res.second
+                    stepDetail = res.first
+                }
+                SystemIntentKind.NEWS_RESEARCH -> {
+                    val (_, cueJob) = launchPreSearchEffect(
+                        settings = currentSettings,
+                        category = SearchEffectCategory.NEWS,
+                        seedHint = cmd.primaryArg.ifBlank { prompt }
+                    )
+                    val briefing = newsEngine.fetchBriefing(cmd.primaryArg.ifBlank { prompt })
+                    cueJob?.join()
+                    stepLabel = "News & Wikipedia"
+                    stepDetail = briefing.headlinesSummary
+                }
+                SystemIntentKind.MEDIA_PLAY_SEARCH -> {
+                    val res = executeMusicRequestFlow(cmd.primaryArg, cmd.secondaryArg, currentSettings)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.MUSIC_RECOMMEND -> {
+                    val res = executeMusicRecommendationFlow(cmd.primaryArg, cmd.secondaryArg, currentSettings)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.MUSIC_CHANGE_SOURCE -> {
+                    val res = executeChangeMusicSourceFlow(cmd.primaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.TEXT_CONTACT -> {
+                    val res = executeCrossPlatformTextFlow(cmd, currentSettings, fromVoice)
+                    stepOk = !res.second.contains("Needed", ignoreCase = true) && !res.second.contains("Blocked", ignoreCase = true)
+                    stepLabel = res.second
+                    stepDetail = res.first
+                }
+                SystemIntentKind.FIND_PERSON -> {
+                    val res = executeFindPersonFlow(cmd, currentSettings, fromVoice)
+                    stepOk = !res.second.contains("Needed", ignoreCase = true) &&
+                        !res.second.contains("Not Found", ignoreCase = true) &&
+                        !res.second.contains("Blocked", ignoreCase = true)
+                    stepLabel = res.second
+                    stepDetail = res.first
+                }
+                SystemIntentKind.SOCIAL_ACTION -> {
+                    val res = executeSocialNavigationFlow(cmd)
+                    stepOk = !res.second.contains("Needed", ignoreCase = true)
+                    stepLabel = res.second
+                    stepDetail = res.first
+                }
+                SystemIntentKind.AUTONOMOUS_TASK -> {
+                    val (autoOk, autoOutcome) = runAutonomousUiTask(cmd.primaryArg.ifBlank { prompt }, currentSettings)
+                    stepOk = autoOk
+                    stepLabel = "Autonomous UI Agent"
+                    stepDetail = autoOutcome
+                }
+                SystemIntentKind.STUDY_DEVICE -> {
+                    val report = deviceLearningEngine.studyDeviceNow(force = true)
+                    stepLabel = "Device Study"
+                    stepDetail = report.summaryMessage
+                }
+                SystemIntentKind.VERIFY_VOICE -> {
+                    val vRes = voiceEngine.verifyOwnerVoiceBurst()
+                    stepLabel = "Voice ID"
+                    stepDetail = vRes.detailMessage
+                }
+                SystemIntentKind.PRIVATE_API -> {
+                    val apiRes = executePrivateApiAction(cmd.primaryArg, cmd.secondaryArg.ifBlank { prompt })
+                    stepOk = apiRes.success
+                    stepLabel = apiRes.label
+                    stepDetail = apiRes.reply
+                }
+                SystemIntentKind.GUIDE_SCREEN -> {
+                    val guideOutcome = executeGuideScreenWithPlaybookFallback(
+                        prompt = prompt,
+                        commandsCount = actionsToRun.size
+                    )
+                    if (guideOutcome != null) {
+                        stepOk = guideOutcome.success
+                        stepLabel = guideOutcome.label
+                        stepDetail = guideOutcome.reply
+                    } else {
+                        stepLabel = "Screen Guide"
+                    }
+                }
+                SystemIntentKind.SHARE_TO_APP -> {
+                    if (prevScreenshotSuccess) {
+                        delay(550L)
+                    }
+                    val exec = JarvisSystemAssistant.execute(context, cmd)
+                    stepOk = exec.launchedTarget
+                    stepLabel = exec.actionLabel.ifBlank { "Share" }
+                    stepDetail = exec.replyText
+                    if (exec.launchedTarget && hasMoreSteps) {
+                        waitForAppForeground(cmd.primaryArg.ifBlank { "telegram" }, 3400L)
+                        delay(240L)
+                    }
+                }
+                SystemIntentKind.OPEN_UNKNOWN_WEBSITE -> {
+                    val (_, cueJob) = launchPreSearchEffect(
+                        settings = currentSettings,
+                        category = SearchEffectCategory.GENERAL_WEB,
+                        seedHint = cmd.primaryArg
+                    )
+                    val found = webClient.findWebsiteUrl(cmd.primaryArg)
+                    cueJob?.join()
+                    if (found != null) {
+                        val openRes = JarvisSystemAssistant.openWebsiteInChrome(context, found)
+                        stepLabel = openRes.actionLabel
+                        stepOk = openRes.launchedTarget
+                        stepDetail = openRes.replyText
+                        localRepo.logAiActivity("CHROME_OPEN", "Resolved ${cmd.primaryArg} -> $found")
+                        if (openRes.launchedTarget && hasMoreSteps) {
+                            waitForAppForeground("chrome", 3600L)
+                            delay(240L)
+                        }
+                    } else {
+                        awaitingWebsiteLinkFor = cmd.primaryArg
+                        stepOk = false
+                        stepLabel = "Ask Link"
+                        stepDetail = "I couldn't find the exact website address for \"${cmd.primaryArg}\", Sir. Tell me the domain and I'll open it in Chrome."
+                    }
+                }
+                SystemIntentKind.WEB_LOOKUP -> {
+                    stepLabel = "Wikipedia & Web Lookup"
+                    if (webResult == null && isOnline) {
+                        val (_, cueJob) = launchPreSearchEffect(
+                            settings = currentSettings,
+                            category = SearchEffectCategory.WIKIPEDIA,
+                            seedHint = cmd.primaryArg
+                        )
+                        val lookup = withTimeoutOrNull(3_000L) {
+                            webClient.searchWikipediaAndWeb(cmd.primaryArg.ifBlank { prompt })
+                        }
+                        cueJob?.join()
+                        val spokenLookup = lookup?.formatForUserReply().orEmpty()
+                        if (spokenLookup.isNotBlank()) {
+                            stepDetail = "Here's what I found, Sir: $spokenLookup"
+                        }
+                    }
+                }
+                SystemIntentKind.DEVICE_POWER -> {
+                    val powerRes = handleDevicePowerAction(cmd.primaryArg)
+                    stepOk = powerRes.success
+                    stepLabel = powerRes.label
+                    stepDetail = powerRes.reply
+                }
+                SystemIntentKind.UNLOCK_DEVICE -> {
+                    val unlockRes = initiateDeviceUnlockFlow(currentSettings)
+                    stepOk = unlockRes.success
+                    stepLabel = unlockRes.label
+                    stepDetail = unlockRes.reply
+                }
+                SystemIntentKind.SCHEDULE_TASK -> {
+                    val schedRes = handleScheduleTask(cmd)
+                    stepOk = schedRes.success
+                    stepLabel = schedRes.label
+                    stepDetail = schedRes.reply
+                }
+                SystemIntentKind.LIST_AUTOMATIONS -> {
+                    val listRes = handleListAutomations()
+                    stepOk = listRes.success
+                    stepLabel = listRes.label
+                    stepDetail = listRes.reply
+                }
+                SystemIntentKind.CANCEL_AUTOMATION -> {
+                    val cancelRes = handleCancelAutomation(cmd.primaryArg)
+                    stepOk = cancelRes.success
+                    stepLabel = cancelRes.label
+                    stepDetail = cancelRes.reply
+                }
+                SystemIntentKind.VISUAL_FEEDBACK_TOGGLE -> {
+                    val visRes = applyVisualFeedbackToggle(cmd, currentSettings)
+                    stepOk = visRes.success
+                    stepLabel = visRes.label
+                    stepDetail = visRes.reply
+                }
+                SystemIntentKind.DEVICE_SETTING_CONTROL -> {
+                    val setRes = handleDeviceSettingControl(cmd.primaryArg, cmd.secondaryArg)
+                    stepOk = setRes.success
+                    stepLabel = setRes.label
+                    stepDetail = setRes.reply
+                }
+                SystemIntentKind.DELEGATE_CAPABILITY -> {
+                    val delRes = handleDelegateCapability(cmd.primaryArg, cmd.secondaryArg, currentSettings)
+                    stepOk = delRes.success
+                    stepLabel = delRes.label
+                    stepDetail = delRes.reply
+                }
+                else -> {
+                    if ((cmd.kind == SystemIntentKind.SIGNIN_ASSIST || cmd.kind == SystemIntentKind.SIGNUP_ASSIST) &&
+                        !verifyOwnerLockIfNeeded(currentSettings, fromVoice, "credential form filling")
+                    ) {
+                        stepOk = false
+                        stepLabel = "Voice Lock"
+                        stepDetail = "Voiceprint verification required to fill saved credentials under Sir's lock."
+                    } else if (cmd.kind == SystemIntentKind.TAP_TEXT && JarvisAccessibilityClient.isConnectedFast(context)) {
+                        val outcome = JarvisAccessibilityClient.clickNodeByTextSmart(context, cmd.primaryArg, allowAutoScroll = true)
+                        stepLabel = "Screen Tap"
+                        stepOk = outcome.success
+                        stepDetail = outcome.message
+                        localRepo.logAiActivity("SYSTEM_ACTION", "Screen Tap: ${outcome.message}")
+                        if (outcome.success && hasMoreSteps) delay(240L)
+                    } else if (cmd.kind == SystemIntentKind.SCROLL_TO_TEXT && JarvisAccessibilityClient.isConnectedFast(context)) {
+                        val outcome = JarvisAccessibilityClient.scrollAndFindText(context, cmd.primaryArg)
+                        stepLabel = "Scroll & Find"
+                        stepOk = outcome.success
+                        stepDetail = outcome.message
+                        localRepo.logAiActivity("SYSTEM_ACTION", "Scroll & Find: ${outcome.message}")
+                        if (outcome.success && hasMoreSteps) delay(240L)
+                    } else {
+                        val connectedNow = JarvisAccessibilityClient.isConnectedFast(context)
+                        val beforePkg = if (connectedNow) JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty() else ""
+                        val outcome = JarvisSystemAssistant.execute(context, cmd)
+                        stepLabel = outcome.actionLabel.ifBlank { cmd.kind.name }
+                        stepDetail = outcome.replyText
+                        if (outcome.actionLabel.isNotBlank()) {
+                            localRepo.logAiActivity("SYSTEM_ACTION", "${outcome.actionLabel}: ${outcome.replyText}")
+                        }
+                        if (cmd.kind == SystemIntentKind.OPEN_APP && outcome.launchedTarget) {
+                            deviceLearningEngine.recordAppInteraction(cmd.primaryArg)
+                        }
+                        if (!outcome.launchedTarget && cmd.kind in setOf(
+                                SystemIntentKind.SET_ALARM,
+                                SystemIntentKind.SET_TIMER,
+                                SystemIntentKind.ADD_CALENDAR_EVENT
+                            )
+                        ) {
+                            val capName = when (cmd.kind) {
+                                SystemIntentKind.SET_ALARM -> "clock alarm"
+                                SystemIntentKind.SET_TIMER -> "timer clock"
+                                else -> "calendar"
+                            }
+                            val offer = offerAppDownload(capName, capName)
+                            stepLabel = offer.label
+                            stepDetail = offer.reply
+                            stepOk = offer.success
+                        } else {
+                            stepOk = outcome.launchedTarget || cmd.kind in setOf(
+                                SystemIntentKind.DEVICE_STATUS,
+                                SystemIntentKind.TIME_DATE,
+                                SystemIntentKind.READ_SCREEN,
+                                SystemIntentKind.GUIDE_SCREEN
+                            )
+                            if (outcome.launchedTarget &&
+                                cmd.kind in setOf(SystemIntentKind.OPEN_APP, SystemIntentKind.OPEN_URL, SystemIntentKind.PLATFORM_SEARCH, SystemIntentKind.WEB_SEARCH)
+                            ) {
+                                val waitTarget = if (cmd.kind == SystemIntentKind.OPEN_APP) cmd.primaryArg else "chrome"
+                                val maxWait = if (hasMoreSteps) 3600L else 2200L
+                                val entered = waitForAppForeground(waitTarget, maxWait, beforePkg)
+                                if (hasMoreSteps) {
+                                    delay(if (cmd.kind == SystemIntentKind.PLATFORM_SEARCH || cmd.kind == SystemIntentKind.OPEN_URL) 700L else 300L)
+                                }
+                                if (connectedNow && !entered && cmd.kind == SystemIntentKind.OPEN_APP && !waitTarget.equals("zyrax", ignoreCase = true)) {
+                                    stepOk = false
+                                    stepDetail = "I tried opening ${cmd.primaryArg}, Sir, but Android hasn't brought it onto the screen yet (check if your screen is locked or allow Background Pop-up permission for ZYRAX)."
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (cmd.kind == SystemIntentKind.GLOBAL_NAV && cmd.primaryArg.equals("screenshot", ignoreCase = true)) {
+                prevScreenshotSuccess = stepOk
+                if (stepOk && hasMoreSteps) {
+                    delay(550L)
+                }
+            } else if (cmd.kind != SystemIntentKind.SHARE_TO_APP) {
+                prevScreenshotSuccess = false
+            }
+
+            if (stepLabel.isNotBlank()) executedActionLabels.add(stepLabel)
+            if (stepDetail.isNotBlank() && (!stepOk || actionsToRun.size == 1)) {
+                actionNotes.add(stepDetail)
+            }
+            if (!stepOk) taskFailed = true
+
+            val currentFg = if (a11yFastConnected) JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty() else ""
+            stepRecords.add(
+                StepExecutionRecord(
+                    stepNumber = index + 1,
+                    actionName = stepLabel,
+                    target = cmd.primaryArg.ifBlank { prompt.take(32) },
+                    success = stepOk,
+                    detail = stepDetail.ifBlank { if (stepOk) "Completed" else "Failed" },
+                    foregroundPackage = currentFg
+                )
+            )
+
+            // Prerequisite gating in multi-step chains: abort downstream UI/screenshot/share steps if prior app/screenshot prerequisite failed
+            if (!stepOk && hasMoreSteps) {
+                val nextKind = actionsToRun[index + 1].kind
+                val isCriticalPrerequisite = cmd.kind in setOf(
+                    SystemIntentKind.OPEN_APP,
+                    SystemIntentKind.OPEN_URL,
+                    SystemIntentKind.PLATFORM_SEARCH
+                ) || (cmd.kind == SystemIntentKind.GLOBAL_NAV && cmd.primaryArg.equals("screenshot", ignoreCase = true))
+                val nextDependsOnPrior = nextKind in setOf(
+                    SystemIntentKind.TAP_TEXT,
+                    SystemIntentKind.TYPE_TEXT,
+                    SystemIntentKind.SHARE_TO_APP,
+                    SystemIntentKind.GLOBAL_NAV,
+                    SystemIntentKind.READ_SCREEN
+                )
+                if (isCriticalPrerequisite && nextDependsOnPrior) {
+                    prerequisiteBlocked = true
+                    actionNotes.add("Stopped before step ${index + 2} (${nextKind.name.lowercase()}) because step ${index + 1} did not complete.")
+                }
+            }
+        }
+
+        return PlannedActionsExecutionResult(
+            executedActionLabels = executedActionLabels,
+            actionNotes = actionNotes,
+            stepRecords = stepRecords,
+            taskFailed = taskFailed
+        )
     }
 
     private fun findSentenceBoundary(text: String, isOpeningChunk: Boolean = false): Int {
@@ -2278,17 +2451,24 @@ class JarvisCommandCoordinator(
         fromVoice: Boolean,
         followUpListen: Boolean = fromVoice
     ) {
-        _lastAssistantReply.value = reply
+        val cleanReply = VoiceNaturalnessSanitizer.stripAiBoilerplateKeepStructure(reply).ifBlank { reply }
+        _lastAssistantReply.value = cleanReply
         localRepo.saveMessage(
             role = "assistant",
-            content = reply,
+            content = cleanReply,
             modelUsed = "ZYRAX System & Plugin Router",
             isVoice = fromVoice,
             toolSummary = toolLabel
         )
+        consolidateMemoryAndRollingSummaryAsync(
+            prompt = _lastUserPrompt.value,
+            replyText = cleanReply,
+            memoryEnabled = currentSettings.memoryEnabled,
+            explicitFacts = emptyList()
+        )
         scheduleHudHeadlineClear()
         if (currentSettings.voiceOutputEnabled && !voiceEngine.isMuted.value) {
-            voiceEngine.speak(reply, followUpListen = followUpListen)
+            voiceEngine.speak(VoiceNaturalnessSanitizer.cleanForVoice(cleanReply).ifBlank { cleanReply }, followUpListen = followUpListen)
         } else {
             voiceEngine.onCommandHandlingFinished(expectFollowUp = followUpListen)
         }
@@ -2320,7 +2500,9 @@ class JarvisCommandCoordinator(
 
         val replies = mutableListOf<String>()
         val labels = mutableListOf<String>()
+        val stepRecords = mutableListOf<StepExecutionRecord>()
         var allSucceeded = true
+        var prevScreenshotSuccess = false
 
         for ((index, parsed) in commands.withIndex()) {
             if (abortRequested) break
@@ -2524,19 +2706,21 @@ class JarvisCommandCoordinator(
                     }
                 }
                 SystemIntentKind.GUIDE_SCREEN -> {
-                    if (!JarvisAccessibilityClient.isConnectedFast(context)) {
-                        DirectCommandOutcome("Turn on Screen Helper on Home or Settings first, Sir, so I can read the screen and guide you step by step (like ID uploads, forms, or trading screens).", "Screen Helper Needed", false)
-                    } else {
-                        val guidance = JarvisAccessibilityClient.analyzeCurrentFlowStep(context)
-                        if (guidance == null) {
-                            DirectCommandOutcome("Turn on Screen Helper on Home or Settings first, Sir, so I can read the screen and guide you step by step (like ID uploads, forms, or trading screens).", "Screen Helper Needed", false)
-                        } else if (guidance.stepKind == "GENERAL_SCREEN" && commands.size == 1 && !prompt.lowercase(Locale.US).contains("next step")) {
-                            null
-                        } else {
-                            localRepo.logAiActivity("STEP_GUIDE", "${guidance.stepKind}: guided user on screen")
-                            DirectCommandOutcome(guidance.spokenGuidance, "Step Guide")
-                        }
+                    executeGuideScreenWithPlaybookFallback(prompt, commands.size)
+                }
+                SystemIntentKind.PRIVATE_API -> {
+                    executePrivateApiAction(parsed.primaryArg, parsed.secondaryArg.ifBlank { prompt })
+                }
+                SystemIntentKind.SHARE_TO_APP -> {
+                    if (prevScreenshotSuccess) {
+                        delay(550L)
                     }
+                    val exec = JarvisSystemAssistant.execute(context, parsed)
+                    if (exec.launchedTarget && hasMoreSteps) {
+                        waitForAppForeground(parsed.primaryArg.ifBlank { "telegram" }, 3400L)
+                        delay(240L)
+                    }
+                    DirectCommandOutcome(exec.replyText, exec.actionLabel.ifBlank { "Share" }, exec.launchedTarget)
                 }
                 SystemIntentKind.SIGNIN_ASSIST, SystemIntentKind.SIGNUP_ASSIST -> {
                     if (!verifyOwnerLockIfNeeded(currentSettings, fromVoice, "filling saved credentials")) {
@@ -2635,7 +2819,7 @@ class JarvisCommandCoordinator(
                                     val waitTarget = if (parsed.kind == SystemIntentKind.OPEN_APP) parsed.primaryArg else "chrome"
                                     val entered = waitForAppForeground(waitTarget, if (hasMoreSteps) 3600L else 2200L, beforePkg)
                                     if (hasMoreSteps) {
-                                        delay(260L)
+                                        delay(if (parsed.kind == SystemIntentKind.PLATFORM_SEARCH || parsed.kind == SystemIntentKind.OPEN_URL) 700L else 300L)
                                     }
                                     if (a11yConnected && !entered && parsed.kind == SystemIntentKind.OPEN_APP && !waitTarget.equals("zyrax", ignoreCase = true)) {
                                         verifiedSuccess = false
@@ -2650,17 +2834,73 @@ class JarvisCommandCoordinator(
                 }
             }
 
+            if (parsed.kind == SystemIntentKind.GLOBAL_NAV && parsed.primaryArg.equals("screenshot", ignoreCase = true)) {
+                prevScreenshotSuccess = stepResult?.success == true
+                if (prevScreenshotSuccess && hasMoreSteps) {
+                    delay(550L)
+                }
+            } else if (parsed.kind != SystemIntentKind.SHARE_TO_APP) {
+                prevScreenshotSuccess = false
+            }
+
             if (stepResult != null) {
                 if (stepResult.reply.isNotBlank()) replies.add(stepResult.reply)
                 if (stepResult.label.isNotBlank()) labels.add(stepResult.label)
                 if (!stepResult.success) allSucceeded = false
+                stepRecords.add(
+                    StepExecutionRecord(
+                        stepNumber = index + 1,
+                        actionName = stepResult.label.ifBlank { parsed.kind.name },
+                        target = parsed.primaryArg.ifBlank { prompt.take(32) },
+                        success = stepResult.success,
+                        detail = stepResult.reply.ifBlank { if (stepResult.success) "Done" else "Failed" }
+                    )
+                )
+                if (!stepResult.success && hasMoreSteps) {
+                    val nextKind = commands[index + 1].kind
+                    val isCriticalPrerequisite = parsed.kind in setOf(
+                        SystemIntentKind.OPEN_APP,
+                        SystemIntentKind.OPEN_URL,
+                        SystemIntentKind.PLATFORM_SEARCH
+                    ) || (parsed.kind == SystemIntentKind.GLOBAL_NAV && parsed.primaryArg.equals("screenshot", ignoreCase = true))
+                    val nextDependsOnPrior = nextKind in setOf(
+                        SystemIntentKind.TAP_TEXT,
+                        SystemIntentKind.TYPE_TEXT,
+                        SystemIntentKind.SHARE_TO_APP,
+                        SystemIntentKind.GLOBAL_NAV,
+                        SystemIntentKind.READ_SCREEN
+                    )
+                    if (isCriticalPrerequisite && nextDependsOnPrior) {
+                        replies.add("Stopped before step ${index + 2} because step ${index + 1} didn't succeed.")
+                        break
+                    }
+                }
             } else if (commands.size == 1) {
                 return null
             }
         }
 
         if (replies.isEmpty()) return null
-        return DirectCommandOutcome(replies.joinToString(" "), labels.distinct().joinToString(", "), allSucceeded)
+        val finalReply = if (stepRecords.size > 1) {
+            if (OfflineAssistantEngine.isNetworkConnected(context)) {
+                val baseSnapshot = NvidiaNimClient.LiveContextSnapshot(
+                    primaryActivity = currentSettings.primaryActivity,
+                    rollingConversationSummary = _rollingSummary.value.takeIf { it.isNotBlank() },
+                    customNicknames = currentSettings.customNicknames
+                )
+                synthesizeActionFeedbackReply(
+                    userPrompt = prompt,
+                    records = stepRecords,
+                    baseSnapshot = baseSnapshot,
+                    modelId = currentSettings.selectedModelId
+                ) ?: buildDeterministicMultiStepSummary(stepRecords)
+            } else {
+                buildDeterministicMultiStepSummary(stepRecords)
+            }
+        } else {
+            replies.joinToString(" ")
+        }
+        return DirectCommandOutcome(finalReply, labels.distinct().joinToString(", "), allSucceeded)
     }
 
     private suspend fun trySmartForegroundShortcut(prompt: String): DirectCommandOutcome? {
@@ -3474,6 +3714,18 @@ class JarvisCommandCoordinator(
             lower.contains("google") ||
             lower.contains("wikipedia") ||
             lower.contains("wiki") ||
+            lower.contains("pine script") ||
+            lower.contains("pinescript") ||
+            lower.contains("custom indicator") ||
+            lower.contains("thinkorswim") ||
+            lower.contains("ibkr") ||
+            lower.contains("tws") ||
+            lower.contains("order block") ||
+            lower.contains("vwap") ||
+            lower.contains("bollinger") ||
+            lower.contains("ichimoku") ||
+            lower.contains("stochastic") ||
+            lower.contains("backtest") ||
             lower.contains("latest") ||
             lower.contains("news") ||
             lower.contains("yesterday") ||
@@ -3504,6 +3756,195 @@ class JarvisCommandCoordinator(
             lower.contains("website") ||
             lower.contains("link") ||
             isQuestionMarkFact
+    }
+
+    private suspend fun executeGuideScreenWithPlaybookFallback(
+        prompt: String,
+        commandsCount: Int
+    ): DirectCommandOutcome? {
+        val screenMapSummary = if (JarvisAccessibilityClient.isConnectedFast(context)) {
+            JarvisAccessibilityClient.readScreenSummary(context).orEmpty()
+        } else ""
+        val playbooks = AppUiFlowGuide.findMatchingPlaybooks(prompt, screenMapSummary)
+        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+            if (playbooks.isNotEmpty()) {
+                val pb = playbooks.first()
+                val guided = AppUiFlowGuide.formatGuidedVoiceSummary(pb.displayName)
+                    ?: ("Here's the step-by-step ${pb.displayName} flow, Rocky: " + pb.steps.take(4).joinToString(" "))
+                localRepo.logAiActivity("STEP_GUIDE", "Playbook ${pb.id}: guided offline")
+                return DirectCommandOutcome(guided, "${pb.displayName} Guide", true)
+            }
+            return DirectCommandOutcome(
+                "Turn on Screen Helper on Home or Settings first, Sir, so I can read the screen and guide you step by step (like ID uploads, forms, Thinkorswim, IBKR, or trading screens).",
+                "Screen Helper Needed",
+                false
+            )
+        }
+        val guidance = JarvisAccessibilityClient.analyzeCurrentFlowStep(context)
+        if (guidance == null) {
+            if (playbooks.isNotEmpty()) {
+                val pb = playbooks.first()
+                val guided = AppUiFlowGuide.formatGuidedVoiceSummary(pb.displayName)
+                    ?: ("Here's the step-by-step ${pb.displayName} flow, Rocky: " + pb.steps.take(4).joinToString(" "))
+                return DirectCommandOutcome(guided, "${pb.displayName} Guide", true)
+            }
+            return DirectCommandOutcome("Turn on Screen Helper on Home or Settings first, Sir, so I can read the screen and guide you step by step.", "Screen Helper Needed", false)
+        }
+        if (guidance.stepKind == "GENERAL_SCREEN" && playbooks.isNotEmpty()) {
+            val pb = playbooks.first()
+            val guided = AppUiFlowGuide.formatGuidedVoiceSummary(pb.displayName)
+                ?: ("Here's the step-by-step ${pb.displayName} flow, Rocky: " + pb.steps.take(4).joinToString(" "))
+            localRepo.logAiActivity("STEP_GUIDE", "Playbook ${pb.id}: guided on screen")
+            return DirectCommandOutcome(guided, "${pb.displayName} Guide", true)
+        }
+        if (guidance.stepKind == "GENERAL_SCREEN" && commandsCount == 1 && !prompt.lowercase(Locale.US).contains("next step")) {
+            return null
+        }
+        localRepo.logAiActivity("STEP_GUIDE", "${guidance.stepKind}: guided user on screen")
+        return DirectCommandOutcome(guidance.spokenGuidance, "Step Guide", true)
+    }
+
+    private suspend fun executePrivateApiAction(
+        pluginTargetHint: String,
+        payloadPrompt: String
+    ): DirectCommandOutcome {
+        val repo = pluginRepository ?: return DirectCommandOutcome(
+            "Plugin system isn't initialized yet, Sir.",
+            "Plugin Unavailable",
+            false
+        )
+        val engine = pluginExecutionEngine ?: return DirectCommandOutcome(
+            "Plugin execution engine isn't available yet, Sir.",
+            "Plugin Unavailable",
+            false
+        )
+        val allPlugins = repo.allPlugins.value
+        val connectedMap = repo.connectedPlugins.value
+        val hintLower = pluginTargetHint.lowercase(Locale.US).trim()
+        val matched = allPlugins.firstOrNull { p ->
+            p.id.equals(hintLower, ignoreCase = true) || p.name.equals(hintLower, ignoreCase = true)
+        } ?: allPlugins.firstOrNull { p ->
+            hintLower.isNotBlank() && (p.name.lowercase(Locale.US).contains(hintLower) || p.id.lowercase(Locale.US).contains(hintLower))
+        } ?: PluginCatalog.detectPluginIntent("$pluginTargetHint $payloadPrompt", allPlugins)
+            ?: connectedMap.keys.firstNotNullOfOrNull { id -> allPlugins.firstOrNull { it.id == id && it.isCustom } }
+            ?: connectedMap.keys.firstNotNullOfOrNull { id -> repo.findPluginById(id) }
+
+        if (matched == null) {
+            _navigationEvents.tryEmit("settings")
+            return DirectCommandOutcome(
+                "I couldn't find a configured private API endpoint matching \"${pluginTargetHint.ifBlank { "your request" }}\", Sir. Opening Settings so you can add a custom plugin endpoint.",
+                "Private API Needed",
+                false
+            )
+        }
+
+        val cfg = repo.getConnection(matched.id)
+        if (cfg == null || (cfg.apiToken.isBlank() && cfg.endpointUrl.isBlank())) {
+            pendingPluginConnectSession = matched to System.currentTimeMillis()
+            _pendingConfirmationSummary.value = "Connect ${matched.name} plugin?"
+            return DirectCommandOutcome(
+                "${matched.name} isn't connected yet, Sir. Would you like me to open its configuration screen now?",
+                "${matched.name} Setup Needed",
+                false
+            )
+        }
+
+        val outcome = engine.executePrompt(matched, cfg, payloadPrompt)
+        if (outcome.requiresConfirmation && outcome.pendingDraft != null) {
+            pendingPluginActionDraft = outcome.pendingDraft
+            _pendingConfirmationSummary.value = outcome.pendingDraft.actionSummary
+        }
+        localRepo.logAiActivity("PLUGIN_${matched.id.uppercase(Locale.US)}", "${outcome.actionLabel}: ${outcome.replyText.take(120)}")
+        return DirectCommandOutcome(outcome.replyText, outcome.actionLabel, outcome.success)
+    }
+
+    private fun consolidateMemoryAndRollingSummaryAsync(
+        prompt: String,
+        replyText: String,
+        memoryEnabled: Boolean,
+        explicitFacts: List<ExtractedMemoryFact>
+    ) {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                if (memoryEnabled) {
+                    val heuristicFacts = if (prompt.isNotBlank()) {
+                        MemoryConsolidator.extractDurableFacts(prompt, replyText)
+                    } else emptyList()
+                    (explicitFacts + heuristicFacts)
+                        .distinctBy { it.summary.lowercase(Locale.US) }
+                        .forEach { fact ->
+                            localRepo.upsertMemoryFact(fact.category, fact.summary)
+                        }
+                }
+                val allMsgs = localRepo.getAllMessagesSnapshot()
+                if (allMsgs.size > 12) {
+                    val existing = localRepo.getLatestConversationSummary()?.summary.orEmpty()
+                    val updated = MemoryConsolidator.buildRollingSummary(allMsgs, existing, liveWindowSize = 12)
+                    if (updated != null && updated.summary.isNotBlank() && updated.summary != existing) {
+                        localRepo.saveConversationSummary(
+                            summary = updated.summary,
+                            messageCountCovered = updated.messageCountCovered,
+                            lastMessageTimestampMs = updated.lastMessageTimestampMs
+                        )
+                        _rollingSummary.value = updated.summary
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildStepExecutionFeedbackTrace(
+        userPrompt: String,
+        records: List<StepExecutionRecord>
+    ): String = buildString {
+        appendLine("User requested: $userPrompt")
+        records.forEach { rec ->
+            val status = if (rec.success) "SUCCEEDED" else "FAILED"
+            val fg = rec.foregroundPackage.takeIf { it.isNotBlank() }?.let { " | foreground=$it" }.orEmpty()
+            appendLine("Step ${rec.stepNumber} [${rec.actionName} target=${rec.target}] -> $status: ${rec.detail.take(220)}$fg")
+        }
+    }.trim()
+
+    private fun buildDeterministicMultiStepSummary(records: List<StepExecutionRecord>): String {
+        val succeeded = records.filter { it.success }
+        val failed = records.filter { !it.success }
+        return if (failed.isEmpty()) {
+            val doneSteps = succeeded.joinToString(", ") { "${it.actionName} (${it.target})" }
+            "Done, Sir — finished all ${records.size} steps: $doneSteps."
+        } else {
+            val okPart = succeeded.takeIf { it.isNotEmpty() }?.joinToString(", ") { it.actionName } ?: "none"
+            val failFirst = failed.first()
+            "Completed $okPart, Sir, but stopped at ${failFirst.actionName}: ${failFirst.detail}"
+        }
+    }
+
+    private suspend fun synthesizeActionFeedbackReply(
+        userPrompt: String,
+        records: List<StepExecutionRecord>,
+        baseSnapshot: NvidiaNimClient.LiveContextSnapshot,
+        modelId: String
+    ): String? {
+        val trace = buildStepExecutionFeedbackTrace(userPrompt, records)
+        val feedbackSnapshot = baseSnapshot.copy(executionFeedbackContext = trace)
+        val resolvedModel = AiModelOption.normalizeModelId(modelId)
+        val synthesisPrompt = "Give Sir one short, natural spoken update reporting what just happened in those executed steps. Be truthful about any failure."
+        val res = withTimeoutOrNull(5_500L) {
+            nimClient.chatWithStreaming(
+                userPrompt = synthesisPrompt,
+                modelId = resolvedModel,
+                history = emptyList(),
+                memories = emptyList(),
+                snapshot = feedbackSnapshot,
+                maxTokens = 200,
+                compactPrompt = true,
+                fastConversational = true,
+                onPartialToken = {}
+            )
+        }
+        val raw = (res as? JarvisAiResult.Success)?.replyText ?: return null
+        val (stripped, _) = JarvisSystemAssistant.extractHudTitleAndClean(raw)
+        val (noTags, _) = JarvisSystemAssistant.extractAndStripAiActions(stripped)
+        return VoiceNaturalnessSanitizer.stripAiBoilerplateKeepStructure(noTags).takeIf { it.isNotBlank() }
     }
 
     private fun startScheduledAutomationWatcher() {
@@ -4035,7 +4476,7 @@ class JarvisCommandCoordinator(
             if (explicitScreenControl) return false
 
             return Regex(
-                "\\b(wikipedia|wiki|google|search online|search the web|search web|search sites|search websites|search for|look up|research|on the internet|from the internet|online|internet|website|websites|news|headline|headlines|weather|price of|exchange rate|latest|yesterday|what happened|explain|define|meaning of|history of|tell me about|tell me more|do you know|summarize|summary|essay|article|who is|who was|what is|what are|what was|why is|why do|why did|when did|when was|where is|how does|how do|how is|how was|how many|how much)\\b"
+                "\\b(wikipedia|wiki|google|search online|search the web|search web|search sites|search websites|search for|look up|research|on the internet|from the internet|online|internet|website|websites|news|headline|headlines|weather|price of|exchange rate|latest|yesterday|what happened|explain|define|meaning of|history of|tell me about|tell me more|do you know|summarize|summary|essay|article|who is|who was|what is|what are|what was|why is|why do|why did|when did|when was|where is|how does|how do|how is|how was|how many|how much|pine script|pinescript|custom indicator|thinkorswim|ibkr|tws|vwap|bollinger|ichimoku|backtest|order block)\\b"
             ).containsMatchIn(lower) || lower.endsWith("?")
         }
 

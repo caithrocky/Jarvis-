@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.Flow
 class JarvisLocalRepository(private val db: JarvisDatabase) {
     val messages: Flow<List<ConversationMessageEntity>> = db.conversationDao().observeMessages()
     val memories: Flow<List<MemoryFactEntity>> = db.memoryDao().observeMemories()
+    val latestConversationSummary: Flow<ConversationSummaryEntity?> = db.conversationSummaryDao().observeSummary()
     val monitoringTasks: Flow<List<MonitoringTaskEntity>> = db.monitoringTaskDao().observeTasks()
     val orderAudits: Flow<List<OrderAuditEntity>> = db.orderAuditDao().observeAudits()
     val alerts: Flow<List<AlertNotificationEntity>> = db.alertNotificationDao().observeAlerts()
@@ -16,6 +17,11 @@ class JarvisLocalRepository(private val db: JarvisDatabase) {
 
     suspend fun getRecentMessages(limit: Int = 16): List<ConversationMessageEntity> =
         db.conversationDao().getRecentMessages(limit).reversed()
+
+    suspend fun getAllMessagesSnapshot(): List<ConversationMessageEntity> =
+        db.conversationDao().getAllMessagesSnapshot()
+
+    suspend fun getMessageCount(): Int = db.conversationDao().countMessages()
 
     suspend fun saveMessage(
         role: String,
@@ -35,12 +41,84 @@ class JarvisLocalRepository(private val db: JarvisDatabase) {
         )
     }
 
-    suspend fun clearConversationHistory() = db.conversationDao().clearAll()
+    suspend fun clearConversationHistory(archiveSummary: String? = null) {
+        if (!archiveSummary.isNullOrBlank()) {
+            saveConversationSummary(
+                summary = archiveSummary,
+                messageCountCovered = 0,
+                lastMessageTimestampMs = System.currentTimeMillis()
+            )
+        }
+        db.conversationDao().clearAll()
+    }
+
+    suspend fun getLatestConversationSummary(): ConversationSummaryEntity? =
+        db.conversationSummaryDao().getSummary()
+
+    suspend fun saveConversationSummary(
+        summary: String,
+        messageCountCovered: Int,
+        lastMessageTimestampMs: Long
+    ) {
+        val clean = summary.trim()
+        if (clean.isBlank()) return
+        db.conversationSummaryDao().upsertSummary(
+            ConversationSummaryEntity(
+                id = 1L,
+                summary = clean.take(1800),
+                messageCountCovered = messageCountCovered,
+                lastMessageTimestampMs = lastMessageTimestampMs,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun clearConversationSummary() = db.conversationSummaryDao().clearSummary()
 
     suspend fun getRecentMemories(): List<MemoryFactEntity> = db.memoryDao().getRecentMemories()
 
+    suspend fun getAllMemoriesSnapshot(): List<MemoryFactEntity> = db.memoryDao().getAllMemoriesSnapshot()
+
     suspend fun saveMemory(category: String, summary: String) {
-        db.memoryDao().insertMemory(MemoryFactEntity(category = category, summary = summary))
+        upsertMemoryFact(category, summary)
+    }
+
+    suspend fun upsertMemoryFact(category: String, summary: String): Boolean {
+        val cleanCategory = category.trim().lowercase().ifBlank { "preference" }
+        val cleanSummary = summary.trim().replace(Regex("\\s+"), " ").take(280)
+        if (cleanSummary.length < 4) return false
+
+        val normalizedNew = normalizeFactKey(cleanSummary)
+        val existing = db.memoryDao().getAllMemoriesSnapshot()
+        val match = existing.firstOrNull { current ->
+            val currentNorm = normalizeFactKey(current.summary)
+            currentNorm == normalizedNew ||
+                (currentNorm.length >= 14 && normalizedNew.contains(currentNorm)) ||
+                (normalizedNew.length >= 14 && currentNorm.contains(normalizedNew)) ||
+                (current.category.equals(cleanCategory, ignoreCase = true) && sharesKeyPrefix(currentNorm, normalizedNew))
+        }
+        val now = System.currentTimeMillis()
+        if (match != null) {
+            val chosen = if (cleanSummary.length >= match.summary.length) cleanSummary else match.summary
+            db.memoryDao().refreshMemoryById(match.id, cleanCategory, chosen, now)
+        } else {
+            db.memoryDao().insertMemory(
+                MemoryFactEntity(category = cleanCategory, summary = cleanSummary, createdAtMs = now)
+            )
+        }
+        return true
+    }
+
+    private fun normalizeFactKey(text: String): String = text
+        .lowercase()
+        .replace(Regex("[^a-z0-9\\s:]"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    private fun sharesKeyPrefix(a: String, b: String): Boolean {
+        val prefixA = a.substringBefore(":", "")
+        val prefixB = b.substringBefore(":", "")
+        return prefixA.length >= 4 && prefixA == prefixB
     }
 
     suspend fun updateMemory(id: Long, summary: String) {

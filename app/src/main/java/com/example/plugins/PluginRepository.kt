@@ -37,6 +37,11 @@ class PluginRepository(
             apiToken = config.apiToken.trim(),
             endpointUrl = config.endpointUrl.trim(),
             secondarySecret = config.secondarySecret.trim(),
+            httpMethod = config.httpMethod.trim().uppercase().ifBlank { "GET" },
+            authHeaderName = config.authHeaderName.trim().ifBlank { "Authorization" },
+            authPrefix = config.authPrefix.trim(),
+            customHeadersJson = config.customHeadersJson.trim(),
+            bodyTemplate = config.bodyTemplate.trim(),
             connectedAtMs = System.currentTimeMillis()
         )
         persistConnectedConfigs(updated)
@@ -56,24 +61,35 @@ class PluginRepository(
         endpointUrl: String,
         apiToken: String,
         accountLabel: String = "",
-        authType: PluginAuthType = PluginAuthType.API_ENDPOINT_AND_KEY
+        authType: PluginAuthType = PluginAuthType.API_ENDPOINT_AND_KEY,
+        httpMethod: String = "POST",
+        authHeaderName: String = "Authorization",
+        authPrefix: String = "Bearer",
+        customHeadersJson: String = "",
+        bodyTemplate: String = """{"prompt":"{{prompt}}","source":"ZYRAX"}"""
     ): PluginDefinition {
-        val cleanName = name.trim().ifBlank { "Custom API Plugin" }
+        val cleanName = name.trim().ifBlank { "Private API Endpoint" }
         val cleanId = "custom_" + cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_') +
             "_" + UUID.randomUUID().toString().take(4)
+        val normalizedMethod = httpMethod.trim().uppercase().ifBlank { "POST" }
+        val normalizedHeader = authHeaderName.trim().ifBlank { "Authorization" }
         val newPlugin = PluginDefinition(
             id = cleanId,
             name = cleanName,
             category = PluginCategory.CUSTOM,
-            description = description.trim().ifBlank { "Custom connected AI plugin ($endpointUrl)" },
-            capabilities = listOf("Query $cleanName", "Execute $cleanName actions"),
-            triggerKeywords = listOf(cleanName.lowercase()),
+            description = description.trim().ifBlank { "Private proprietary API ($normalizedMethod $endpointUrl)" },
+            capabilities = listOf("Query $cleanName ($normalizedMethod)", "Send structured payload to $cleanName"),
+            triggerKeywords = listOf(cleanName.lowercase(), cleanId),
             authType = authType,
             docsUrl = endpointUrl.trim().ifBlank { "https://modelcontextprotocol.io" },
             defaultEndpointUrl = endpointUrl.trim(),
             supportsRead = true,
             supportsWrite = true,
-            isCustom = true
+            isCustom = true,
+            defaultHttpMethod = normalizedMethod,
+            defaultAuthHeaderName = normalizedHeader,
+            defaultAuthPrefix = authPrefix.trim(),
+            defaultBodyTemplate = bodyTemplate.trim()
         )
         val updatedCustom = _customPlugins.value + newPlugin
         persistCustomPlugins(updatedCustom)
@@ -86,7 +102,12 @@ class PluginRepository(
                     pluginId = cleanId,
                     accountLabel = accountLabel.ifBlank { cleanName },
                     apiToken = apiToken,
-                    endpointUrl = endpointUrl
+                    endpointUrl = endpointUrl,
+                    httpMethod = normalizedMethod,
+                    authHeaderName = normalizedHeader,
+                    authPrefix = authPrefix.trim(),
+                    customHeadersJson = customHeadersJson.trim(),
+                    bodyTemplate = bodyTemplate.trim()
                 )
             )
         }
@@ -119,6 +140,11 @@ class PluginRepository(
                     apiToken = obj.optString("apiToken"),
                     endpointUrl = obj.optString("endpointUrl"),
                     secondarySecret = obj.optString("secondarySecret"),
+                    httpMethod = obj.optString("httpMethod", "GET").ifBlank { "GET" },
+                    authHeaderName = obj.optString("authHeaderName", "Authorization").ifBlank { "Authorization" },
+                    authPrefix = obj.optString("authPrefix", "Bearer"),
+                    customHeadersJson = obj.optString("customHeadersJson", ""),
+                    bodyTemplate = obj.optString("bodyTemplate", ""),
                     connectedAtMs = obj.optLong("connectedAtMs", System.currentTimeMillis())
                 )
             }
@@ -136,6 +162,11 @@ class PluginRepository(
                     put("apiToken", c.apiToken)
                     put("endpointUrl", c.endpointUrl)
                     put("secondarySecret", c.secondarySecret)
+                    put("httpMethod", c.httpMethod)
+                    put("authHeaderName", c.authHeaderName)
+                    put("authPrefix", c.authPrefix)
+                    put("customHeadersJson", c.customHeadersJson)
+                    put("bodyTemplate", c.bodyTemplate)
                     put("connectedAtMs", c.connectedAtMs)
                 }
             )
@@ -163,13 +194,17 @@ class PluginRepository(
                             category = PluginCategory.CUSTOM,
                             description = obj.optString("description"),
                             capabilities = listOf("Query $name", "Automate $name actions"),
-                            triggerKeywords = listOf(name.lowercase()),
+                            triggerKeywords = listOf(name.lowercase(), id),
                             authType = auth,
                             docsUrl = obj.optString("docsUrl"),
                             defaultEndpointUrl = obj.optString("defaultEndpointUrl"),
                             supportsRead = true,
                             supportsWrite = true,
-                            isCustom = true
+                            isCustom = true,
+                            defaultHttpMethod = obj.optString("defaultHttpMethod", "POST").ifBlank { "POST" },
+                            defaultAuthHeaderName = obj.optString("defaultAuthHeaderName", "Authorization").ifBlank { "Authorization" },
+                            defaultAuthPrefix = obj.optString("defaultAuthPrefix", "Bearer"),
+                            defaultBodyTemplate = obj.optString("defaultBodyTemplate", "")
                         )
                     )
                 }
@@ -188,6 +223,10 @@ class PluginRepository(
                     put("authType", p.authType.name)
                     put("docsUrl", p.docsUrl)
                     put("defaultEndpointUrl", p.defaultEndpointUrl)
+                    put("defaultHttpMethod", p.defaultHttpMethod)
+                    put("defaultAuthHeaderName", p.defaultAuthHeaderName)
+                    put("defaultAuthPrefix", p.defaultAuthPrefix)
+                    put("defaultBodyTemplate", p.defaultBodyTemplate)
                 }
             )
         }
