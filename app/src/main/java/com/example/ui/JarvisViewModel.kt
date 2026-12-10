@@ -103,6 +103,7 @@ data class JarvisUiState(
     val pendingConfirmationSummary: String? = null,
     val hasDeviceSafeWord: Boolean = false,
     val deviceUnlockPatternLength: Int = 0,
+    val deviceUnlockPinLength: Int = 0,
     val lastUserPrompt: String = "",
     val aiHudHeadline: String? = null,
     val isOnline: Boolean = true,
@@ -211,6 +212,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val voiceEnrolled = voiceEngine.isOwnerVoiceEnrolled()
         val hasSafeWord = credentialStore.hasDeviceSafeWord()
         val patternLen = credentialStore.getDeviceUnlockPattern().size
+        val pinLen = credentialStore.getDeviceUnlockPin().length
         val onlineNow = OfflineAssistantEngine.isNetworkConnected(app)
         _uiState.update {
             it.copy(
@@ -228,6 +230,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 voiceEnrolled = voiceEnrolled,
                 hasDeviceSafeWord = hasSafeWord,
                 deviceUnlockPatternLength = patternLen,
+                deviceUnlockPinLength = pinLen,
                 isOnline = onlineNow
             )
         }
@@ -796,6 +799,21 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun saveDeviceUnlockPin(pin: String) {
+        val digits = pin.filter { it.isDigit() }
+        if (digits.length !in 4..12) {
+            _uiState.update { it.copy(snackbarMessage = "Enter a numeric Device Unlock PIN (4-12 digits), Rocky.") }
+            return
+        }
+        credentialStore.saveDeviceUnlockPin(digits)
+        _uiState.update {
+            it.copy(
+                deviceUnlockPinLength = digits.length,
+                snackbarMessage = "Device Unlock PIN (${digits.length} digits) encrypted & saved locally, Rocky."
+            )
+        }
+    }
+
     fun clearDeviceUnlockCredentials() {
         credentialStore.clearDeviceUnlockCredentials()
         viewModelScope.launch { prefsRepo.setDeviceUnlockEnabled(false) }
@@ -803,7 +821,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 hasDeviceSafeWord = false,
                 deviceUnlockPatternLength = 0,
-                snackbarMessage = "Saved unlock Safe Word and pattern cleared from Keystore."
+                deviceUnlockPinLength = 0,
+                snackbarMessage = "Saved unlock Safe Word, PIN, and pattern cleared from Keystore."
             )
         }
     }

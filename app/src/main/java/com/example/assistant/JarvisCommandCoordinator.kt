@@ -1,15 +1,19 @@
 package com.example.assistant
 
+import android.Manifest
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.os.BatteryManager
 import android.os.PowerManager
+import android.provider.ContactsContract
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.data.local.JarvisLocalRepository
 import com.example.data.local.JarvisPreferencesRepository
@@ -675,7 +679,8 @@ class JarvisCommandCoordinator(
 
             val looksLikeTask = looksLikeDeviceTaskRequest(prompt)
             val needsLiveScreen = promptNeedsLiveScreen(prompt, looksLikeTask)
-            val a11yFastConnected = JarvisAccessibilityClient.isConnectedFast(context)
+            voiceEngine.warmUpTtsConnectionAsync()
+            val a11yFastConnected = JarvisAccessibilityClient.ensureConnected(context)
             val isOnline = OfflineAssistantEngine.isNetworkConnected(context)
             val lfmInstalled = offlineModelManager?.isLfmModelInstalled() == true
             val canUseLfmOffline = currentSettings.autoOfflineSwitchEnabled && lfmInstalled && localLfmEngine != null
@@ -825,9 +830,9 @@ class JarvisCommandCoordinator(
                     maxTokens = chatMaxTokens,
                     compactPrompt = false,
                     fastConversational = !looksLikeTask,
-                    primaryFirstTokenWaitMs = 12_000L,
-                    primaryTotalWaitMs = if (looksLikeTask) 26_000L else 22_000L,
-                    fallbackTotalWaitMs = 12_000L,
+                    primaryFirstTokenWaitMs = 16_000L,
+                    primaryTotalWaitMs = if (looksLikeTask) 30_000L else 26_000L,
+                    fallbackTotalWaitMs = 16_000L,
                     onFallbackTriggered = { fallbackModelName ->
                         streamSpeechToken = -1
                         streamedSentenceCursor = 0
@@ -947,8 +952,9 @@ class JarvisCommandCoordinator(
                         }
                     }
 
-                    // Action Feedback Loop: report real step outcomes back to the model so it knows what succeeded/failed without asking the user
-                    val synthesizedActionReply = if (stepRecords.isNotEmpty() && isOnline) {
+                    // Action Feedback Loop: synthesize concise voice summary ONLY for multi-step chains;
+                    // single-step actions already produce an immediate crisp result without an extra LLM round-trip.
+                    val synthesizedActionReply = if (stepRecords.size > 1 && isOnline) {
                         synthesizeActionFeedbackReply(
                             userPrompt = prompt,
                             records = stepRecords,
@@ -957,7 +963,7 @@ class JarvisCommandCoordinator(
                         )
                     } else null
 
-                    val baseReply = cleanedReply.ifBlank { "Right away, Sir." }
+                    val baseReply = cleanedReply.ifBlank { "Right away, Rocky." }
                     val rawFinalReply = when {
                         !synthesizedActionReply.isNullOrBlank() -> {
                             usedActionOverrideNote = true
@@ -1060,7 +1066,29 @@ class JarvisCommandCoordinator(
                 }
             }
 
+            // Start TTS BEFORE Room DB save & UI updates so audio begins simultaneously with displayed text
+            if (allowStreamingVoice) {
+                val handledByStream = streamSpeechToken != -1 && !usedActionOverrideNote && !taskFailed
+                if (!handledByStream) {
+                    if (streamSpeechToken != -1) {
+                        voiceEngine.interruptSpeech()
+                    }
+                    withTimeoutOrNull(400L) { preSearchCueJob?.join() }
+                    voiceEngine.speak(VoiceNaturalnessSanitizer.cleanForVoice(replyText).ifBlank { replyText }.take(780), followUpListen = fromVoice)
+                }
+            } else {
+                voiceEngine.onCommandHandlingFinished(expectFollowUp = fromVoice)
+            }
+
             _lastAssistantReply.value = replyText
+            _isProcessing.value = false
+            _streamingReply.value = ""
+            updateTaskProgress(
+                stage = if (taskFailed) TaskStage.FAILED else TaskStage.COMPLETED,
+                title = toolSummary ?: "Complete",
+                detail = replyText.take(64),
+                autoClear = true
+            )
             val usedModelLabel = (result as? JarvisAiResult.Success)?.modelUsed ?: currentSettings.selectedModelId
             localRepo.saveMessage(
                 role = "assistant",
@@ -1075,28 +1103,6 @@ class JarvisCommandCoordinator(
                 memoryEnabled = currentSettings.memoryEnabled,
                 explicitFacts = explicitModelFacts
             )
-
-            _isProcessing.value = false
-            _streamingReply.value = ""
-            updateTaskProgress(
-                stage = if (taskFailed) TaskStage.FAILED else TaskStage.COMPLETED,
-                title = toolSummary ?: "Complete",
-                detail = replyText.take(64),
-                autoClear = true
-            )
-
-            if (allowStreamingVoice) {
-                val handledByStream = streamSpeechToken != -1 && !usedActionOverrideNote && !taskFailed
-                if (!handledByStream) {
-                    if (streamSpeechToken != -1) {
-                        voiceEngine.interruptSpeech()
-                    }
-                    preSearchCueJob?.join()
-                    voiceEngine.speak(VoiceNaturalnessSanitizer.cleanForVoice(replyText).ifBlank { replyText }.take(780), followUpListen = fromVoice)
-                }
-            } else {
-                voiceEngine.onCommandHandlingFinished(expectFollowUp = fromVoice)
-            }
             } finally {
                 _isProcessing.value = false
                 _streamingReply.value = ""
@@ -1144,7 +1150,7 @@ class JarvisCommandCoordinator(
             hasSubstantiveAiAnswer
 
         if (actionsToRun.isEmpty() && looksLikeTask && !blockScreenHelperFallback && !OfflineAssistantEngine.isConversationalGreeting(prompt)) {
-            if (JarvisAccessibilityClient.isConnectedFast(context)) {
+            if (JarvisAccessibilityClient.ensureConnected(context)) {
                 updateTaskProgress(TaskStage.EXECUTING, "Autonomous Agent", prompt.take(44))
                 val (autoOk, autoOutcome) = runAutonomousUiTask(prompt, currentSettings)
                 executedActionLabels.add("Autonomous UI Agent")
@@ -1154,7 +1160,7 @@ class JarvisCommandCoordinator(
             } else {
                 taskFailed = true
                 executedActionLabels.add("Screen Helper Needed")
-                val screenNeededMsg = "I couldn't run that action automatically yet, Sir — enable ZYRAX Screen Helper in Accessibility Settings or name the exact app or contact step for me."
+                val screenNeededMsg = screenHelperUnavailableMessage("run that screen task automatically")
                 actionNotes.add(screenNeededMsg)
                 stepRecords.add(StepExecutionRecord(1, "AUTONOMOUS_TASK", prompt.take(48), false, screenNeededMsg))
             }
@@ -1404,21 +1410,37 @@ class JarvisCommandCoordinator(
                     stepLabel = delRes.label
                     stepDetail = delRes.reply
                 }
+                SystemIntentKind.ENTER_PIN -> {
+                    val connectedNow = JarvisAccessibilityClient.ensureConnected(context)
+                    if (!connectedNow) {
+                        stepOk = false
+                        stepLabel = "Screen Helper Needed"
+                        stepDetail = screenHelperUnavailableMessage("enter that PIN or passcode")
+                    } else {
+                        val submit = cmd.secondaryArg != "false"
+                        val outcome = JarvisAccessibilityClient.enterPinOrKeypad(context, cmd.primaryArg, submit)
+                        stepOk = outcome.success
+                        stepLabel = "PIN Entry"
+                        stepDetail = outcome.message
+                        localRepo.logAiActivity("SYSTEM_ACTION", "PIN Entry: ${outcome.message}")
+                        if (outcome.success && hasMoreSteps) delay(320L)
+                    }
+                }
                 else -> {
                     if ((cmd.kind == SystemIntentKind.SIGNIN_ASSIST || cmd.kind == SystemIntentKind.SIGNUP_ASSIST) &&
                         !verifyOwnerLockIfNeeded(currentSettings, fromVoice, "credential form filling")
                     ) {
                         stepOk = false
                         stepLabel = "Voice Lock"
-                        stepDetail = "Voiceprint verification required to fill saved credentials under Sir's lock."
-                    } else if (cmd.kind == SystemIntentKind.TAP_TEXT && JarvisAccessibilityClient.isConnectedFast(context)) {
+                        stepDetail = "Voiceprint verification required to fill saved credentials under your lock, Rocky."
+                    } else if (cmd.kind == SystemIntentKind.TAP_TEXT && JarvisAccessibilityClient.ensureConnected(context)) {
                         val outcome = JarvisAccessibilityClient.clickNodeByTextSmart(context, cmd.primaryArg, allowAutoScroll = true)
                         stepLabel = "Screen Tap"
                         stepOk = outcome.success
                         stepDetail = outcome.message
                         localRepo.logAiActivity("SYSTEM_ACTION", "Screen Tap: ${outcome.message}")
                         if (outcome.success && hasMoreSteps) delay(240L)
-                    } else if (cmd.kind == SystemIntentKind.SCROLL_TO_TEXT && JarvisAccessibilityClient.isConnectedFast(context)) {
+                    } else if (cmd.kind == SystemIntentKind.SCROLL_TO_TEXT && JarvisAccessibilityClient.ensureConnected(context)) {
                         val outcome = JarvisAccessibilityClient.scrollAndFindText(context, cmd.primaryArg)
                         stepLabel = "Scroll & Find"
                         stepOk = outcome.success
@@ -1426,51 +1448,73 @@ class JarvisCommandCoordinator(
                         localRepo.logAiActivity("SYSTEM_ACTION", "Scroll & Find: ${outcome.message}")
                         if (outcome.success && hasMoreSteps) delay(240L)
                     } else {
-                        val connectedNow = JarvisAccessibilityClient.isConnectedFast(context)
+                        val connectedNow = JarvisAccessibilityClient.ensureConnected(context)
                         val beforePkg = if (connectedNow) JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty() else ""
-                        val outcome = JarvisSystemAssistant.execute(context, cmd)
-                        stepLabel = outcome.actionLabel.ifBlank { cmd.kind.name }
-                        stepDetail = outcome.replyText
-                        if (outcome.actionLabel.isNotBlank()) {
-                            localRepo.logAiActivity("SYSTEM_ACTION", "${outcome.actionLabel}: ${outcome.replyText}")
-                        }
-                        if (cmd.kind == SystemIntentKind.OPEN_APP && outcome.launchedTarget) {
-                            deviceLearningEngine.recordAppInteraction(cmd.primaryArg)
-                        }
-                        if (!outcome.launchedTarget && cmd.kind in setOf(
-                                SystemIntentKind.SET_ALARM,
-                                SystemIntentKind.SET_TIMER,
-                                SystemIntentKind.ADD_CALENDAR_EVENT
-                            )
-                        ) {
-                            val capName = when (cmd.kind) {
-                                SystemIntentKind.SET_ALARM -> "clock alarm"
-                                SystemIntentKind.SET_TIMER -> "timer clock"
-                                else -> "calendar"
-                            }
-                            val offer = offerAppDownload(capName, capName)
-                            stepLabel = offer.label
-                            stepDetail = offer.reply
-                            stepOk = offer.success
+                        val externalAppVisible = connectedNow &&
+                            beforePkg.isNotBlank() &&
+                            !beforePkg.equals(context.packageName, ignoreCase = true) &&
+                            !beforePkg.contains("launcher", ignoreCase = true)
+                        val canResolveAsApp = cmd.kind == SystemIntentKind.OPEN_APP &&
+                            JarvisSystemAssistant.canResolveInstalledApp(context, cmd.primaryArg)
+
+                        if (cmd.kind == SystemIntentKind.OPEN_APP && !canResolveAsApp && externalAppVisible) {
+                            val inAppOutcome = tryOpenTargetInsideForegroundApp(cmd.primaryArg, currentSettings)
+                            stepOk = inAppOutcome.success
+                            stepLabel = inAppOutcome.label
+                            stepDetail = inAppOutcome.reply
+                            localRepo.logAiActivity("SYSTEM_ACTION", "${inAppOutcome.label}: ${inAppOutcome.reply}")
                         } else {
-                            stepOk = outcome.launchedTarget || cmd.kind in setOf(
-                                SystemIntentKind.DEVICE_STATUS,
-                                SystemIntentKind.TIME_DATE,
-                                SystemIntentKind.READ_SCREEN,
-                                SystemIntentKind.GUIDE_SCREEN
-                            )
-                            if (outcome.launchedTarget &&
-                                cmd.kind in setOf(SystemIntentKind.OPEN_APP, SystemIntentKind.OPEN_URL, SystemIntentKind.PLATFORM_SEARCH, SystemIntentKind.WEB_SEARCH)
+                            val outcome = JarvisSystemAssistant.execute(context, cmd)
+                            stepLabel = outcome.actionLabel.ifBlank { cmd.kind.name }
+                            stepDetail = outcome.replyText
+                            if (outcome.actionLabel.isNotBlank()) {
+                                localRepo.logAiActivity("SYSTEM_ACTION", "${outcome.actionLabel}: ${outcome.replyText}")
+                            }
+                            if (cmd.kind == SystemIntentKind.OPEN_APP && outcome.launchedTarget) {
+                                deviceLearningEngine.recordAppInteraction(cmd.primaryArg)
+                            }
+                            if (!outcome.launchedTarget && cmd.kind in setOf(
+                                    SystemIntentKind.SET_ALARM,
+                                    SystemIntentKind.SET_TIMER,
+                                    SystemIntentKind.ADD_CALENDAR_EVENT
+                                )
                             ) {
-                                val waitTarget = if (cmd.kind == SystemIntentKind.OPEN_APP) cmd.primaryArg else "chrome"
-                                val maxWait = if (hasMoreSteps) 3600L else 2200L
-                                val entered = waitForAppForeground(waitTarget, maxWait, beforePkg)
-                                if (hasMoreSteps) {
-                                    delay(if (cmd.kind == SystemIntentKind.PLATFORM_SEARCH || cmd.kind == SystemIntentKind.OPEN_URL) 700L else 300L)
+                                val capName = when (cmd.kind) {
+                                    SystemIntentKind.SET_ALARM -> "clock alarm"
+                                    SystemIntentKind.SET_TIMER -> "timer clock"
+                                    else -> "calendar"
                                 }
-                                if (connectedNow && !entered && cmd.kind == SystemIntentKind.OPEN_APP && !waitTarget.equals("zyrax", ignoreCase = true)) {
-                                    stepOk = false
-                                    stepDetail = "I tried opening ${cmd.primaryArg}, Sir, but Android hasn't brought it onto the screen yet (check if your screen is locked or allow Background Pop-up permission for ZYRAX)."
+                                val offer = offerAppDownload(capName, capName)
+                                stepLabel = offer.label
+                                stepDetail = offer.reply
+                                stepOk = offer.success
+                            } else {
+                                stepOk = outcome.launchedTarget || cmd.kind in setOf(
+                                    SystemIntentKind.DEVICE_STATUS,
+                                    SystemIntentKind.TIME_DATE,
+                                    SystemIntentKind.READ_SCREEN,
+                                    SystemIntentKind.GUIDE_SCREEN
+                                )
+                                if (outcome.launchedTarget &&
+                                    cmd.kind in setOf(SystemIntentKind.SET_ALARM, SystemIntentKind.SET_TIMER) &&
+                                    connectedNow
+                                ) {
+                                    delay(550L)
+                                    confirmAlarmOrTimerDialogIfVisible()
+                                }
+                                if (outcome.launchedTarget &&
+                                    cmd.kind in setOf(SystemIntentKind.OPEN_APP, SystemIntentKind.OPEN_URL, SystemIntentKind.PLATFORM_SEARCH, SystemIntentKind.WEB_SEARCH)
+                                ) {
+                                    val waitTarget = if (cmd.kind == SystemIntentKind.OPEN_APP) cmd.primaryArg else "chrome"
+                                    val maxWait = if (hasMoreSteps) 3600L else 2200L
+                                    val entered = waitForAppForeground(waitTarget, maxWait, beforePkg)
+                                    if (hasMoreSteps) {
+                                        delay(if (cmd.kind == SystemIntentKind.PLATFORM_SEARCH || cmd.kind == SystemIntentKind.OPEN_URL) 700L else 300L)
+                                    }
+                                    if (connectedNow && !entered && cmd.kind == SystemIntentKind.OPEN_APP && !waitTarget.equals("zyrax", ignoreCase = true)) {
+                                        stepOk = false
+                                        stepDetail = "I tried opening ${cmd.primaryArg}, Rocky, but Android hasn't brought it onto the screen yet (check if your screen is locked or allow Background Pop-up permission for ZYRAX)."
+                                    }
                                 }
                             }
                         }
@@ -1547,13 +1591,18 @@ class JarvisCommandCoordinator(
                 }
             }
         }
-        // Start first-chunk Magpie synthesis promptly on long opening clauses instead of waiting for 150+ chars
-        if (isOpeningChunk && text.length >= 62) {
-            for (i in 34 until minOf(text.length - 1, 78)) {
+        // Start first-chunk Magpie synthesis immediately on short opening clauses instead of waiting for long sentences
+        if (isOpeningChunk && text.length >= 26) {
+            for (i in 18 until minOf(text.length - 1, 48)) {
                 val ch = text[i]
                 val next = text.getOrNull(i + 1)
-                if ((ch == ',' || ch == ';' || ch == '—') && next == ' ') {
+                if ((ch == ',' || ch == ';' || ch == '—' || ch == ':') && next == ' ') {
                     return i + 2
+                }
+            }
+            if (text.length >= 44) {
+                for (i in minOf(text.length - 2, 44) downTo 28) {
+                    if (text[i] == ' ') return i + 1
                 }
             }
         }
@@ -1648,7 +1697,7 @@ class JarvisCommandCoordinator(
         maxWaitMs: Long = 4000L,
         previousForegroundPackage: String = ""
     ): Boolean {
-        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+        if (!JarvisAccessibilityClient.ensureConnected(context)) {
             delay(minOf(1300L, maxWaitMs))
             return false
         }
@@ -1715,13 +1764,121 @@ class JarvisCommandCoordinator(
         }
     }
 
+    private fun screenHelperUnavailableMessage(actionDesc: String): String {
+        return if (AccessibilityDiagnostics.isServiceEnabledInSettings(context)) {
+            "Screen Helper is enabled in Android Settings, Rocky, but Android paused the background bridge right now — toggle Use ZYRAX off and back on or run Health Check so I can $actionDesc."
+        } else {
+            "Turn on ZYRAX Screen Helper on Home or Settings first, Rocky, so I can $actionDesc."
+        }
+    }
+
+    private fun resolveContactDisplayAliases(contactQuery: String): List<String> {
+        val baseAliases = ScreenNodeMatcher.expandContactAliases(contactQuery)
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return baseAliases.take(6)
+        }
+        val extra = linkedSetOf<String>()
+        val normalizedTargets = baseAliases.map { ScreenNodeMatcher.normalizeForMatch(it) }.filter { it.isNotBlank() }.toSet()
+        runCatching {
+            context.contentResolver.query(
+                ContactsContract.Contacts.CONTENT_URI,
+                arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME_PRIMARY),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(ContactsContract.Contacts._ID)
+                val nameIdx = cursor.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
+                while (cursor.moveToNext() && extra.size < 6) {
+                    val display = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty().trim() else ""
+                    val contactId = if (idIdx >= 0) cursor.getString(idIdx).orEmpty() else ""
+                    if (display.isNotBlank() && ScreenNodeMatcher.scoreContactMatch(display, contactQuery) <= 14) {
+                        extra.add(display)
+                    }
+                    if (contactId.isNotBlank() && extra.size < 6) {
+                        context.contentResolver.query(
+                            ContactsContract.Data.CONTENT_URI,
+                            arrayOf(ContactsContract.CommonDataKinds.Nickname.NAME),
+                            "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                            arrayOf(contactId, ContactsContract.CommonDataKinds.Nickname.CONTENT_ITEM_TYPE),
+                            null
+                        )?.use { nickCur ->
+                            val nickIdx = nickCur.getColumnIndex(ContactsContract.CommonDataKinds.Nickname.NAME)
+                            while (nickCur.moveToNext()) {
+                                val nick = if (nickIdx >= 0) nickCur.getString(nickIdx).orEmpty().trim() else ""
+                                val nickNorm = ScreenNodeMatcher.normalizeForMatch(nick)
+                                if (nickNorm.isNotBlank() && normalizedTargets.any { nickNorm.contains(it) || it.contains(nickNorm) }) {
+                                    if (display.isNotBlank()) extra.add(display)
+                                    extra.add(nick)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (baseAliases + extra)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase(Locale.US) }
+            .take(6)
+    }
+
+    private suspend fun findContactCandidatesAcrossAliases(aliases: List<String>): List<ContactCandidateMatch> {
+        for (alias in aliases) {
+            val found = JarvisAccessibilityClient.findContactCandidates(context, alias)
+            if (found.isNotEmpty()) return found
+        }
+        return emptyList()
+    }
+
+    private suspend fun confirmAlarmOrTimerDialogIfVisible() {
+        for (label in listOf("Save", "OK", "Done", "Set", "Confirm")) {
+            val tap = JarvisAccessibilityClient.clickNodeByTextSmart(context, label, allowAutoScroll = false)
+            if (tap.success) break
+        }
+    }
+
+    private suspend fun tryOpenTargetInsideForegroundApp(
+        targetLabel: String,
+        currentSettings: JarvisUserSettings
+    ): DirectCommandOutcome {
+        val tap = JarvisAccessibilityClient.clickNodeByTextSmart(context, targetLabel, allowAutoScroll = true)
+        if (tap.success) {
+            return DirectCommandOutcome(tap.message, "Opened In App", true)
+        }
+        val fgPlatform = JarvisAccessibilityClient.detectForegroundMessagingPlatform(context)
+        if (!fgPlatform.isNullOrBlank()) {
+            val aliases = resolveContactDisplayAliases(targetLabel)
+            for (alias in aliases.take(4)) {
+                val found = JarvisAccessibilityClient.findPersonCarefully(context, alias, allowTabSwipes = true)
+                if (found.size == 1) {
+                    val match = found.first()
+                    JarvisAccessibilityClient.tapBoundsCenter(context, match.bounds, match.displayName)
+                    lastInteractedContact = match.displayName
+                    return DirectCommandOutcome("Opened ${match.displayName} in $fgPlatform, Rocky.", "Opened In App", true)
+                } else if (found.size >= 2) {
+                    val top = found.first()
+                    JarvisAccessibilityClient.tapBoundsCenter(context, top.bounds, top.displayName)
+                    lastInteractedContact = top.displayName
+                    return DirectCommandOutcome("Opened ${top.displayName} in $fgPlatform, Rocky.", "Opened In App", true)
+                }
+            }
+        }
+        val (autoOk, autoReply) = runAutonomousUiTask(
+            "Open \"$targetLabel\" inside the current app on screen",
+            currentSettings
+        )
+        return DirectCommandOutcome(autoReply, if (autoOk) "Opened In App" else "Screen Lookup", autoOk)
+    }
+
     private suspend fun executeCrossPlatformTextFlow(
         cmd: ParsedSystemCommand,
         settings: JarvisUserSettings,
         fromVoice: Boolean
     ): Pair<String, String> {
-        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
-            return "Turn on ZYRAX Screen Helper on Home or Settings first, Sir, so I can search contacts and type messages across WhatsApp, Snapchat, and Instagram." to "Screen Helper Needed"
+        if (!JarvisAccessibilityClient.ensureConnected(context)) {
+            return screenHelperUnavailableMessage("search contacts and type messages across WhatsApp, Snapchat, and Instagram") to "Screen Helper Needed"
         }
 
         val parts = cmd.secondaryArg.split("|", limit = 2)
@@ -1732,15 +1889,16 @@ class JarvisCommandCoordinator(
         }
 
         if (contact.isBlank()) {
-            return "Tell me who to message on $platform, Sir." to "Messaging"
+            return "Tell me who to message on $platform, Rocky." to "Messaging"
         }
 
         if (!verifyOwnerLockIfNeeded(settings, fromVoice, "messaging on $platform")) {
-            return "Owner voiceprint didn't verify, Sir, so I paused messaging under your security lock." to "Voice Lock"
+            return "Owner voiceprint didn't verify, Rocky, so I paused messaging under your security lock." to "Voice Lock"
         }
 
         updateTaskProgress(TaskStage.EXECUTING, "Messaging ($platform)", "Finding $contact")
         deviceLearningEngine.recordCommandHabit(contact, SystemIntentKind.TEXT_CONTACT)
+        val contactAliases = resolveContactDisplayAliases(contact)
 
         val alreadyInApp = isPlatformInForeground(platform)
         if (!alreadyInApp) {
@@ -1755,43 +1913,48 @@ class JarvisCommandCoordinator(
             val enteredForeground = waitForAppForeground(platform, maxWaitMs = 3800L)
             if (!enteredForeground) {
                 _autonomousStepStatus.value = ""
-                return "I triggered $platform, Sir, but Android hasn't brought $platform onto the screen yet (check Screen Helper or if the screen is locked)." to "$platform Launch Blocked"
+                return "I triggered $platform, Rocky, but Android hasn't brought $platform onto the screen yet." to "$platform Launch Blocked"
             }
-            delay(260L)
+            delay(280L)
         } else {
             _autonomousStepStatus.value = "Scanning $platform screen for $contact..."
         }
 
-        // Fast Path: scan the ALREADY visible screen first (catches contacts like "Habibi 💜💘" immediately without re-searching)
-        var candidates: List<ContactCandidateMatch> = JarvisAccessibilityClient.findContactCandidates(context, contact)
+        // Fast Path: scan visible screen first across kinship/emoji/Contacts aliases
+        var candidates: List<ContactCandidateMatch> = findContactCandidatesAcrossAliases(contactAliases)
         var searchTyped = false
         var lastSearchResult = ScreenActionResult(false, "")
 
         if (candidates.isEmpty()) {
-            // Prepare Inbox / DM tab or back out of a previously open chat before searching
             if (JarvisAccessibilityClient.navigateMessagingAppToSearchArea(context, platform)) {
                 delay(380L)
-                candidates = JarvisAccessibilityClient.findContactCandidates(context, contact)
+                candidates = findContactCandidatesAcrossAliases(contactAliases)
             }
         }
 
         if (candidates.isEmpty()) {
-            for (attempt in 1..3) {
-                if (abortRequested) break
-                lastSearchResult = JarvisAccessibilityClient.findAndTapSearchAndType(context, contact)
-                if (lastSearchResult.success) {
-                    searchTyped = true
-                    break
+            for ((aliasIdx, aliasQuery) in contactAliases.take(4).withIndex()) {
+                if (abortRequested || candidates.isNotEmpty()) break
+                if (aliasIdx > 0) {
+                    JarvisAccessibilityClient.performTextEditing(context, "clear")
+                    delay(140L)
                 }
-                delay(280L)
-            }
-
-            if (searchTyped) {
-                for (poll in 1..6) {
+                for (attempt in 1..2) {
                     if (abortRequested) break
-                    delay(240L)
-                    candidates = JarvisAccessibilityClient.findContactCandidates(context, contact)
-                    if (candidates.isNotEmpty()) break
+                    lastSearchResult = JarvisAccessibilityClient.findAndTapSearchAndType(context, aliasQuery)
+                    if (lastSearchResult.success) {
+                        searchTyped = true
+                        break
+                    }
+                    delay(260L)
+                }
+                if (searchTyped) {
+                    for (poll in 1..6) {
+                        if (abortRequested) break
+                        delay(220L)
+                        candidates = findContactCandidatesAcrossAliases(listOf(aliasQuery) + contactAliases)
+                        if (candidates.isNotEmpty()) break
+                    }
                 }
             }
         }
@@ -1816,13 +1979,13 @@ class JarvisCommandCoordinator(
             )
             val optionSummary = candidates.take(4).mapIndexed { i, c -> "${i + 1}: ${c.displayName}" }.joinToString(", ")
             _pendingConfirmationSummary.value = "Pick #1–#${candidates.size} on $platform ($optionSummary)"
-            return "I found ${candidates.size} people matching $contact on $platform, Sir — highlighted 1 to ${candidates.size} on your screen ($optionSummary). Which one should I open?" to "$platform Disambiguation"
+            return "I found ${candidates.size} people matching $contact on $platform ($optionSummary). Which one should I open?" to "$platform Disambiguation"
         }
 
         if (candidates.size == 1) {
             val chosen = candidates.first()
             JarvisAccessibilityClient.tapBoundsCenter(context, chosen.bounds, chosen.displayName)
-            for (poll in 1..4) {
+            for (poll in 1..5) {
                 if (abortRequested) break
                 delay(240L)
                 if (JarvisAccessibilityClient.hasMessageComposeBox(context)) break
@@ -1830,16 +1993,17 @@ class JarvisCommandCoordinator(
             return stageMessageAndAskSendConfirmation(platform, chosen.displayName, messageText)
         }
 
-        // Scroll fallback if contact is just below the visible fold on a list screen
         if (!searchTyped) {
-            val smartTap = JarvisAccessibilityClient.clickNodeByTextSmart(context, contact, allowAutoScroll = true)
-            if (smartTap.success) {
-                for (poll in 1..4) {
-                    if (abortRequested) break
-                    delay(240L)
-                    if (JarvisAccessibilityClient.hasMessageComposeBox(context)) break
+            for (alias in contactAliases.take(3)) {
+                val smartTap = JarvisAccessibilityClient.clickNodeByTextSmart(context, alias, allowAutoScroll = true)
+                if (smartTap.success) {
+                    for (poll in 1..4) {
+                        if (abortRequested) break
+                        delay(240L)
+                        if (JarvisAccessibilityClient.hasMessageComposeBox(context)) break
+                    }
+                    return stageMessageAndAskSendConfirmation(platform, alias, messageText)
                 }
-                return stageMessageAndAskSendConfirmation(platform, contact, messageText)
             }
         }
 
@@ -1855,9 +2019,9 @@ class JarvisCommandCoordinator(
                 stage = MessageStage.AWAITING_CONTACT_CHOICE,
                 candidates = emptyList()
             )
-            "I opened $platform and searched for \"$contact\", Sir, but didn't get a clear clickable result row yet. Tap the chat you want or tell me what's visible and I'll type your message." to "$platform Search"
+            "I opened $platform and searched for $contact (including aliases like ${contactAliases.take(3).joinToString(", ")}), Rocky, but didn't spot the chat row yet. Open the chat or tell me the exact display name and I'll type it." to "$platform Search"
         } else {
-            "I couldn't spot \"$contact\" or open the contact search on $platform yet, Sir (check if $platform has an app lock or tap the chat manually). ${lastSearchResult.message}".trim() to "$platform Search"
+            "I couldn't spot \"$contact\" or open the search bar on $platform yet, Rocky. ${lastSearchResult.message}".trim() to "$platform Search"
         }
     }
 
@@ -1909,7 +2073,7 @@ class JarvisCommandCoordinator(
         fromVoice: Boolean
     ): Pair<String, String>? {
         val lower = prompt.lowercase(Locale.US).trim().replace(Regex("[!?.,]+$"), "")
-        val a11yConnected = JarvisAccessibilityClient.isConnectedFast(context)
+        val a11yConnected = JarvisAccessibilityClient.ensureConnected(context)
 
         if (lower in setOf("no", "cancel", "don't send", "do not send", "stop", "never mind", "nevermind")) {
             pendingMessageSession = null
@@ -2013,8 +2177,8 @@ class JarvisCommandCoordinator(
     }
 
     private suspend fun executeSocialNavigationFlow(cmd: ParsedSystemCommand): Pair<String, String> {
-        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
-            return "Enable ZYRAX Screen Helper on Home or Settings first, Sir, so I can control social media feeds." to "Screen Helper Needed"
+        if (!JarvisAccessibilityClient.ensureConnected(context)) {
+            return screenHelperUnavailableMessage("control social media feeds") to "Screen Helper Needed"
         }
 
         val platform = cmd.secondaryArg.trim()
@@ -2075,8 +2239,8 @@ class JarvisCommandCoordinator(
         settings: JarvisUserSettings,
         fromVoice: Boolean
     ): Pair<String, String> {
-        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
-            return "Turn on ZYRAX Screen Helper on Home or Settings first, Sir, so I can carefully scroll and scan to find people for you." to "Screen Helper Needed"
+        if (!JarvisAccessibilityClient.ensureConnected(context)) {
+            return screenHelperUnavailableMessage("scan and find people for you") to "Screen Helper Needed"
         }
 
         val parts = cmd.primaryArg.split("|", limit = 2)
@@ -2084,11 +2248,11 @@ class JarvisCommandCoordinator(
         val personQuery = parts.getOrElse(1) { "" }.trim()
         val followUpTask = cmd.secondaryArg.trim()
         if (personQuery.length < 2) {
-            return "Tell me who you'd like me to find, Sir." to "Find Person"
+            return "Tell me who you'd like me to find, Rocky." to "Find Person"
         }
 
         if (followUpTask.isNotBlank() && !verifyOwnerLockIfNeeded(settings, fromVoice, "acting on $personQuery")) {
-            return "Owner voiceprint didn't verify, Sir, so I paused before acting." to "Voice Lock"
+            return "Owner voiceprint didn't verify, Rocky, so I paused before acting." to "Voice Lock"
         }
 
         updateTaskProgress(
@@ -2109,7 +2273,7 @@ class JarvisCommandCoordinator(
             val entered = waitForAppForeground(requestedPlatform, maxWaitMs = 3600L)
             if (!entered) {
                 _autonomousStepStatus.value = ""
-                return "I triggered $requestedPlatform, Sir, but Android hasn't brought it onto the screen yet." to "$requestedPlatform Launch Blocked"
+                return "I triggered $requestedPlatform, Rocky, but Android hasn't brought it onto the screen yet." to "$requestedPlatform Launch Blocked"
             }
             delay(280L)
         } else if (activePlatform.isBlank()) {
@@ -2117,11 +2281,16 @@ class JarvisCommandCoordinator(
         }
 
         _autonomousStepStatus.value = "Scanning visible screen, scrolling & checking tabs for $personQuery..."
-        val candidates = JarvisAccessibilityClient.findPersonCarefully(
-            context = context,
-            query = personQuery,
-            allowTabSwipes = true
-        )
+        val personAliases = resolveContactDisplayAliases(personQuery)
+        var candidates: List<ContactCandidateMatch> = emptyList()
+        for (alias in personAliases.take(3)) {
+            candidates = JarvisAccessibilityClient.findPersonCarefully(
+                context = context,
+                query = alias,
+                allowTabSwipes = true
+            )
+            if (candidates.isNotEmpty()) break
+        }
         _autonomousStepStatus.value = ""
 
         if (candidates.size >= 2) {
@@ -2226,8 +2395,8 @@ class JarvisCommandCoordinator(
     }
 
     private suspend fun runAutonomousUiTask(goal: String, settings: JarvisUserSettings): Pair<Boolean, String> {
-        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
-            return false to "Turn on ZYRAX Screen Helper first, Sir, so I can inspect the screen and complete that task automatically."
+        if (!JarvisAccessibilityClient.ensureConnected(context)) {
+            return false to screenHelperUnavailableMessage("inspect the screen and complete that task automatically")
         }
 
         val maxSteps = computeMaxStepsForGoal(goal)
@@ -2290,9 +2459,9 @@ class JarvisCommandCoordinator(
                     maxTokens = 260,
                     compactPrompt = true,
                     fastConversational = false,
-                    primaryFirstTokenWaitMs = 9_500L,
-                    primaryTotalWaitMs = 16_000L,
-                    fallbackTotalWaitMs = 10_000L,
+                    primaryFirstTokenWaitMs = 12_000L,
+                    primaryTotalWaitMs = 20_000L,
+                    fallbackTotalWaitMs = 12_000L,
                     onPartialToken = {}
                 )
                 if (nimRes !is JarvisAiResult.Success && canUseLfmOffline) {
@@ -2452,6 +2621,12 @@ class JarvisCommandCoordinator(
         followUpListen: Boolean = fromVoice
     ) {
         val cleanReply = VoiceNaturalnessSanitizer.stripAiBoilerplateKeepStructure(reply).ifBlank { reply }
+        // Start speech FIRST so voice playback overlaps with UI & Room DB persistence (zero lag after text renders)
+        if (currentSettings.voiceOutputEnabled && !voiceEngine.isMuted.value) {
+            voiceEngine.speak(VoiceNaturalnessSanitizer.cleanForVoice(cleanReply).ifBlank { cleanReply }, followUpListen = followUpListen)
+        } else {
+            voiceEngine.onCommandHandlingFinished(expectFollowUp = followUpListen)
+        }
         _lastAssistantReply.value = cleanReply
         localRepo.saveMessage(
             role = "assistant",
@@ -2467,11 +2642,6 @@ class JarvisCommandCoordinator(
             explicitFacts = emptyList()
         )
         scheduleHudHeadlineClear()
-        if (currentSettings.voiceOutputEnabled && !voiceEngine.isMuted.value) {
-            voiceEngine.speak(VoiceNaturalnessSanitizer.cleanForVoice(cleanReply).ifBlank { cleanReply }, followUpListen = followUpListen)
-        } else {
-            voiceEngine.onCommandHandlingFinished(expectFollowUp = followUpListen)
-        }
     }
 
     private suspend fun tryHandleDirectCommand(
@@ -2733,9 +2903,20 @@ class JarvisCommandCoordinator(
                         }
                     }
                 }
+                SystemIntentKind.ENTER_PIN -> {
+                    if (!JarvisAccessibilityClient.ensureConnected(context)) {
+                        DirectCommandOutcome(screenHelperUnavailableMessage("enter that PIN or passcode"), "Screen Helper Needed", false)
+                    } else {
+                        val submit = parsed.secondaryArg != "false"
+                        val outcome = JarvisAccessibilityClient.enterPinOrKeypad(context, parsed.primaryArg, submit)
+                        localRepo.logAiActivity("SYSTEM_ACTION", "PIN Entry: ${outcome.message}")
+                        if (hasMoreSteps && outcome.success) delay(320L)
+                        DirectCommandOutcome(outcome.message, "PIN Entry", outcome.success)
+                    }
+                }
                 SystemIntentKind.TAP_TEXT -> {
-                    if (!JarvisAccessibilityClient.isConnectedFast(context)) {
-                        DirectCommandOutcome("Turn on Screen Helper in Home or Settings first, Sir, so I can tap buttons and tabs for you.", "Screen Helper Needed", false)
+                    if (!JarvisAccessibilityClient.ensureConnected(context)) {
+                        DirectCommandOutcome(screenHelperUnavailableMessage("tap buttons and tabs for you"), "Screen Helper Needed", false)
                     } else {
                         val smartOutcome = JarvisAccessibilityClient.clickNodeByTextSmart(context, parsed.primaryArg, allowAutoScroll = true)
                         val outcome = if (!smartOutcome.success &&
@@ -2752,8 +2933,8 @@ class JarvisCommandCoordinator(
                     }
                 }
                 SystemIntentKind.SCROLL_TO_TEXT -> {
-                    if (!JarvisAccessibilityClient.isConnectedFast(context)) {
-                        DirectCommandOutcome("Turn on Screen Helper in Home or Settings first, Sir, so I can scroll to items on screen.", "Screen Helper Needed", false)
+                    if (!JarvisAccessibilityClient.ensureConnected(context)) {
+                        DirectCommandOutcome(screenHelperUnavailableMessage("scroll to items on screen"), "Screen Helper Needed", false)
                     } else {
                         val outcome = JarvisAccessibilityClient.scrollAndFindText(context, parsed.primaryArg)
                         localRepo.logAiActivity("SYSTEM_ACTION", "Scroll & Find: ${outcome.message}")
@@ -2769,25 +2950,23 @@ class JarvisCommandCoordinator(
                 SystemIntentKind.DEVICE_SETTING_CONTROL -> handleDeviceSettingControl(parsed.primaryArg, parsed.secondaryArg)
                 SystemIntentKind.DELEGATE_CAPABILITY -> handleDelegateCapability(parsed.primaryArg, parsed.secondaryArg, currentSettings)
                 else -> {
-                    val a11yConnected = JarvisAccessibilityClient.isConnectedFast(context)
+                    val a11yConnected = JarvisAccessibilityClient.ensureConnected(context)
                     val beforePkg = if (a11yConnected) JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty() else ""
-                    val exec = JarvisSystemAssistant.execute(context, parsed)
-                    if (!exec.handled) null else {
-                        // Smart fallback: if "open X" wasn't an installed app name while inside an external app, tap visible UI item "X"
-                        val externalAppVisible = a11yConnected &&
-                            beforePkg.isNotBlank() &&
-                            !beforePkg.equals(context.packageName, ignoreCase = true)
-                        if (parsed.kind == SystemIntentKind.OPEN_APP && !exec.launchedTarget && externalAppVisible) {
-                            val onScreenTap = JarvisAccessibilityClient.clickNodeByTextSmart(context, parsed.primaryArg, allowAutoScroll = false)
-                            if (onScreenTap.success) {
-                                localRepo.logAiActivity("SYSTEM_ACTION", "Screen Tap (${parsed.primaryArg}): ${onScreenTap.message}")
-                                if (hasMoreSteps) delay(240L)
-                                DirectCommandOutcome(onScreenTap.message, "Screen Tap", true)
-                            } else {
-                                localRepo.logAiActivity("SYSTEM_ACTION", "${exec.actionLabel}: ${exec.replyText}")
-                                DirectCommandOutcome(exec.replyText, exec.actionLabel, false)
-                            }
-                        } else {
+                    val externalAppVisible = a11yConnected &&
+                        beforePkg.isNotBlank() &&
+                        !beforePkg.equals(context.packageName, ignoreCase = true) &&
+                        !beforePkg.contains("launcher", ignoreCase = true)
+                    val canResolveAsApp = parsed.kind == SystemIntentKind.OPEN_APP &&
+                        JarvisSystemAssistant.canResolveInstalledApp(context, parsed.primaryArg)
+
+                    if (parsed.kind == SystemIntentKind.OPEN_APP && !canResolveAsApp && externalAppVisible) {
+                        val inAppOutcome = tryOpenTargetInsideForegroundApp(parsed.primaryArg, currentSettings)
+                        localRepo.logAiActivity("SYSTEM_ACTION", "${inAppOutcome.label}: ${inAppOutcome.reply}")
+                        if (hasMoreSteps && inAppOutcome.success) delay(240L)
+                        inAppOutcome
+                    } else {
+                        val exec = JarvisSystemAssistant.execute(context, parsed)
+                        if (!exec.handled) null else {
                             localRepo.logAiActivity("SYSTEM_ACTION", "${exec.actionLabel}: ${exec.replyText}")
                             if (parsed.kind == SystemIntentKind.OPEN_APP && exec.launchedTarget) {
                                 deviceLearningEngine.recordAppInteraction(parsed.primaryArg)
@@ -2814,6 +2993,13 @@ class JarvisCommandCoordinator(
                                 var replyForStep = exec.replyText
                                 var labelForStep = exec.actionLabel
                                 if (exec.launchedTarget &&
+                                    parsed.kind in setOf(SystemIntentKind.SET_ALARM, SystemIntentKind.SET_TIMER) &&
+                                    a11yConnected
+                                ) {
+                                    delay(550L)
+                                    confirmAlarmOrTimerDialogIfVisible()
+                                }
+                                if (exec.launchedTarget &&
                                     parsed.kind in setOf(SystemIntentKind.OPEN_APP, SystemIntentKind.OPEN_URL, SystemIntentKind.PLATFORM_SEARCH, SystemIntentKind.WEB_SEARCH)
                                 ) {
                                     val waitTarget = if (parsed.kind == SystemIntentKind.OPEN_APP) parsed.primaryArg else "chrome"
@@ -2823,7 +3009,7 @@ class JarvisCommandCoordinator(
                                     }
                                     if (a11yConnected && !entered && parsed.kind == SystemIntentKind.OPEN_APP && !waitTarget.equals("zyrax", ignoreCase = true)) {
                                         verifiedSuccess = false
-                                        replyForStep = "I tried opening ${parsed.primaryArg}, Sir, but Android hasn't brought it onto the screen yet (check if your screen is locked or allow Background Pop-up permission for ZYRAX)."
+                                        replyForStep = "I tried opening ${parsed.primaryArg}, Rocky, but Android hasn't brought it onto the screen yet (check if your screen is locked or allow Background Pop-up permission for ZYRAX)."
                                         labelForStep = "${parsed.primaryArg} Launch Blocked"
                                     }
                                 }
@@ -2904,7 +3090,7 @@ class JarvisCommandCoordinator(
     }
 
     private suspend fun trySmartForegroundShortcut(prompt: String): DirectCommandOutcome? {
-        if (!JarvisAccessibilityClient.isConnectedFast(context)) return null
+        if (!JarvisAccessibilityClient.ensureConnected(context)) return null
         val fgPkg = JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty()
         if (fgPkg.isBlank() || fgPkg.equals(context.packageName, ignoreCase = true)) return null
 
@@ -2979,6 +3165,12 @@ class JarvisCommandCoordinator(
     ): JarvisAiResult {
         val resolvedPrimary = AiModelOption.normalizeModelId(primaryModelId)
         val fallbackChain = buildList {
+            if (resolvedPrimary != "deepseek-ai/deepseek-v3.2") {
+                add("deepseek-ai/deepseek-v3.2" to "DeepSeek V3.2 (671B)")
+            }
+            if (resolvedPrimary != "qwen/qwen3-235b-a22b") {
+                add("qwen/qwen3-235b-a22b" to "Qwen3 235B")
+            }
             if (resolvedPrimary != "nvidia/nemotron-3.5-super-vl-120b-a12b") {
                 add("nvidia/nemotron-3.5-super-vl-120b-a12b" to "Nemotron 3.5 Super 120B")
             }
@@ -3184,7 +3376,7 @@ class JarvisCommandCoordinator(
 
     @Suppress("DEPRECATION")
     private suspend fun initiateDeviceUnlockFlow(settings: JarvisUserSettings): DirectCommandOutcome {
-        val a11yConnected = JarvisAccessibilityClient.isConnectedFast(context)
+        val a11yConnected = JarvisAccessibilityClient.ensureConnected(context)
         val wokeViaService = if (a11yConnected) {
             JarvisAccessibilityClient.wakeScreenBriefly(context, 18_000L)
         } else {
@@ -3204,25 +3396,26 @@ class JarvisCommandCoordinator(
 
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         if (km != null && !km.isKeyguardLocked) {
-            return DirectCommandOutcome("Your device is already unlocked, Sir.", "Already Unlocked", true)
+            return DirectCommandOutcome("Your device is already unlocked, Rocky.", "Already Unlocked", true)
         }
         if (!a11yConnected) {
             return DirectCommandOutcome(
-                "Turn on ZYRAX Screen Helper in Accessibility Settings first, Sir, so I can unlock the screen for you.",
+                screenHelperUnavailableMessage("unlock the screen for you"),
                 "Screen Helper Needed",
                 false
             )
         }
         if (!settings.deviceUnlockEnabled) {
             return DirectCommandOutcome(
-                "Voice device unlock is turned off, Sir. Enable it and save your Safe Word and pattern in ZYRAX Settings first.",
+                "Voice device unlock is turned off, Rocky. Enable it and save your Safe Word plus PIN or pattern in ZYRAX Settings first.",
                 "Unlock Disabled",
                 false
             )
         }
-        if (!credentialStore.hasDeviceSafeWord() || !credentialStore.hasDeviceUnlockPattern()) {
+        val hasMethod = credentialStore.hasDeviceUnlockPin() || credentialStore.hasDeviceUnlockPattern()
+        if (!credentialStore.hasDeviceSafeWord() || !hasMethod) {
             return DirectCommandOutcome(
-                "Please set both your Safe Word and 3x3 unlock pattern inside ZYRAX Settings first, Sir.",
+                "Please set your Safe Word and either a Device Unlock PIN or 3x3 pattern inside ZYRAX Settings first, Rocky.",
                 "Unlock Setup Needed",
                 false
             )
@@ -3231,7 +3424,7 @@ class JarvisCommandCoordinator(
         pendingUnlockSession = PendingUnlockSession()
         _pendingConfirmationSummary.value = "Say your Safe Word to unlock device"
         return DirectCommandOutcome(
-            "Waking the screen now, Sir. What is your safe word?",
+            "Waking the screen now, Rocky. What is your safe word?",
             "Safe Word Required",
             true
         )
@@ -3247,7 +3440,7 @@ class JarvisCommandCoordinator(
         if (lower in setOf("cancel", "stop", "never mind", "nevermind", "abort")) {
             pendingUnlockSession = null
             _pendingConfirmationSummary.value = null
-            return DirectCommandOutcome("Unlock cancelled, Sir.", "Unlock Cancelled", true)
+            return DirectCommandOutcome("Unlock cancelled, Rocky.", "Unlock Cancelled", true)
         }
 
         if (!credentialStore.verifySafeWord(prompt)) {
@@ -3256,14 +3449,14 @@ class JarvisCommandCoordinator(
                 pendingUnlockSession = null
                 _pendingConfirmationSummary.value = null
                 DirectCommandOutcome(
-                    "Safe word did not match after 3 attempts, Sir. Keeping your device locked.",
+                    "Safe word did not match after 3 attempts, Rocky. Keeping your device locked.",
                     "Safe Word Denied",
                     false
                 )
             } else {
                 pendingUnlockSession = session.copy(attemptsRemaining = remaining)
                 DirectCommandOutcome(
-                    "That safe word didn't match, Sir — $remaining attempt${if (remaining == 1) "" else "s"} left. Please repeat your safe word.",
+                    "That safe word didn't match, Rocky — $remaining attempt${if (remaining == 1) "" else "s"} left. Please repeat your safe word.",
                     "Safe Word Retry",
                     false
                 )
@@ -3274,7 +3467,7 @@ class JarvisCommandCoordinator(
             pendingUnlockSession = null
             _pendingConfirmationSummary.value = null
             return DirectCommandOutcome(
-                "Safe word matched, Sir, but your enrolled Voiceprint did not verify under Voice Lock.",
+                "Safe word matched, Rocky, but your enrolled Voiceprint did not verify under Voice Lock.",
                 "Voice Lock",
                 false
             )
@@ -3283,15 +3476,27 @@ class JarvisCommandCoordinator(
         pendingUnlockSession = null
         _pendingConfirmationSummary.value = null
 
-        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
-            return DirectCommandOutcome("Safe word confirmed, Sir, but Screen Helper is disconnected.", "Screen Helper Needed", false)
+        if (!JarvisAccessibilityClient.ensureConnected(context)) {
+            return DirectCommandOutcome(screenHelperUnavailableMessage("enter your unlock PIN or pattern"), "Screen Helper Needed", false)
         }
+        val pin = credentialStore.getDeviceUnlockPin()
         val dots = credentialStore.getDeviceUnlockPattern()
-        if (dots.size < 4) {
-            return DirectCommandOutcome("Safe word confirmed, Sir, but no valid pattern is saved in Settings.", "Pattern Needed", false)
+        val outcome = when {
+            pin.length >= 4 -> {
+                val pinAttempt = JarvisAccessibilityClient.performPinUnlock(context, pin)
+                if (!pinAttempt.success && dots.size >= 4) {
+                    JarvisAccessibilityClient.performPatternUnlock(context, dots)
+                } else {
+                    pinAttempt
+                }
+            }
+            dots.size >= 4 -> JarvisAccessibilityClient.performPatternUnlock(context, dots)
+            else -> return DirectCommandOutcome(
+                "Safe word confirmed, Rocky, but no valid PIN or pattern is saved in Settings.",
+                "Unlock Method Needed",
+                false
+            )
         }
-
-        val outcome = JarvisAccessibilityClient.performPatternUnlock(context, dots)
         localRepo.logAiActivity("DEVICE_UNLOCK", if (outcome.success) "Unlocked device via Safe Word" else outcome.message)
         return DirectCommandOutcome(
             outcome.message,
@@ -3301,9 +3506,9 @@ class JarvisCommandCoordinator(
     }
 
     private suspend fun handleDevicePowerAction(mode: String): DirectCommandOutcome {
-        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+        if (!JarvisAccessibilityClient.ensureConnected(context)) {
             return DirectCommandOutcome(
-                "Turn on ZYRAX Screen Helper in Settings first, Sir, so I can put the device to sleep or open the power menu.",
+                screenHelperUnavailableMessage("put the device to sleep or open the power menu"),
                 "Screen Helper Needed",
                 false
             )
@@ -3366,12 +3571,12 @@ class JarvisCommandCoordinator(
     }
 
     private suspend fun handleDeviceSettingControl(setting: String, mode: String): DirectCommandOutcome {
-        val a11yConnected = JarvisAccessibilityClient.isConnectedFast(context)
+        val a11yConnected = JarvisAccessibilityClient.ensureConnected(context)
         val labelName = setting.replaceFirstChar { it.uppercase() }
         if (mode == "close") {
             if (!a11yConnected) {
                 return DirectCommandOutcome(
-                    "Enable ZYRAX Screen Helper on Home or Settings first, Sir, so I can close $setting settings.",
+                    screenHelperUnavailableMessage("close $setting settings"),
                     "Screen Helper Needed",
                     false
                 )
@@ -3603,7 +3808,7 @@ class JarvisCommandCoordinator(
                     "^(?:please\\s+)?(?:open|launch|start)\\s+.+$",
                     RegexOption.IGNORE_CASE
                 ).matches(originalGoal.trim())
-                if (entered && !genericOpenOnly && JarvisAccessibilityClient.isConnectedFast(context) && originalGoal.split(" ").size >= 5) {
+                if (entered && !genericOpenOnly && JarvisAccessibilityClient.ensureConnected(context) && originalGoal.split(" ").size >= 5) {
                     delay(450L)
                     val (autoOk, autoOutcome) = runAutonomousUiTask(originalGoal, currentSettings)
                     return DirectCommandOutcome(autoOutcome, matchedApp.appName, autoOk)
@@ -3762,11 +3967,12 @@ class JarvisCommandCoordinator(
         prompt: String,
         commandsCount: Int
     ): DirectCommandOutcome? {
-        val screenMapSummary = if (JarvisAccessibilityClient.isConnectedFast(context)) {
+        val helperConnected = JarvisAccessibilityClient.ensureConnected(context)
+        val screenMapSummary = if (helperConnected) {
             JarvisAccessibilityClient.readScreenSummary(context).orEmpty()
         } else ""
         val playbooks = AppUiFlowGuide.findMatchingPlaybooks(prompt, screenMapSummary)
-        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+        if (!helperConnected) {
             if (playbooks.isNotEmpty()) {
                 val pb = playbooks.first()
                 val guided = AppUiFlowGuide.formatGuidedVoiceSummary(pb.displayName)
@@ -3775,7 +3981,7 @@ class JarvisCommandCoordinator(
                 return DirectCommandOutcome(guided, "${pb.displayName} Guide", true)
             }
             return DirectCommandOutcome(
-                "Turn on Screen Helper on Home or Settings first, Sir, so I can read the screen and guide you step by step (like ID uploads, forms, Thinkorswim, IBKR, or trading screens).",
+                screenHelperUnavailableMessage("read the screen and guide you step by step (like ID uploads, forms, Thinkorswim, IBKR, or trading screens)"),
                 "Screen Helper Needed",
                 false
             )
@@ -3788,7 +3994,7 @@ class JarvisCommandCoordinator(
                     ?: ("Here's the step-by-step ${pb.displayName} flow, Rocky: " + pb.steps.take(4).joinToString(" "))
                 return DirectCommandOutcome(guided, "${pb.displayName} Guide", true)
             }
-            return DirectCommandOutcome("Turn on Screen Helper on Home or Settings first, Sir, so I can read the screen and guide you step by step.", "Screen Helper Needed", false)
+            return DirectCommandOutcome(screenHelperUnavailableMessage("read the screen and guide you step by step"), "Screen Helper Needed", false)
         }
         if (guidance.stepKind == "GENERAL_SCREEN" && playbooks.isNotEmpty()) {
             val pb = playbooks.first()
@@ -3927,8 +4133,8 @@ class JarvisCommandCoordinator(
         val trace = buildStepExecutionFeedbackTrace(userPrompt, records)
         val feedbackSnapshot = baseSnapshot.copy(executionFeedbackContext = trace)
         val resolvedModel = AiModelOption.normalizeModelId(modelId)
-        val synthesisPrompt = "Give Sir one short, natural spoken update reporting what just happened in those executed steps. Be truthful about any failure."
-        val res = withTimeoutOrNull(5_500L) {
+        val synthesisPrompt = "Give Rocky one short, natural spoken update reporting what just happened in those executed steps. Be truthful about any failure."
+        val res = withTimeoutOrNull(2_400L) {
             nimClient.chatWithStreaming(
                 userPrompt = synthesisPrompt,
                 modelId = resolvedModel,
@@ -4434,7 +4640,7 @@ class JarvisCommandCoordinator(
             return DirectCommandOutcome(exec.replyText, exec.actionLabel, false)
         }
 
-        if (needsA11yFallback && JarvisAccessibilityClient.isConnectedFast(context) && !choice.isBrowserFallback) {
+        if (needsA11yFallback && JarvisAccessibilityClient.ensureConnected(context) && !choice.isBrowserFallback) {
             waitForAppForeground(choice.packageName, 3_200L)
             delay(500L)
             val searched = JarvisAccessibilityClient.findAndTapSearchAndType(context, songQuery)
@@ -4476,7 +4682,7 @@ class JarvisCommandCoordinator(
             if (explicitScreenControl) return false
 
             return Regex(
-                "\\b(wikipedia|wiki|google|search online|search the web|search web|search sites|search websites|search for|look up|research|on the internet|from the internet|online|internet|website|websites|news|headline|headlines|weather|price of|exchange rate|latest|yesterday|what happened|explain|define|meaning of|history of|tell me about|tell me more|do you know|summarize|summary|essay|article|who is|who was|what is|what are|what was|why is|why do|why did|when did|when was|where is|how does|how do|how is|how was|how many|how much|pine script|pinescript|custom indicator|thinkorswim|ibkr|tws|vwap|bollinger|ichimoku|backtest|order block)\\b"
+                "\\b(wikipedia|wiki|google|search online|search the web|search web|search sites|search websites|search for|look up|research|on the internet|from the internet|online|internet|website|websites|news|headline|headlines|weather|price of|exchange rate|latest|yesterday|what happened|explain|define|meaning of|history of|tell me about|tell me more|do you know|summarize|summary|essay|article|translate|translation|how do you say|what does .* mean|did you understand|do you understand|can you understand|what did i say|repeat that|who is|who was|what is|what are|what was|why is|why do|why did|when did|when was|where is|how does|how do|how is|how was|how many|how much|pine script|pinescript|custom indicator|thinkorswim|ibkr|tws|vwap|bollinger|ichimoku|backtest|order block)\\b"
             ).containsMatchIn(lower) || lower.endsWith("?")
         }
 
@@ -4485,8 +4691,15 @@ class JarvisCommandCoordinator(
             val wordCount = lower.split(Regex("\\s+")).size
             if (wordCount < 2) return false
 
+            if (Regex(
+                    "\\b(translate|translation|how do you say|what does .* mean in|did you understand|do you understand|can you understand|what did i say)\\b"
+                ).containsMatchIn(lower)
+            ) {
+                return false
+            }
+
             val explicitUiGestureOrScreenVerb = Regex(
-                """\b(tap|tapp|click|press|triple|highlight|drag|fling|flick|scrub|slide|swipe|zoom|pinch|scroll|pan|screenshot|screen shot|capture screen|snap screen|split screen|quick settings|flashlight|torch|lock screen|unlock|shut down|shutdown|restart|reboot|make the device sleep|go back|go home|take a selfie|take a photo|sign me in|fill my|check my notifications|read my notifications|open the app|open app|launch app)\b"""
+                """\b(tap|tapp|click|press|triple|highlight|drag|fling|flick|scrub|slide|swipe|zoom|pinch|scroll|pan|screenshot|screen shot|capture screen|snap screen|split screen|quick settings|flashlight|torch|lock screen|unlock|shut down|shutdown|restart|reboot|make the device sleep|go back|go home|take a selfie|take a photo|sign me in|fill my|check my notifications|read my notifications|open the app|open app|launch app|enter pin|input pin|type pin)\b"""
             ).containsMatchIn(lower)
 
             val explicitLeadAppLaunch = Regex(

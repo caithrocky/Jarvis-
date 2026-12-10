@@ -192,10 +192,26 @@ class JarvisVoiceEngine(
     private val _speakerStatusSummary = MutableStateFlow("Owner Voice ID: Not enrolled")
     val speakerStatusSummary: StateFlow<String> = _speakerStatusSummary.asStateFlow()
 
+    @Volatile
+    private var lastTtsWarmupAtMs = 0L
+
     init {
         engineScope.launch(Dispatchers.IO) {
             runCatching { refreshBluetoothState() }
             runCatching { refreshSpeakerEnrollmentLabel() }
+            warmUpTtsConnectionAsync()
+        }
+    }
+
+    fun warmUpTtsConnectionAsync() {
+        if (!useNeuralNimTts || magpieTtsClient == null || !SecretsConfig.hasNvidiaNim) return
+        val now = System.currentTimeMillis()
+        if (now - lastTtsWarmupAtMs < 20_000L) return
+        lastTtsWarmupAtMs = now
+        engineScope.launch(Dispatchers.IO) {
+            if (isNetworkConnected()) {
+                magpieTtsClient.warmUpConnection()
+            }
         }
     }
 
@@ -428,6 +444,7 @@ class JarvisVoiceEngine(
         _phase.value = VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE
         lastActiveCommandEnteredAtMs = System.currentTimeMillis()
         _statusDetail.value = "Listening, Sir..."
+        warmUpTtsConnectionAsync()
         mainHandler.post { startDirectRecognizerSession() }
     }
 
@@ -704,9 +721,10 @@ class JarvisVoiceEngine(
             try {
                 // Allow any short pre-search effect ("Let me check that...") to finish while chunks prefetch in parallel
                 if (waitBeforeSpeakJob != null) {
-                    withTimeoutOrNull(2_600L) { waitBeforeSpeakJob.join() }
+                    withTimeoutOrNull(900L) { waitBeforeSpeakJob.join() }
                 }
                 withTimeoutOrNull(180_000L) {
+                    var chunkIdx = 0
                     for (chunk in ch) {
                         if (!isActive || speechGeneration.get() != token) {
                             chunk.synthDeferred?.cancel()
@@ -721,10 +739,12 @@ class JarvisVoiceEngine(
                             chunk.synthDeferred?.cancel()
                             continue
                         }
+                        val isFirst = (chunkIdx == 0)
+                        chunkIdx += 1
 
                         if (useNeuralNimTts && magpieTtsClient != null && SecretsConfig.hasNvidiaNim && isNetworkConnected()) {
                             val synth = chunk.synthDeferred?.await()
-                                ?: synthesizeWithMagpieRetry(cleanSentence, token)
+                                ?: synthesizeWithMagpieRetry(cleanSentence, token, isFirstChunk = isFirst)
                             if (!isActive || speechGeneration.get() != token) break
                             if (synth != null && synth.pcmBytes.isNotEmpty()) {
                                 sessionPlayer.writeChunk(synth)
@@ -785,7 +805,7 @@ class JarvisVoiceEngine(
             SecretsConfig.hasNvidiaNim &&
             isNetworkConnected()
         val deferred = if (canUseMagpie) {
-            engineScope.async(Dispatchers.IO) { synthesizeWithMagpieRetry(clean, sessionToken) }
+            engineScope.async(Dispatchers.IO) { synthesizeWithMagpieRetry(clean, sessionToken, isFirstChunk = true) }
         } else {
             null
         }
@@ -874,7 +894,11 @@ class JarvisVoiceEngine(
             val preloadCount = minOf(chunks.size, 4)
             for (pIdx in 0 until preloadCount) {
                 val sentence = chunks[pIdx]
-                prefetchQueue.addLast(engineScope.async(Dispatchers.IO) { synthesizeWithMagpieRetry(sentence, token) })
+                prefetchQueue.addLast(
+                    engineScope.async(Dispatchers.IO) {
+                        synthesizeWithMagpieRetry(sentence, token, isFirstChunk = (pIdx == 0))
+                    }
+                )
             }
             val sessionPlayer = SessionAudioPlayer(token)
             val totalSpeakBudgetMs = maxOf(180_000L, chunks.size * 30_000L)
@@ -1054,16 +1078,25 @@ class JarvisVoiceEngine(
         }
     }
 
-    private suspend fun synthesizeWithMagpieRetry(sentence: String, token: Int): SynthesizedAudio? {
+    private suspend fun synthesizeWithMagpieRetry(
+        sentence: String,
+        token: Int,
+        isFirstChunk: Boolean = false
+    ): SynthesizedAudio? {
         val client = magpieTtsClient ?: return null
         if (speechGeneration.get() != token) return null
         val now = System.currentTimeMillis()
         if (now < magpieBlockedUntilMs) return null
 
-        // Realistic 9s mobile network budget + 1 transient retry; cooldown only after 3 consecutive failures
-        for (attempt in 0..1) {
+        val maxAttempts = if (isFirstChunk && allowRoboticLocalFallback) 1 else 2
+        val attemptTimeoutMs = when {
+            isFirstChunk && allowRoboticLocalFallback -> 2_200L
+            isFirstChunk -> 4_500L
+            else -> 6_500L
+        }
+        for (attempt in 0 until maxAttempts) {
             if (speechGeneration.get() != token) return null
-            val audio = withTimeoutOrNull(9_000L) {
+            val audio = withTimeoutOrNull(attemptTimeoutMs) {
                 client.synthesize(sentence, currentPersonality).getOrNull()
             }
             val valid = audio?.takeIf { it.pcmBytes.isNotEmpty() && speechGeneration.get() == token }
@@ -1072,8 +1105,8 @@ class JarvisVoiceEngine(
                 magpieBlockedUntilMs = 0L
                 return valid
             }
-            if (attempt == 0 && speechGeneration.get() == token) {
-                delay(120L)
+            if (attempt + 1 < maxAttempts && speechGeneration.get() == token) {
+                delay(90L)
             }
         }
         if (speechGeneration.get() == token) {
@@ -1151,8 +1184,8 @@ class JarvisVoiceEngine(
             val bytesPerSample = (audio.bitsPerSample / 8).coerceAtLeast(1)
             val fBytes = (audio.channels.coerceAtLeast(1) * bytesPerSample).coerceAtLeast(1)
             val minBuf = AudioTrack.getMinBufferSize(audio.sampleRateHz, channelMask, encoding).coerceAtLeast(4096)
-            // ~250ms smooth stream ring buffer prevents underruns between chunks
-            val streamBuf = maxOf(minBuf * 3, (audio.sampleRateHz * fBytes) / 4)
+            // ~165ms smooth stream ring buffer starts playback quickly without underruns
+            val streamBuf = maxOf(minBuf * 2, (audio.sampleRateHz * fBytes) / 6)
 
             val created = runCatching {
                 AudioTrack.Builder()
@@ -1193,8 +1226,8 @@ class JarvisVoiceEngine(
         fun drainAndClose() {
             val t = track ?: return
             if (speechGeneration.get() == token && writtenFrames > 0L) {
-                // Flush DSP/AudioHAL hardware buffer with 140ms of clean silence so last words never clip
-                val silenceFrames = (sampleRateHz.coerceAtLeast(8000) * 140L / 1000L).toInt()
+                // Flush DSP/AudioHAL hardware buffer with 80ms of clean silence so last words never clip
+                val silenceFrames = (sampleRateHz.coerceAtLeast(8000) * 80L / 1000L).toInt()
                 val silenceBytes = ByteArray(silenceFrames * frameBytes)
                 var sOff = 0
                 while (sOff < silenceBytes.size && speechGeneration.get() == token) {
@@ -1207,11 +1240,11 @@ class JarvisVoiceEngine(
                 while (speechGeneration.get() == token) {
                     val head = runCatching { t.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(writtenFrames)
                     if (head >= writtenFrames - 48L) break
-                    if (System.currentTimeMillis() - startDrain > 2_500L) break
+                    if (System.currentTimeMillis() - startDrain > 2_000L) break
                     Thread.sleep(16L)
                 }
                 if (speechGeneration.get() == token) {
-                    Thread.sleep(50L)
+                    Thread.sleep(20L)
                 }
             }
             forceRelease()
@@ -2180,6 +2213,7 @@ class JarvisVoiceEngine(
             }
             lastActiveCommandEnteredAtMs = System.currentTimeMillis()
             _statusDetail.value = "On it, Sir..."
+            warmUpTtsConnectionAsync()
             onCommandCaptured?.invoke(cleanedCommand)
         }
     }
@@ -2308,7 +2342,7 @@ class JarvisVoiceEngine(
     companion object {
         internal fun splitIntoSpeechSentences(text: String): List<String> {
             val clean = text.trim()
-            if (clean.length <= 76) return listOf(clean)
+            if (clean.length <= 52) return listOf(clean)
 
             val rawParts = clean.split(Regex("(?<=[.!?])\\s+"))
                 .map { it.trim() }
@@ -2317,11 +2351,11 @@ class JarvisVoiceEngine(
 
             val expanded = mutableListOf<String>()
             rawParts.forEachIndexed { idx, part ->
-                // Split opening sentence early (~28..76 chars) so first speech starts almost instantly
-                if (idx == 0 && part.length > 76) {
-                    val clauseSplit = findNaturalClauseBreak(part, minPos = 28, maxPos = 76)
+                // Split opening sentence early (~22..52 chars) so first speech starts almost instantly
+                if (idx == 0 && part.length > 52) {
+                    val clauseSplit = findNaturalClauseBreak(part, minPos = 20, maxPos = 52)
                         .takeIf { it > 0 }
-                        ?: findWordBreakNear(part, minPos = 32, targetPos = 68)
+                        ?: findWordBreakNear(part, minPos = 22, targetPos = 48)
                     if (clauseSplit > 0) {
                         expanded.add(part.substring(0, clauseSplit).trim())
                         val tail = part.substring(clauseSplit).trim()
@@ -2334,9 +2368,9 @@ class JarvisVoiceEngine(
 
             val merged = mutableListOf<String>()
             var idx = 0
-            // Keep opening chunk short and responsive (<= 76 chars)
+            // Keep opening chunk crisp and responsive (<= 56 chars) so Magpie returns first audio rapidly
             val first = expanded[0]
-            if (expanded.size > 1 && first.length <= 24 && first.length + 1 + expanded[1].length <= 76) {
+            if (expanded.size > 1 && first.length <= 18 && first.length + 1 + expanded[1].length <= 56) {
                 merged.add("$first ${expanded[1]}")
                 idx = 2
             } else {
@@ -2347,7 +2381,7 @@ class JarvisVoiceEngine(
             val current = StringBuilder()
             while (idx < expanded.size) {
                 val part = expanded[idx]
-                if (current.isNotEmpty() && current.length + 1 + part.length > 185) {
+                if (current.isNotEmpty() && current.length + 1 + part.length > 175) {
                     merged.add(current.toString().trim())
                     current.setLength(0)
                 }

@@ -98,10 +98,26 @@ class NvidiaMagpieTtsClient(private val httpClient: OkHttpClient) {
     suspend fun testTtsConnection(personality: VoicePersonality): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val key = SecretsConfig.nvidiaNimApiKey
             ?: return@withContext false to "NVIDIA_NIM_API_KEY missing"
-        synthesize("Systems online, Sir.", personality).fold(
+        synthesize("Systems online, Rocky.", personality).fold(
             onSuccess = { true to "Magpie TTS active (${personality.label})" },
             onFailure = { false to (it.message ?: "Magpie TTS error") }
         )
+    }
+
+    /**
+     * Pre-warms TCP/TLS connection to NVCF while ZYRAX is listening/thinking so first-chunk TTS
+     * doesn't pay a 400-900ms cold TLS handshake penalty after reply text is already visible.
+     */
+    suspend fun warmUpConnection() = withContext(Dispatchers.IO) {
+        val key = SecretsConfig.nvidiaNimApiKey ?: return@withContext
+        runCatching {
+            val req = Request.Builder()
+                .url(MAGPIE_NVCF_SYNTHESIZE_URL)
+                .header("Authorization", "Bearer $key")
+                .head()
+                .build()
+            httpClient.newCall(req).execute().use { /* keep socket warm in OkHttp pool */ }
+        }
     }
 
     internal fun parseWavOrRawPcm(bytes: ByteArray): SynthesizedAudio {
@@ -202,7 +218,7 @@ class NvidiaMagpieTtsClient(private val httpClient: OkHttpClient) {
         const val MAGPIE_NVCF_FUNCTION_ID = "877104f7-e885-42b9-8de8-f6e4c6303969"
         const val MAGPIE_NVCF_SYNTHESIZE_URL =
             "https://$MAGPIE_NVCF_FUNCTION_ID.invocation.api.nvcf.nvidia.com/v1/audio/synthesize"
-        private const val DEFAULT_SAMPLE_RATE = 44100
+        private const val DEFAULT_SAMPLE_RATE = 22050
         private const val SILENCE_AMPLITUDE_THRESHOLD = 220
     }
 }

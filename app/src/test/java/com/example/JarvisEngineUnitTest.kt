@@ -12,6 +12,7 @@ import com.example.assistant.MemoryConsolidator
 import com.example.assistant.MusicAppChoice
 import com.example.assistant.MusicAssistantEngine
 import com.example.assistant.ParsedSystemCommand
+import com.example.assistant.ScreenNodeMatcher
 import com.example.assistant.SearchEffectCategory
 import com.example.assistant.SearchFeedbackCatalog
 import com.example.assistant.SystemIntentKind
@@ -1594,11 +1595,11 @@ class JarvisEngineUnitTest {
             assertTrue("Adjacent greeting repeated: ${seen[i]}", seen[i] != seen[i - 1])
         }
 
-        // Fast opening sentence chunk keeps first speech onset responsive (<= 80 chars)
+        // Fast opening sentence chunk keeps first speech onset responsive (<= 56 chars)
         val longIntro = "The latest market analysis shows strong bullish momentum across technology stocks, and Bitcoin is trading near key support levels right now."
         val chunks = JarvisVoiceEngine.splitIntoSpeechSentences(longIntro)
         assertTrue("Expected fast opening split into multiple chunks", chunks.size >= 2)
-        assertTrue("Opening chunk too long (${chunks.first().length} chars)", chunks.first().length <= 80)
+        assertTrue("Opening chunk too long (${chunks.first().length} chars)", chunks.first().length <= 56)
 
         // Magpie edge silence trimmer removes dead air tightly
         val sampleRate = 16000
@@ -1759,5 +1760,30 @@ class JarvisEngineUnitTest {
         } finally {
             ContextualWakeDetector.resetDefaultNicknames()
         }
+    }
+
+    @Test
+    fun `kinship emoji matching, compound stt typos, pin actions, and translation routing work cleanly`() {
+        val mummyScore = ScreenNodeMatcher.scoreContactMatch("Mummy 💕", "mom")
+        val mumScore = ScreenNodeMatcher.scoreContactMatch("Mum 👑", "mom")
+        val janeScore = ScreenNodeMatcher.scoreContactMatch("Jane 🌸", "Jane")
+        val unrelatedScore = ScreenNodeMatcher.scoreContactMatch("Work Group", "mom")
+        assertTrue("Expected Mummy 💕 to match 'mom'", mummyScore < Int.MAX_VALUE)
+        assertTrue("Expected Mum 👑 to match 'mom'", mumScore < Int.MAX_VALUE)
+        assertTrue("Expected Jane 🌸 to match 'Jane'", janeScore < Int.MAX_VALUE)
+        assertEquals(Int.MAX_VALUE, unrelatedScore)
+
+        val typoCompound = JarvisSystemAssistant.parseCommands("open whatsapp ant text mom hey")
+        assertTrue(typoCompound.any { it.kind == SystemIntentKind.TEXT_CONTACT || it.kind == SystemIntentKind.FIND_PERSON })
+
+        val pinCommands = JarvisSystemAssistant.parseCommands("enter pin 4829")
+        assertEquals(1, pinCommands.size)
+        assertEquals(SystemIntentKind.ENTER_PIN, pinCommands.first().kind)
+        assertEquals("4829", pinCommands.first().primaryArg)
+
+        assertTrue(JarvisCommandCoordinator.isOnlineOrKnowledgeQuery("translate good morning to Swahili"))
+        assertFalse(JarvisCommandCoordinator.looksLikeDeviceTaskRequest("translate good morning to Swahili"))
+        assertTrue(JarvisCommandCoordinator.isOnlineOrKnowledgeQuery("did you understand what I just said"))
+        assertFalse(JarvisCommandCoordinator.looksLikeDeviceTaskRequest("did you understand what I just said"))
     }
 }

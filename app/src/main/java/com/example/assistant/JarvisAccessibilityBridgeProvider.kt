@@ -78,9 +78,13 @@ internal object JarvisA11yBridgeContract {
     const val METHOD_WAKE_SCREEN = "wake_screen"
     const val METHOD_POWER_ACTION = "power_action"
     const val METHOD_PATTERN_UNLOCK = "pattern_unlock"
+    const val METHOD_PIN_UNLOCK = "pin_unlock"
+    const val METHOD_ENTER_PIN = "enter_pin"
     const val METHOD_LAUNCH_INTENT = "launch_intent"
 
     const val KEY_OK = "ok"
+    const val KEY_PIN = "pin"
+    const val KEY_SUBMIT = "submit"
     const val KEY_MSG = "msg"
     const val KEY_RECT = "rect"
     const val KEY_VALUE = "value"
@@ -776,6 +780,27 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                     disconnectedResult()
                 } else {
                     runSuspendBridgeAction(method, appCtx) { svc.performPatternUnlock(dots) }
+                }
+                with(JarvisA11yBridgeContract) { res.toBundle() }
+            }
+
+            JarvisA11yBridgeContract.METHOD_PIN_UNLOCK -> {
+                val pin = params.getString(JarvisA11yBridgeContract.KEY_PIN).orEmpty()
+                val res = if (svc == null) {
+                    disconnectedResult()
+                } else {
+                    runSuspendBridgeAction(method, appCtx) { svc.performPinUnlock(pin) }
+                }
+                with(JarvisA11yBridgeContract) { res.toBundle() }
+            }
+
+            JarvisA11yBridgeContract.METHOD_ENTER_PIN -> {
+                val pin = params.getString(JarvisA11yBridgeContract.KEY_PIN).orEmpty()
+                val submit = params.getBoolean(JarvisA11yBridgeContract.KEY_SUBMIT, true)
+                val res = if (svc == null) {
+                    disconnectedResult()
+                } else {
+                    runSuspendBridgeAction(method, appCtx) { svc.enterPinOrKeypad(pin, submit) }
                 }
                 with(JarvisA11yBridgeContract) { res.toBundle() }
             }

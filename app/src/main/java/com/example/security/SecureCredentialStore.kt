@@ -327,9 +327,24 @@ class SecureCredentialStore(context: Context) {
 
     fun hasDeviceUnlockPattern(): Boolean = getDeviceUnlockPattern().size >= 4
 
+    fun saveDeviceUnlockPin(pin: String) {
+        val digits = pin.filter { it.isDigit() }
+        if (digits.length < 4) {
+            remove(KEY_DEVICE_UNLOCK_PIN)
+        } else {
+            putEncrypted(KEY_DEVICE_UNLOCK_PIN, digits)
+        }
+    }
+
+    fun getDeviceUnlockPin(): String =
+        getDecrypted(KEY_DEVICE_UNLOCK_PIN).orEmpty().filter { it.isDigit() }
+
+    fun hasDeviceUnlockPin(): Boolean = getDeviceUnlockPin().length >= 4
+
     fun clearDeviceUnlockCredentials() {
         remove(KEY_DEVICE_SAFE_WORD)
         remove(KEY_DEVICE_UNLOCK_PATTERN)
+        remove(KEY_DEVICE_UNLOCK_PIN)
     }
 
     fun saveNvidiaNimApiOverride(apiKey: String): Boolean {
@@ -431,5 +446,6 @@ class SecureCredentialStore(context: Context) {
         const val KEY_OWNER_VOICE_PROFILE_JSON = "owner_voice_profile_json"
         const val KEY_DEVICE_SAFE_WORD = "device_safe_word"
         const val KEY_DEVICE_UNLOCK_PATTERN = "device_unlock_pattern"
+        const val KEY_DEVICE_UNLOCK_PIN = "device_unlock_pin"
     }
 }

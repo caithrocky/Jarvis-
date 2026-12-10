@@ -102,7 +102,8 @@ enum class SystemIntentKind {
     MUSIC_RECOMMEND,
     MUSIC_CHANGE_SOURCE,
     SHARE_TO_APP,
-    PRIVATE_API
+    PRIVATE_API,
+    ENTER_PIN
 }
 
 data class ParsedSystemCommand(
@@ -373,7 +374,7 @@ object JarvisSystemAssistant {
         if (trimmed.isBlank()) return emptyList()
 
         val separatorRegex = Regex(
-            "(?:\\s*,\\s*then\\s+|\\s+and\\s+then\\s+|\\s+then\\s+|\\s*;\\s*|\\s*,\\s+and\\s+|\\s+and\\s+|\\s*&\\s*|\\s*,\\s+(?=(?:please\\s+|then\\s+)?(?:open|launch|start|check|view|show|inspect|search|look|go|tap|tapp|tab|click|press|type|write|paste|copy|screenshot|screen\\s+shot|capture|take\\s+(?:a\\s+)?screenshot|snap|share|send|post|scroll|read|guide|fill|sign|close|back|home|ask|call|verify)\\b))",
+            "(?:\\s*,\\s*then\\s+|\\s+and\\s+then\\s+|\\s+then\\s+|\\s*;\\s*|\\s*,\\s+and\\s+|\\s+and\\s+|\\s+(?:ant|end)\\s+(?=(?:please\\s+|then\\s+)?(?:open|launch|start|check|view|show|inspect|search|look|go|tap|tapp|tab|click|press|type|write|enter|input|paste|copy|screenshot|screen\\s+shot|capture|take|snap|share|send|post|scroll|read|guide|fill|sign|close|back|home|ask|call|verify|text|message|dm|reply|unlock|set)\\b)|\\s*&\\s*|\\s*,\\s+(?=(?:please\\s+|then\\s+)?(?:open|launch|start|check|view|show|inspect|search|look|go|tap|tapp|tab|click|press|type|write|enter|input|paste|copy|screenshot|screen\\s+shot|capture|take\\s+(?:a\\s+)?screenshot|snap|share|send|post|scroll|read|guide|fill|sign|close|back|home|ask|call|verify|text|message|dm|reply|unlock|set)\\b))",
             RegexOption.IGNORE_CASE
         )
         val rawSegments = trimmed.split(separatorRegex).map { it.trim() }.filter { it.isNotBlank() }
@@ -992,6 +993,9 @@ object JarvisSystemAssistant {
             }
         }
 
+        // 4a. Numeric PIN / Passcode / OTP entry on keypads or input boxes
+        parseEnterPinCommand(trimmed)?.let { return it }
+
         // 4. Type / Write text inside active app
         val writeMatch = Regex(
             "^(?:please\\s+)?(?:type|write|enter|input)\\s+[\"']?(.+?)[\"']?(?:\\s+(?:in|into|inside)\\s+(?:the\\s+)?(.+?)(?:\\s+(?:box|field|app))?)?$",
@@ -1394,7 +1398,7 @@ object JarvisSystemAssistant {
         // 14. Open / Launch installed app OR navigate internal ZYRAX tab
         val openMatch = Regex("^(?:please\\s+|hey\\s+(?:zyrax|zyrex|zirax)[,\\s]+)?(?:open|launch|start|run)\\s+(?:the\\s+)?(.+?)(?:\\s+app)?$", RegexOption.IGNORE_CASE).find(trimmed)
         val hasTrailingActionClause = Regex(
-            "\\s+(?:and|then)\\s+(?:text|message|dm|reply|search|find|look|sign|log|fill|scroll|like|repost|share|tap|tapp|tab|top|touch|choose|pick|click|type|write|paste|copy|clear|erase|cut|double\\s+tap|long\\s+press)\\b",
+            "\\s+(?:and|ant|end|then)\\s+(?:text|message|dm|reply|search|find|look|sign|log|fill|scroll|like|repost|share|tap|tapp|tab|top|touch|choose|pick|click|type|write|enter|input|paste|copy|clear|erase|cut|double\\s+tap|long\\s+press|unlock)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(lower)
         if (openMatch != null && !hasTrailingActionClause) {
@@ -2468,6 +2472,13 @@ object JarvisSystemAssistant {
                     commands.add(ParsedSystemCommand(SystemIntentKind.DEVICE_POWER, mode))
                 }
                 "UNLOCK_DEVICE" -> commands.add(ParsedSystemCommand(SystemIntentKind.UNLOCK_DEVICE))
+                "ENTER_PIN", "PIN" -> parts.firstOrNull()
+                    ?.filter { it.isDigit() }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { digits ->
+                        val submit = parts.getOrNull(1)?.lowercase(Locale.US) !in setOf("false", "no", "0")
+                        commands.add(ParsedSystemCommand(SystemIntentKind.ENTER_PIN, digits, submit.toString()))
+                    }
                 "SCHEDULE_TASK" -> {
                     val whenSpec = parts.getOrNull(0).orEmpty()
                     val repeatArg = parts.getOrNull(1).orEmpty()
@@ -2776,12 +2787,12 @@ object JarvisSystemAssistant {
                     putExtra(AlarmClock.EXTRA_HOUR, h)
                     putExtra(AlarmClock.EXTRA_MINUTES, m)
                     putExtra(AlarmClock.EXTRA_MESSAGE, command.primaryArg.ifBlank { "ZYRAX Alarm" })
-                    putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                 }
                 launchIntent(
                     context = context,
                     intent = intent,
-                    successReply = "Setting an alarm for ${"%02d:%02d".format(h, m)}, Sir.",
+                    successReply = "Alarm set for ${"%02d:%02d".format(h, m)}, Sir.",
                     failureReply = "No Clock alarm handler is available on this device, Sir.",
                     actionLabel = "System Alarm"
                 )
@@ -2791,12 +2802,12 @@ object JarvisSystemAssistant {
                 val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
                     putExtra(AlarmClock.EXTRA_LENGTH, secs)
                     putExtra(AlarmClock.EXTRA_MESSAGE, command.primaryArg.ifBlank { "ZYRAX Timer" })
-                    putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                 }
                 launchIntent(
                     context = context,
                     intent = intent,
-                    successReply = "Setting a timer for $secs seconds, Sir.",
+                    successReply = "Timer started for $secs seconds, Sir.",
                     failureReply = "No Clock timer handler is available on this device, Sir.",
                     actionLabel = "System Timer"
                 )
@@ -2859,7 +2870,7 @@ object JarvisSystemAssistant {
             SystemIntentKind.MEDIA_PLAY_SEARCH -> MediaAndCameraController.playMediaSearch(context, command.primaryArg, command.secondaryArg)
             SystemIntentKind.OPEN_SETTINGS -> openSystemSettings(context, command.primaryArg)
             SystemIntentKind.TYPE_TEXT -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Screen Helper isn't turned on yet, Sir. Enable Screen Helper on Home or Settings so I can write directly inside other apps.",
@@ -2875,7 +2886,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.TAP_TEXT -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can tap buttons and tabs for you.",
@@ -2895,7 +2906,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.PRESS_KEY -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can press keyboard keys for you.",
@@ -2907,7 +2918,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.SCROLL_SCREEN -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Enable Screen Helper on Home or Settings first, Sir, so I can scroll your screen.",
@@ -2921,7 +2932,7 @@ object JarvisSystemAssistant {
             }
             SystemIntentKind.CLICK_NODE_INDEX -> {
                 val idx = command.primaryArg.toIntOrNull() ?: -1
-                if (!JarvisAccessibilityClient.isConnectedFast(context) || idx <= 0) {
+                if (!JarvisAccessibilityClient.ensureConnected(context) || idx <= 0) {
                     SystemExecutionResult(true, "Turn on Screen Helper first to click element #$idx, Sir.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.clickIndexedNode(context, idx)
@@ -2929,7 +2940,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.SEARCH_IN_APP -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper first so I can search inside this app, Sir.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.findAndTapSearchAndType(context, command.primaryArg)
@@ -2937,7 +2948,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.SOCIAL_ACTION -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper on Home or Settings first, Sir, so I can control social apps for you.",
@@ -2949,7 +2960,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.GLOBAL_NAV -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Enable Screen Helper on Home or Settings first, Sir, so I can navigate system screens like Back, Home, and Notifications.",
@@ -3029,7 +3040,7 @@ object JarvisSystemAssistant {
                 )
             }
             SystemIntentKind.MULTI_TOUCH -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can perform multi-touch gestures.",
@@ -3053,7 +3064,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.FREE_ROAM_SCROLL -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(
                         handled = true,
                         replyText = "Turn on Screen Helper in Home or Settings first, Sir, so I can free-roam scroll.",
@@ -3083,7 +3094,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.PASTE_TEXT -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can paste from your clipboard.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.pasteClipboardText(
@@ -3095,7 +3106,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.COPY_TEXT -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can copy text from screen.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.copyTextFromScreen(context, command.primaryArg)
@@ -3103,7 +3114,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.EDIT_TEXT_ACTION -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can edit text boxes.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.performTextEditing(context, command.primaryArg, command.secondaryArg)
@@ -3111,7 +3122,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.LONG_PRESS_TEXT -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can long-press items.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.longPressNodeByTextSmart(context, command.primaryArg, allowAutoScroll = true)
@@ -3119,7 +3130,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.DOUBLE_TAP_TEXT -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can double-tap items.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.doubleTapNodeByText(context, command.primaryArg)
@@ -3127,7 +3138,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.SCROLL_TO_TEXT -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can scroll to items on screen.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.scrollAndFindText(context, command.primaryArg)
@@ -3135,7 +3146,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.SCROLL_REGION -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can scroll specific panels and pickers.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.scrollRegionOrContainer(context, command.primaryArg, command.secondaryArg)
@@ -3143,7 +3154,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.TRIPLE_TAP_TEXT -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can triple-tap items.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.tripleTapNodeOrRegion(context, command.primaryArg)
@@ -3151,7 +3162,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.DRAG_DROP -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can drag and drop items.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.performDragDrop(context, command.primaryArg, command.secondaryArg)
@@ -3159,7 +3170,7 @@ object JarvisSystemAssistant {
                 }
             }
             SystemIntentKind.SLIDER_SCRUB -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can adjust sliders.", "Screen Helper Needed")
                 } else {
                     val outcome = JarvisAccessibilityClient.performSliderScrub(context, command.primaryArg, command.secondaryArg)
@@ -3168,7 +3179,7 @@ object JarvisSystemAssistant {
             }
             SystemIntentKind.PERFORM_GESTURE -> executeExtendedGesture(context, command.primaryArg, command.secondaryArg)
             SystemIntentKind.QUICK_SETTINGS_TILE -> {
-                if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
                     SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can toggle Quick Settings tiles.", "Screen Helper Needed")
                 } else {
                     val desiredOn = when (command.secondaryArg.lowercase(Locale.US)) {
@@ -3182,7 +3193,24 @@ object JarvisSystemAssistant {
                     SystemExecutionResult(true, outcome.message, "Quick Settings", outcome.success)
                 }
             }
+            SystemIntentKind.ENTER_PIN -> {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
+                    SystemExecutionResult(true, screenHelperStatusMessage(context, "enter that PIN or passcode"), "Screen Helper Needed")
+                } else {
+                    val submit = command.secondaryArg.lowercase(Locale.US) !in setOf("false", "no", "0")
+                    val outcome = JarvisAccessibilityClient.enterPinOrKeypad(context, command.primaryArg, submit)
+                    SystemExecutionResult(true, outcome.message, "PIN Entry", outcome.success)
+                }
+            }
             else -> SystemExecutionResult(handled = false, replyText = "", actionLabel = "")
+        }
+    }
+
+    private fun screenHelperStatusMessage(context: Context, actionDesc: String): String {
+        return if (AccessibilityDiagnostics.isServiceEnabledInSettings(context)) {
+            "Screen Helper is enabled in Android Settings, Sir, but Android paused the background bridge right now — toggle Use ZYRAX off and back on or run Health Check so I can $actionDesc."
+        } else {
+            "Turn on ZYRAX Screen Helper on Home or Settings first, Sir, so I can $actionDesc."
         }
     }
 
@@ -3191,7 +3219,7 @@ object JarvisSystemAssistant {
         mode: String,
         arg: String
     ): SystemExecutionResult {
-        if (!JarvisAccessibilityClient.isConnectedFast(context)) {
+        if (!JarvisAccessibilityClient.ensureConnected(context)) {
             return SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can execute that gesture.", "Screen Helper Needed")
         }
         val parts = arg.split("|", limit = 2)
@@ -3221,7 +3249,7 @@ object JarvisSystemAssistant {
     ): SystemExecutionResult {
         val store = SecureCredentialStore(context)
         val profile = store.getSignupProfile()
-        val helperConnected = JarvisAccessibilityClient.isConnectedFast(context)
+        val helperConnected = JarvisAccessibilityClient.ensureConnected(context)
         val activeScreenHint = if (helperConnected) JarvisAccessibilityClient.readScreenSummary(context).orEmpty() else ""
         val hasRealFormOnScreen = if (helperConnected) JarvisAccessibilityClient.hasFormFieldsOnScreen(context) else false
         val savedList = store.getSavedCredentials()
@@ -3360,6 +3388,37 @@ object JarvisSystemAssistant {
             successReply = "I couldn't pinpoint \"$clean\", so I opened the Apps Settings list for you, Sir.",
             failureReply = "Unable to open Android Apps Settings, Sir.",
             actionLabel = "Apps Settings"
+        )
+    }
+
+    internal fun parseEnterPinCommand(trimmed: String): ParsedSystemCommand? {
+        val pinMatch = Regex(
+            "^(?:please\\s+)?(?:(?:enter|input|type|put\\s+in|use|unlock\\s+with)\\s+(?:my\\s+|the\\s+)?(?:pin(?:\\s+code)?|passcode|otp|verification\\s+code|code)|pin(?:\\s+is)?)\\s+[:#-]?\\s*([0-9][0-9\\s-]{1,14})$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed) ?: return null
+        val digits = pinMatch.groupValues[1].filter { it.isDigit() }
+        if (digits.length < 2) return null
+        return ParsedSystemCommand(SystemIntentKind.ENTER_PIN, digits, "true")
+    }
+
+    fun canResolveInstalledApp(context: Context, rawQuery: String): Boolean {
+        val cleanQuery = rawQuery.trim()
+        val queryLower = cleanQuery.lowercase(Locale.US)
+        if (cleanQuery.isBlank()) return false
+        if (queryLower == "settings" || queryLower == "system settings") return true
+        val installedApps = listInstalledLauncherApps(context)
+        if (installedApps.any { it.appName.equals(cleanQuery, ignoreCase = true) }) return true
+        if (knownAppAliases.containsKey(queryLower)) return true
+        if (installedApps.any {
+                it.appName.lowercase(Locale.US).startsWith(queryLower) ||
+                    (queryLower.length >= 4 && it.appName.lowercase(Locale.US).contains(queryLower))
+            }
+        ) return true
+        if (websiteDirectory.containsKey(queryLower)) return true
+        return queryLower in setOf(
+            "chrome", "google chrome", "browser", "internet", "calculator", "calendar",
+            "contacts", "email", "mail", "gmail", "gallery", "photos", "maps",
+            "navigation", "messages", "sms", "text", "music", "audio"
         )
     }
 
@@ -3594,7 +3653,7 @@ object JarvisSystemAssistant {
                 val showTry = launchIntent(
                     context = context,
                     intent = showAlarms,
-                    successReply = "Opening your Clock alarms, Sir — tell me what time to set or tap + to add one.",
+                    successReply = "Opening your Clock alarms, Sir — tell me the time and I'll set the alarm for you automatically.",
                     failureReply = "",
                     actionLabel = "Clock Alarms"
                 )

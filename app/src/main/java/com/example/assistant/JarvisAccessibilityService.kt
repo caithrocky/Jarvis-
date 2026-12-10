@@ -87,6 +87,14 @@ internal object ScreenNodeMatcher {
         "^(?:\\d{1,2}:\\d{2}(?:\\s?[ap]m)?|\\d+\\+?|✓+|read|unread|yesterday|today|typing\\.{0,3}|no dp)$",
         RegexOption.IGNORE_CASE
     )
+    private val kinshipGroups = listOf(
+        listOf("mom", "mummy", "mum", "mommy", "mama", "mother", "ma"),
+        listOf("dad", "daddy", "papa", "father", "pops"),
+        listOf("bro", "brother"),
+        listOf("sis", "sister"),
+        listOf("grandma", "granny", "nana", "grandmother"),
+        listOf("grandpa", "gramps", "grandfather")
+    )
 
     fun normalizeForMatch(raw: String): String {
         if (raw.isBlank()) return ""
@@ -103,6 +111,55 @@ internal object ScreenNodeMatcher {
         val trimmed = raw.trim()
         if (trimmed.isBlank()) return true
         return pureNoiseRegex.matches(trimmed)
+    }
+
+    /**
+     * Expands kinship/short contact nicknames (e.g. "mom" -> "mummy", "mum", "mommy", "mama", "mother")
+     * while preserving exact query ordering first.
+     */
+    fun expandContactAliases(rawQuery: String): List<String> {
+        val norm = normalizeForMatch(rawQuery)
+        if (norm.isBlank()) return emptyList()
+        val aliases = linkedSetOf(rawQuery.trim(), norm)
+        val strippedMy = norm.removePrefix("my ").trim()
+        if (strippedMy.isNotBlank() && strippedMy != norm) {
+            aliases.add(strippedMy)
+        }
+        val tokens = strippedMy.split(' ').filter { it.isNotBlank() }
+        for (token in tokens) {
+            for (group in kinshipGroups) {
+                if (token in group) {
+                    for (syn in group) {
+                        aliases.add(syn)
+                        if (tokens.size > 1) {
+                            aliases.add(tokens.joinToString(" ") { if (it == token) syn else it })
+                        }
+                    }
+                }
+            }
+        }
+        return aliases.filter { it.length >= 2 }
+    }
+
+    fun scoreContactMatch(
+        candidateLabel: String,
+        rawQuery: String,
+        extraAliases: List<String> = emptyList()
+    ): Int {
+        var best = scoreTextMatch(candidateLabel, rawQuery)
+        if (best <= 2) return best
+        val aliasCandidates = (expandContactAliases(rawQuery) + extraAliases)
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+            .distinctBy { normalizeForMatch(it) }
+        for ((idx, alias) in aliasCandidates.withIndex()) {
+            val s = scoreTextMatch(candidateLabel, alias)
+            if (s != Int.MAX_VALUE) {
+                val penalty = if (idx == 0) 0 else 1
+                best = minOf(best, s + penalty)
+            }
+        }
+        return best
     }
 
     fun expandQueryVariants(rawQuery: String): List<String> {
@@ -1073,7 +1130,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             val activeSearchEdit = editables.firstOrNull {
                 val s = nodeSignature(it)
                 (s.contains("search") || s.contains("filter") || s.contains("find") || s.contains("to")) &&
-                    !s.contains("meta ai")
+                    (!s.contains("meta ai") || s.contains("search"))
             }
             if (activeSearchEdit != null) {
                 val rect = safeBounds(activeSearchEdit)
@@ -1107,9 +1164,9 @@ class JarvisAccessibilityService : AccessibilityService() {
             if (compoundBar != null) {
                 val fullRect = findClickableAncestorBounds(compoundBar) ?: safeBounds(compoundBar)
                 val searchTapRect = Rect(
-                    (fullRect.left + fullRect.width() * 0.52f).toInt(),
+                    (fullRect.left + fullRect.width() * 0.35f).toInt(),
                     fullRect.top,
-                    fullRect.right,
+                    (fullRect.left + fullRect.width() * 0.65f).toInt(),
                     fullRect.bottom
                 )
                 tapBoundsCenter(searchTapRect, "Search")
@@ -1149,7 +1206,8 @@ class JarvisAccessibilityService : AccessibilityService() {
             val dm = resources.displayMetrics
             val topHeaderCutoff = (dm.heightPixels * 0.14f).toInt()
             val ignoredLabels = setOf(
-                "search", "new chat", "chats", "contacts", "updates", "communities", "calls",
+                "search", "new chat", "chats", "contacts", "updates", "status", "calls",
+                "communities", "archived", "favorites", "unread", "groups",
                 "ask meta ai", "ask meta ai or search"
             )
 
@@ -1171,7 +1229,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                         return@traverseNodes
                     }
 
-                    val matchScore = ScreenNodeMatcher.scoreTextMatch(candidateLabel, contactQuery)
+                    val matchScore = ScreenNodeMatcher.scoreContactMatch(candidateLabel, contactQuery)
                     if (matchScore == Int.MAX_VALUE) return@traverseNodes
 
                     val rect = safeBounds(node)
@@ -4286,6 +4344,206 @@ class JarvisAccessibilityService : AccessibilityService() {
         } catch (t: Throwable) {
             AccessibilityDiagnostics.recordNonFatalError("performPatternUnlock", t, applicationContext ?: this)
             ScreenActionResult(false, "Unable to complete pattern unlock safely on this lock screen, Sir.")
+        }
+    }
+
+    /**
+     * Enters a numeric PIN / passcode / OTP across either:
+     * 1) Multi-box digit slots (one EditText per digit),
+     * 2) A single password/number/PIN EditText (optionally tapping OK/Done/Submit), OR
+     * 3) An on-screen 0-9 numeric PIN keypad (lock screen, app lock, banking/wallet dialogs).
+     */
+    suspend fun enterPinOrKeypad(pinDigits: String, submit: Boolean = true): ScreenActionResult {
+        return try {
+            val cleanPin = pinDigits.filter { it.isDigit() }
+            if (cleanPin.isEmpty()) {
+                return ScreenActionResult(false, "Tell me the numbers for your PIN or passcode, Sir.")
+            }
+
+            val roots = allInteractiveRoots(includeInputMethod = false, includeSystem = true)
+            if (roots.isEmpty()) {
+                return ScreenActionResult(false, "I cannot see a PIN box or keypad right now, Sir.")
+            }
+
+            val editables = mutableListOf<AccessibilityNodeInfo>()
+            val keypadButtons = mutableMapOf<Char, AccessibilityNodeInfo>()
+            var submitButton: AccessibilityNodeInfo? = null
+
+            for (root in roots) {
+                traverseNodes(root) { node ->
+                    if (!safeIsVisible(node)) return@traverseNodes
+                    if (safeIsEditable(node) && !isBrowserAddressBar(node)) {
+                        editables.add(node)
+                        return@traverseNodes
+                    }
+
+                    val rawText = safeText(node).trim()
+                    val desc = safeContentDesc(node).trim()
+                    val resId = runCatching { node.viewIdResourceName?.lowercase(Locale.US) }.getOrNull().orEmpty()
+                    val combinedLower = "$rawText $desc $resId".lowercase(Locale.US)
+
+                    val digitMatch = extractSingleKeypadDigit(rawText, desc, resId)
+                    if (digitMatch != null && (safeIsClickable(node) || findClickableAncestorBounds(node, 4) != null)) {
+                        keypadButtons.putIfAbsent(digitMatch, node)
+                        return@traverseNodes
+                    }
+
+                    if (submitButton == null && (safeIsClickable(node) || findClickableAncestorBounds(node, 4) != null)) {
+                        val isSubmitBtn = rawText in setOf("✓", "✔", "→", "OK", "Ok", "ok") ||
+                            resId.endsWith("key_enter") || resId.endsWith("enter") || resId.endsWith("ok") ||
+                            resId.contains("confirm") || resId.contains("done") ||
+                            Regex("\\b(ok|done|enter|confirm|verify|submit|unlock|next|continue)\\b").containsMatchIn(combinedLower)
+                        if (isSubmitBtn && digitMatch == null) {
+                            submitButton = node
+                        }
+                    }
+                }
+            }
+
+            // Case A: Numeric 0-9 keypad visible (prefer keypad when digits >= 4 are present on screen or multi-digit boxes absent)
+            if (keypadButtons.size >= 4 && cleanPin.all { it in keypadButtons }) {
+                for (ch in cleanPin) {
+                    val keyNode = keypadButtons[ch]!!
+                    val keyRect = findClickableAncestorBounds(keyNode, 4) ?: safeBounds(keyNode)
+                    tapBoundsCenter(keyRect, ch.toString())
+                    delay(120L)
+                }
+                if (submit && submitButton != null) {
+                    delay(140L)
+                    val sRect = findClickableAncestorBounds(submitButton!!, 4) ?: safeBounds(submitButton!!)
+                    tapBoundsCenter(sRect, "Enter")
+                }
+                return ScreenActionResult(true, "Entered the ${cleanPin.length}-digit PIN on the keypad, Sir.")
+            }
+
+            // Case B: Multi-cell OTP / PIN boxes (e.g. 4-6 single-digit EditTexts)
+            if (cleanPin.length in 3..8 && editables.size >= cleanPin.length) {
+                val orderedBoxes = editables.sortedWith(compareBy<AccessibilityNodeInfo> { safeBounds(it).top / 40 }.thenBy { safeBounds(it).left })
+                var filled = 0
+                for (i in cleanPin.indices) {
+                    if (writeTextIntoNode(orderedBoxes[i], cleanPin[i].toString())) {
+                        filled++
+                        delay(70L)
+                    }
+                }
+                if (filled == cleanPin.length) {
+                    if (submit && submitButton != null) {
+                        delay(150L)
+                        val sRect = findClickableAncestorBounds(submitButton!!, 4) ?: safeBounds(submitButton!!)
+                        tapBoundsCenter(sRect, "Confirm")
+                    }
+                    return ScreenActionResult(true, "Entered your ${cleanPin.length}-digit code across the PIN boxes, Sir.")
+                }
+            }
+
+            // Case C: Single PIN / password / number EditText
+            val targetField = editables.firstOrNull {
+                safeIsPassword(it) || nodeSignature(it).let { sig ->
+                    sig.contains("pin") || sig.contains("passcode") || sig.contains("otp") || sig.contains("code") || sig.contains("password")
+                }
+            } ?: editables.firstOrNull { runCatching { it.isFocused }.getOrDefault(false) } ?: editables.firstOrNull()
+
+            if (targetField != null) {
+                val rect = safeBounds(targetField)
+                val wrote = writeTextIntoNode(targetField, cleanPin)
+                if (wrote) {
+                    if (submit) {
+                        delay(150L)
+                        if (submitButton != null) {
+                            val sRect = findClickableAncestorBounds(submitButton!!, 4) ?: safeBounds(submitButton!!)
+                            tapBoundsCenter(sRect, "Submit")
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            if (!safePerformAction(targetField, AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                                pressKeyboardKey("enter")
+                            }
+                        } else {
+                            pressKeyboardKey("enter")
+                        }
+                    }
+                    return ScreenActionResult(true, "Entered your ${cleanPin.length}-digit PIN, Sir.", rect)
+                }
+            }
+
+            ScreenActionResult(
+                false,
+                "I looked for a PIN input box or 0–9 keypad on screen, Sir, but couldn't find an accessible PIN entry control here."
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AccessibilityDiagnostics.recordNonFatalError("enterPinOrKeypad", t, applicationContext ?: this)
+            ScreenActionResult(false, "I ran into a problem entering that PIN on screen, Sir.")
+        }
+    }
+
+    private fun extractSingleKeypadDigit(rawText: String, desc: String, resId: String): Char? {
+        val textFirstLine = rawText.lines().firstOrNull()?.trim().orEmpty()
+        if (textFirstLine.length == 1 && textFirstLine[0].isDigit()) {
+            return textFirstLine[0]
+        }
+        val descClean = desc.lowercase(Locale.US).trim()
+        if (descClean.length == 1 && descClean[0].isDigit()) {
+            return descClean[0]
+        }
+        Regex("^(?:key|digit|number|num|pin)?\\s*([0-9])(?:\\s|$)").find(descClean)?.let { m ->
+            return m.groupValues[1].firstOrNull()
+        }
+        Regex("(?:key|digit|num|pin|btn)_?([0-9])$").find(resId)?.let { m ->
+            return m.groupValues[1].firstOrNull()
+        }
+        return null
+    }
+
+    suspend fun performPinUnlock(pinDigits: String): ScreenActionResult {
+        return try {
+            val cleanPin = pinDigits.filter { it.isDigit() }
+            if (cleanPin.length < 4) {
+                return ScreenActionResult(false, "Saved unlock PIN needs at least 4 digits, Sir.")
+            }
+            wakeScreenBriefly(16_000L)
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                ?: return ScreenActionResult(false, "Cannot access system lock state on this device, Sir.")
+            if (!km.isKeyguardLocked) {
+                return ScreenActionResult(true, "Your device is already unlocked, Sir.")
+            }
+
+            // Swipe up once to reveal the keyguard PIN keypad if on ambient/cover clock
+            val initialAttempt = enterPinOrKeypad(cleanPin, submit = true)
+            if (!initialAttempt.success) {
+                val dm = resources.displayMetrics
+                val cx = dm.widthPixels * 0.50f
+                val swipePath = Path().apply {
+                    moveTo(cx, dm.heightPixels * 0.84f)
+                    lineTo(cx, dm.heightPixels * 0.24f)
+                }
+                dispatchGestureSuspend(
+                    GestureDescription.StrokeDescription(swipePath, 0L, 260L),
+                    "keyguard_pin_swipe_up"
+                )
+                delay(700L)
+                if (!km.isKeyguardLocked) {
+                    return ScreenActionResult(true, "Device unlocked, Sir.")
+                }
+                val retryAttempt = enterPinOrKeypad(cleanPin, submit = true)
+                if (!retryAttempt.success) {
+                    return retryAttempt
+                }
+            }
+
+            delay(750L)
+            if (!km.isKeyguardLocked) {
+                ScreenActionResult(true, "Device unlocked with your PIN, Sir. Welcome back.")
+            } else {
+                ScreenActionResult(
+                    false,
+                    "I entered your PIN on the lock keypad, Sir, but Android still reports the screen locked (verify your saved PIN in Settings or confirm OEM lockscreen accessibility access)."
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AccessibilityDiagnostics.recordNonFatalError("performPinUnlock", t, applicationContext ?: this)
+            ScreenActionResult(false, "Unable to complete PIN unlock safely on this lock screen, Sir.")
         }
     }
 

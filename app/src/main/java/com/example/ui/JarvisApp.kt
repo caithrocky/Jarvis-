@@ -449,6 +449,7 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onToggleKeepScreenAwake = viewModel::setKeepScreenAwakeWhileActive,
                                             onToggleDeviceUnlockEnabled = viewModel::setDeviceUnlockEnabled,
                                             onSaveSafeWord = viewModel::saveDeviceUnlockSafeWord,
+                                            onSaveUnlockPin = viewModel::saveDeviceUnlockPin,
                                             onSaveUnlockPattern = viewModel::saveDeviceUnlockPattern,
                                             onClearUnlockCredentials = viewModel::clearDeviceUnlockCredentials,
                                             onSaveNvidiaNimKey = viewModel::saveNvidiaNimKey,

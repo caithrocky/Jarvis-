@@ -20,6 +20,9 @@
     <!-- System Assistant Alarms & Timers -->
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
+    <!-- Optional Contact Display-Name / Nickname Resolution -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+
     <!-- Translucent Floating Orb Overlay & Always-On Sleep/Wake -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />

@@ -326,13 +326,33 @@ data class AiModelOption(
         val catalog = listOf(
             AiModelOption(
                 id = "nvidia/nemotron-3-ultra-550b-a55b",
-                displayName = "Nemotron 3 Ultra 550B (Default)",
-                roleDescription = "Smartest NVIDIA NIM flagship (550B MoE) — deepest intent, reasoning & agent control"
+                displayName = "Nemotron 3 Ultra 550B (Default Flagship)",
+                roleDescription = "Smartest NVIDIA NIM flagship (550B MoE) — deepest intent, reasoning, multilingual & agent control"
             ),
             AiModelOption(
                 id = "deepseek-ai/deepseek-v3.2",
-                displayName = "DeepSeek V3.2",
-                roleDescription = "Frontier reasoning, complex nuance & multi-step tool intelligence"
+                displayName = "DeepSeek V3.2 (671B Flagship)",
+                roleDescription = "Frontier reasoning, translation, complex nuance & multi-step tool intelligence"
+            ),
+            AiModelOption(
+                id = "qwen/qwen3-235b-a22b",
+                displayName = "Qwen3 235B A22B",
+                roleDescription = "Frontier 235B MoE — elite multilingual translation, coding & deep problem solving"
+            ),
+            AiModelOption(
+                id = "deepseek-ai/deepseek-r1-0528",
+                displayName = "DeepSeek R1 0528",
+                roleDescription = "Deep chain-of-thought reasoning flagship for hard technical & analytical tasks"
+            ),
+            AiModelOption(
+                id = "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+                displayName = "Nemotron Ultra 253B v1",
+                roleDescription = "NVIDIA 253B scientific, coding & high-precision instruction flagship"
+            ),
+            AiModelOption(
+                id = "moonshotai/kimi-k2-instruct",
+                displayName = "Kimi K2 Instruct",
+                roleDescription = "Frontier agentic & multi-step tool orchestration model"
             ),
             AiModelOption(
                 id = "nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -363,6 +383,11 @@ data class AiModelOption(
             return when {
                 trimmed.isEmpty() -> DEFAULT_MODEL_ID
                 trimmed == "nemotron-3-ultra-550b-a55b" -> DEFAULT_MODEL_ID
+                trimmed == "deepseek-v3.2" -> "deepseek-ai/deepseek-v3.2"
+                trimmed == "qwen3-235b-a22b" -> "qwen/qwen3-235b-a22b"
+                trimmed == "deepseek-r1-0528" -> "deepseek-ai/deepseek-r1-0528"
+                trimmed == "nemotron-ultra-253b" -> "nvidia/llama-3.1-nemotron-ultra-253b-v1"
+                trimmed == "kimi-k2-instruct" -> "moonshotai/kimi-k2-instruct"
                 trimmed == "nemotron-3.5-super-vl-120b-a12b" -> "nvidia/nemotron-3.5-super-vl-120b-a12b"
                 trimmed == "nvidia/llama-3.1-nemotron-70b-instruct" -> DEFAULT_MODEL_ID
                 trimmed == "nvidia/llama-3.3-nemotron-super-49b-v1" -> "nvidia/llama-3.3-nemotron-super-49b-v1.5"

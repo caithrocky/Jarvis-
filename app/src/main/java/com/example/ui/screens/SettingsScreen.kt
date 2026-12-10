@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
@@ -63,6 +64,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.IntSize
@@ -132,6 +134,7 @@ fun SettingsScreen(
     onToggleKeepScreenAwake: (Boolean) -> Unit,
     onToggleDeviceUnlockEnabled: (Boolean) -> Unit,
     onSaveSafeWord: (String) -> Unit,
+    onSaveUnlockPin: (String) -> Unit = {},
     onSaveUnlockPattern: (List<Int>) -> Unit,
     onClearUnlockCredentials: () -> Unit,
     onSaveNvidiaNimKey: (String) -> Unit,
@@ -839,14 +842,16 @@ fun SettingsScreen(
             }
         }
 
-        // Voice Device Unlock (Safe Word + 3x3 Pattern Grid)
+        // Voice Device Unlock (Safe Word + PIN or 3x3 Pattern Grid)
         item {
             var safeWordDraft by remember { mutableStateOf("") }
             var showSafeWord by remember { mutableStateOf(false) }
+            var pinDraft by remember { mutableStateOf("") }
+            var showPin by remember { mutableStateOf(false) }
             val draftPattern = remember { mutableStateListOf<Int>() }
             val unlockReady = settings.deviceUnlockEnabled &&
                 uiState.hasDeviceSafeWord &&
-                uiState.deviceUnlockPatternLength >= 4
+                (uiState.deviceUnlockPatternLength >= 4 || uiState.deviceUnlockPinLength >= 4)
 
             HudGlassCard(borderColor = ArcCyan.copy(alpha = 0.4f)) {
                 Row(
@@ -862,14 +867,14 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "When your phone is asleep, say \"Open the device\" or \"Unlock my phone\". ZYRAX wakes the screen, asks for your Safe Word, and if confirmed draws your saved pattern.",
+                    text = "When your phone is asleep, say \"Open the device\" or \"Unlock my phone\". ZYRAX wakes the screen, confirms your Safe Word, and automatically enters your saved PIN or draws your pattern.",
                     style = MaterialTheme.typography.bodySmall,
                     color = jc.mutedSlate
                 )
                 Spacer(Modifier.height(8.dp))
                 SettingToggleRow(
                     title = "Enable Voice Unlock From Sleep",
-                    subtitle = "Requires Screen Helper + Safe Word + 3x3 Pattern saved in Keystore",
+                    subtitle = "Requires Screen Helper + Safe Word + saved PIN or 3x3 Pattern",
                     checked = settings.deviceUnlockEnabled,
                     onCheckedChange = onToggleDeviceUnlockEnabled,
                     testTag = "toggle_device_unlock"
@@ -910,9 +915,60 @@ fun SettingsScreen(
                     enabled = safeWordDraft.trim().length >= 2,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
                         .testTag("save_safe_word_btn")
                 ) {
                     Text("Save Safe Word")
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "Device Unlock PIN (4-12 digits): " + if (uiState.deviceUnlockPinLength >= 4) {
+                        "Saved (${uiState.deviceUnlockPinLength} digits)"
+                    } else {
+                        "Not set yet"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (uiState.deviceUnlockPinLength >= 4) ProfitEmerald else WarningAmber
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = pinDraft,
+                    onValueChange = { input ->
+                        pinDraft = input.filter { it.isDigit() }.take(12)
+                    },
+                    label = { Text("Set or Update Unlock PIN") },
+                    placeholder = { Text("4-12 digits") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    visualTransformation = if (showPin) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showPin = !showPin }) {
+                            Icon(
+                                imageVector = if (showPin) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = if (showPin) "Hide unlock PIN" else "Show unlock PIN"
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("unlock_pin_input")
+                )
+                Spacer(Modifier.height(6.dp))
+                Button(
+                    onClick = {
+                        onSaveUnlockPin(pinDraft)
+                        if (pinDraft.length in 4..12) {
+                            pinDraft = ""
+                        }
+                    },
+                    enabled = pinDraft.length in 4..12,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("save_unlock_pin_btn")
+                ) {
+                    Text("Save Unlock PIN")
                 }
 
                 Spacer(Modifier.height(12.dp))
@@ -989,18 +1045,20 @@ fun SettingsScreen(
                         Text("Save Pattern")
                     }
                 }
-                if (uiState.hasDeviceSafeWord || uiState.deviceUnlockPatternLength > 0) {
+                if (uiState.hasDeviceSafeWord || uiState.deviceUnlockPatternLength > 0 || uiState.deviceUnlockPinLength > 0) {
                     Spacer(Modifier.height(6.dp))
                     OutlinedButton(
                         onClick = {
                             draftPattern.clear()
+                            pinDraft = ""
                             onClearUnlockCredentials()
                         },
                         modifier = Modifier
                             .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
                             .testTag("wipe_unlock_credentials_btn")
                     ) {
-                        Text("Clear Saved Safe Word & Pattern")
+                        Text("Clear Saved Unlock Credentials")
                     }
                 }
             }

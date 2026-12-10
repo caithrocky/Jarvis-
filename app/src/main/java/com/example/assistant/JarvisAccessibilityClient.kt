@@ -74,7 +74,7 @@ object JarvisAccessibilityClient {
         return runCatching {
             syncIpcExecutor.submit(Callable {
                 callIpcBlocking(context, method, extras)
-            }).get(380L, TimeUnit.MILLISECONDS)
+            }).get(650L, TimeUnit.MILLISECONDS)
         }.getOrNull()
     }
 
@@ -92,18 +92,35 @@ object JarvisAccessibilityClient {
             _isConnected.value = false
             return false
         }
-        if (AccessibilityDiagnostics.isBoundInSystemServiceList(context) == false) {
-            _isConnected.value = false
-            bgScope.launch { syncDiagnostics(context) }
-            return false
-        }
-        if (_isConnected.value) return true
+        val sysBound = AccessibilityDiagnostics.isBoundInSystemServiceList(context)
+        if (_isConnected.value && sysBound != false) return true
         val res = runShortBlockingIpc(context, JarvisA11yBridgeContract.METHOD_GET_HEALTH)
         val connected = res?.getBoolean(JarvisA11yBridgeContract.KEY_CONNECTED, false) == true
         if (res != null) {
             applyHealthBundle(res)
+        } else if (sysBound == false) {
+            _isConnected.value = false
+            bgScope.launch { syncDiagnostics(context) }
         }
         return connected
+    }
+
+    /**
+     * Authoritative suspend connection check used by assistant command execution.
+     * Avoids false "Screen Helper Needed" prompts when the service is enabled in Settings
+     * and the `:a11y` process responds on IO even if OEM AccessibilityManager lists lag.
+     */
+    suspend fun ensureConnected(context: Context): Boolean {
+        if (isConnectedFast(context)) return true
+        if (!AccessibilityDiagnostics.isServiceEnabledInSettings(context)) {
+            _isConnected.value = false
+            return false
+        }
+        syncDiagnostics(context)
+        if (_isConnected.value) return true
+        kotlinx.coroutines.delay(220L)
+        syncDiagnostics(context)
+        return _isConnected.value
     }
 
     suspend fun syncDiagnostics(context: Context): AccessibilityHealthSnapshot {
@@ -945,6 +962,27 @@ object JarvisAccessibilityClient {
         val args = Bundle().apply { putIntArray(JarvisA11yBridgeContract.KEY_DOTS, patternDots.toIntArray()) }
         return with(JarvisA11yBridgeContract) {
             callIpc(context, METHOD_PATTERN_UNLOCK, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun performPinUnlock(context: Context, pin: String): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.performPinUnlock(pin)
+        val args = Bundle().apply { putString(JarvisA11yBridgeContract.KEY_PIN, pin) }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_PIN_UNLOCK, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun enterPinOrKeypad(context: Context, pin: String, submit: Boolean = true): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.enterPinOrKeypad(pin, submit)
+        val args = Bundle().apply {
+            putString(JarvisA11yBridgeContract.KEY_PIN, pin)
+            putBoolean(JarvisA11yBridgeContract.KEY_SUBMIT, submit)
+        }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_ENTER_PIN, args).toScreenActionResult()
         }
     }
 

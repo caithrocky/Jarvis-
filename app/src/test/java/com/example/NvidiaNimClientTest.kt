@@ -99,8 +99,8 @@ class NvidiaNimClientTest {
         // Expected strict sequence: system, user("Hi ZYRAX"), assistant("Good morning."), user("What about Gold?")
         assertEquals(4, messages.length())
         assertEquals("system", messages.getJSONObject(0).getString("role"))
-        assertTrue(messages.getJSONObject(0).getString("content").contains("ZYRAX"))
-        assertTrue(messages.getJSONObject(0).getString("content").contains("\"Sir\""))
+        assertTrue(messages.getJSONObject(0).getString("content").contains("Zyrax", ignoreCase = true))
+        assertTrue(messages.getJSONObject(0).getString("content").contains("Rocky"))
         assertEquals("user", messages.getJSONObject(1).getString("role"))
         assertEquals("Hi ZYRAX", messages.getJSONObject(1).getString("content"))
         assertEquals("assistant", messages.getJSONObject(2).getString("role"))
@@ -141,9 +141,10 @@ class NvidiaNimClientTest {
         val compactSystem = compactMsgs.getJSONObject(0).getString("content")
         val fullSystem = fullMsgs.getJSONObject(0).getString("content")
 
-        assertTrue(compactSystem.contains("\"Sir\""))
+        assertTrue(compactSystem.contains("Rocky"))
         assertTrue(compactSystem.contains("Habibi"))
         assertTrue(compactSystem.contains("[ACTION:PASTE"))
+        assertTrue(compactSystem.contains("[ACTION:ENTER_PIN"))
         assertTrue(compactSystem.length < fullSystem.length)
         assertEquals(2, compactMsgs.length())
     }
