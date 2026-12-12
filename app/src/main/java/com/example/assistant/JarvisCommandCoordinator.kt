@@ -57,6 +57,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Calendar
 import java.util.Locale
@@ -929,26 +930,37 @@ class JarvisCommandCoordinator(
                     val stepRecords = actionExec.stepRecords
                     if (actionExec.taskFailed) taskFailed = true
 
+                    val promisingSearchWithoutResults = actionNotes.isEmpty() &&
+                        actionsToRun.isEmpty() &&
+                        isOnline &&
+                        isSearchPromiseWithoutResults(cleanedReply)
                     val uncertainModelAnswer = actionNotes.isEmpty() &&
                         actionsToRun.isEmpty() &&
                         isOnline &&
-                        isUncertainOrMissingKnowledgeReply(cleanedReply)
+                        (isUncertainOrMissingKnowledgeReply(cleanedReply) || promisingSearchWithoutResults)
                     var resolvedFallbackReply: String? = null
                     if (uncertainModelAnswer) {
-                        val effectiveWeb = webResult ?: run {
+                        val effectiveWeb = webResult?.takeIf { it.formatForUserReply().isNotBlank() } ?: run {
                             val (_, cueJob) = launchPreSearchEffect(
                                 settings = currentSettings,
                                 category = SearchEffectCategory.UNKNOWN_KNOWLEDGE,
                                 seedHint = prompt
                             )
-                            val fetched = withTimeoutOrNull(3_200L) { webClient.searchWikipediaAndWeb(prompt) }
+                            val fetched = withTimeoutOrNull(3_400L) { webClient.searchWikipediaAndWeb(prompt) }
                             cueJob?.join()
                             fetched
                         }
                         val wikiOrWebAnswer = effectiveWeb?.formatForUserReply().orEmpty()
                         if (wikiOrWebAnswer.isNotBlank()) {
-                            resolvedFallbackReply = "I checked Wikipedia and live web sources for you, Sir: $wikiOrWebAnswer"
+                            resolvedFallbackReply = if (promisingSearchWithoutResults) {
+                                "Here's what I found, Rocky: $wikiOrWebAnswer"
+                            } else {
+                                "I checked Wikipedia and live web sources for you, Rocky: $wikiOrWebAnswer"
+                            }
                             executedActionLabels.add("Wikipedia & Web Lookup")
+                        } else if (promisingSearchWithoutResults) {
+                            resolvedFallbackReply = "I searched online for \"$prompt\", Rocky, but live sources didn't return a concise summary just now."
+                            executedActionLabels.add("Web Search")
                         }
                     }
 
@@ -1346,20 +1358,32 @@ class JarvisCommandCoordinator(
                 }
                 SystemIntentKind.WEB_LOOKUP -> {
                     stepLabel = "Wikipedia & Web Lookup"
-                    if (webResult == null && isOnline) {
+                    val lookupQuery = cmd.primaryArg.ifBlank { prompt }
+                    val effectiveLookup = if (webResult != null &&
+                        webResult.formatForUserReply().isNotBlank() &&
+                        (cmd.primaryArg.isBlank() || prompt.contains(cmd.primaryArg, ignoreCase = true))
+                    ) {
+                        webResult
+                    } else if (isOnline) {
                         val (_, cueJob) = launchPreSearchEffect(
                             settings = currentSettings,
                             category = SearchEffectCategory.WIKIPEDIA,
-                            seedHint = cmd.primaryArg
+                            seedHint = lookupQuery
                         )
-                        val lookup = withTimeoutOrNull(3_000L) {
-                            webClient.searchWikipediaAndWeb(cmd.primaryArg.ifBlank { prompt })
+                        val fetched = withTimeoutOrNull(3_200L) {
+                            webClient.searchWikipediaAndWeb(lookupQuery)
                         }
                         cueJob?.join()
-                        val spokenLookup = lookup?.formatForUserReply().orEmpty()
-                        if (spokenLookup.isNotBlank()) {
-                            stepDetail = "Here's what I found, Sir: $spokenLookup"
-                        }
+                        fetched ?: webResult
+                    } else {
+                        webResult
+                    }
+                    val spokenLookup = effectiveLookup?.formatForUserReply().orEmpty()
+                    if (spokenLookup.isNotBlank()) {
+                        stepDetail = "Here's what I found, Rocky: $spokenLookup"
+                    } else {
+                        stepOk = false
+                        stepDetail = "I searched online for \"$lookupQuery\", Rocky, but couldn't pull a live summary right now."
                     }
                 }
                 SystemIntentKind.DEVICE_POWER -> {
@@ -1447,6 +1471,39 @@ class JarvisCommandCoordinator(
                         stepDetail = outcome.message
                         localRepo.logAiActivity("SYSTEM_ACTION", "Scroll & Find: ${outcome.message}")
                         if (outcome.success && hasMoreSteps) delay(240L)
+                    } else if (cmd.kind == SystemIntentKind.WEB_SEARCH || cmd.kind == SystemIntentKind.PLATFORM_SEARCH) {
+                        val isPlatform = cmd.kind == SystemIntentKind.PLATFORM_SEARCH
+                        val platLower = cmd.primaryArg.lowercase(Locale.US).trim()
+                        val query = if (isPlatform) cmd.secondaryArg.ifBlank { prompt } else cmd.primaryArg.ifBlank { prompt }
+                        val shouldSummarizeWeb = isOnline && (
+                            !isPlatform || platLower in setOf("google", "duckduckgo", "wikipedia", "wiki", "bing")
+                        )
+                        val liveSearchTask = if (shouldSummarizeWeb) {
+                            scope.async(Dispatchers.IO) {
+                                webResult?.takeIf {
+                                    it.formatForUserReply().isNotBlank() &&
+                                        prompt.contains(query, ignoreCase = true)
+                                } ?: withTimeoutOrNull(2_800L) {
+                                    webClient.searchWikipediaAndWeb(query)
+                                }
+                            }
+                        } else null
+                        val outcome = JarvisSystemAssistant.execute(context, cmd)
+                        val liveSummary = liveSearchTask?.await()?.formatForUserReply().orEmpty()
+                        stepLabel = outcome.actionLabel.ifBlank { if (isPlatform) platLower else "Web Search" }
+                        stepOk = outcome.launchedTarget || liveSummary.isNotBlank()
+                        stepDetail = if (liveSummary.isNotBlank()) {
+                            "Here's what I found for \"$query\", Rocky: $liveSummary"
+                        } else {
+                            outcome.replyText
+                        }
+                        if (stepLabel.isNotBlank()) {
+                            localRepo.logAiActivity("SYSTEM_ACTION", "$stepLabel: $query")
+                        }
+                        if (outcome.launchedTarget) {
+                            waitForAppForeground("chrome", if (hasMoreSteps) 3600L else 1800L)
+                            if (hasMoreSteps) delay(650L)
+                        }
                     } else {
                         val connectedNow = JarvisAccessibilityClient.ensureConnected(context)
                         val beforePkg = if (connectedNow) JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty() else ""
@@ -1503,13 +1560,13 @@ class JarvisCommandCoordinator(
                                     confirmAlarmOrTimerDialogIfVisible()
                                 }
                                 if (outcome.launchedTarget &&
-                                    cmd.kind in setOf(SystemIntentKind.OPEN_APP, SystemIntentKind.OPEN_URL, SystemIntentKind.PLATFORM_SEARCH, SystemIntentKind.WEB_SEARCH)
+                                    cmd.kind in setOf(SystemIntentKind.OPEN_APP, SystemIntentKind.OPEN_URL)
                                 ) {
                                     val waitTarget = if (cmd.kind == SystemIntentKind.OPEN_APP) cmd.primaryArg else "chrome"
                                     val maxWait = if (hasMoreSteps) 3600L else 2200L
                                     val entered = waitForAppForeground(waitTarget, maxWait, beforePkg)
                                     if (hasMoreSteps) {
-                                        delay(if (cmd.kind == SystemIntentKind.PLATFORM_SEARCH || cmd.kind == SystemIntentKind.OPEN_URL) 700L else 300L)
+                                        delay(if (cmd.kind == SystemIntentKind.OPEN_URL) 700L else 300L)
                                     }
                                     if (connectedNow && !entered && cmd.kind == SystemIntentKind.OPEN_APP && !waitTarget.equals("zyrax", ignoreCase = true)) {
                                         stepOk = false
@@ -1833,9 +1890,18 @@ class JarvisCommandCoordinator(
     }
 
     private suspend fun confirmAlarmOrTimerDialogIfVisible() {
-        for (label in listOf("Save", "OK", "Done", "Set", "Confirm")) {
-            val tap = JarvisAccessibilityClient.clickNodeByTextSmart(context, label, allowAutoScroll = false)
-            if (tap.success) break
+        val saveLabels = listOf("Save", "OK", "Done", "Set", "Confirm", "Add", "Create", "Start", "Allow", "✓", "✔")
+        repeat(4) { attempt ->
+            val fgPkg = JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty().lowercase(Locale.US)
+            val onClockUi = fgPkg.contains("clock") || fgPkg.contains("deskclock") || fgPkg.contains("alarm") || fgPkg.contains("timer")
+            if (attempt > 0 && !onClockUi && fgPkg.isNotBlank() && !fgPkg.contains("zyrax")) {
+                return
+            }
+            for (label in saveLabels) {
+                val tap = JarvisAccessibilityClient.clickNodeByTextSmart(context, label, allowAutoScroll = false)
+                if (tap.success) return
+            }
+            delay(450L)
         }
     }
 
@@ -2227,6 +2293,10 @@ class JarvisCommandCoordinator(
                 val r = JarvisAccessibilityClient.scrollRegionOrContainer(context, nextCmd.primaryArg, nextCmd.secondaryArg)
                 r.success to "Region Scroll"
             }
+            SystemIntentKind.SCHEDULE_TASK -> {
+                val r = handleScheduleTask(nextCmd)
+                r.success to r.label
+            }
             else -> {
                 val exec = JarvisSystemAssistant.execute(context, nextCmd)
                 exec.launchedTarget to exec.actionLabel
@@ -2424,9 +2494,9 @@ class JarvisCommandCoordinator(
                 if (blockedHint.isNotBlank()) {
                     appendLine(blockedHint)
                 }
-                appendLine("Decide carefully: tap visible node ONLY if its label truly matches, or use SCROLL_REGION when spinning pickers/wheels or scrolling a specific left/right/top/bottom list/carousel, or FREE_SCROLL for full-screen scroll.")
-                appendLine("STRICT RULE: NEVER change device settings, Wi-Fi, Bluetooth, visual indicators, Quick Settings, or power UNLESS the Goal explicitly asks to change settings/tiles/power. Emit AT MOST ONE [ACTION:...] tag (or [TAP_TEXT]/[CLICK_INDEX] + immediate [TYPE_TEXT]/[PASTE]/[PRESS_KEY]) plus 1 short sentence.")
-                appendLine("Actions: [ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|https://...], [ACTION:CLICK_INDEX|n], [ACTION:TAP_TEXT|label], [ACTION:FIND_PERSON|platform|person|optionalTask], [ACTION:SCROLL_TO|label], [ACTION:SCROLL_REGION|targetOr#Container|up/down/left/right], [ACTION:LONG_PRESS|labelOr#IndexOrRegion], [ACTION:DOUBLE_TAP|label], [ACTION:TRIPLE_TAP|labelOrRegion], [ACTION:DRAG_DROP|from|to], [ACTION:SLIDER_SCRUB|target|0-100%], [ACTION:GESTURE|pull_refresh/fling/rotate_cw/rotate_ccw/edge_swipe|arg1|arg2], [ACTION:SEARCH_IN_APP|q], [ACTION:TYPE_TEXT|text|field], [ACTION:PASTE|field], [ACTION:COPY|target], [ACTION:EDIT_TEXT|clear/select_all/cut|field], [ACTION:FREE_SCROLL|up/down/left/right/top/bottom|single], [ACTION:MULTI_TOUCH|pinch_out/pinch_in|0.5/1.0/2.0], [ACTION:GLOBAL_NAV|back/split_screen/screenshot], [ACTION:SOCIAL_ACTION|like/repost/dms/reels|platform].")
+                appendLine("Decide carefully: tap visible node via CLICK_INDEX or TAP_TEXT ONLY if its label matches, use [ACTION:TAP_AT|x%|y%] (using the node's pos=[cx%,cy%]) for unlabeled buttons/icons/canvas controls or if label tap failed, [ACTION:WAIT|ms] when a screen is still loading, SCROLL_REGION for pickers/wheels/panels, or FREE_SCROLL for full-screen scroll.")
+                appendLine("STRICT RULE: NEVER change device settings, Wi-Fi, Bluetooth, visual indicators, Quick Settings, or power UNLESS the Goal explicitly asks to change settings/tiles/power. Emit AT MOST ONE [ACTION:...] tag (or tap + immediate [TYPE_TEXT]/[PASTE]/[PRESS_KEY]/[WAIT]) plus 1 short sentence.")
+                appendLine("Actions: [ACTION:OPEN_APP|App], [ACTION:OPEN_CHROME|https://...], [ACTION:CLICK_INDEX|n], [ACTION:TAP_TEXT|label], [ACTION:TAP_AT|x%|y%|optionalCount|optionalHoldMs], [ACTION:SWIPE|x1%|y1%|x2%|y2%|ms], [ACTION:WAIT|ms], [ACTION:FIND_PERSON|platform|person|optionalTask], [ACTION:ENTER_PIN|digits|optionalSubmit], [ACTION:SCROLL_TO|label], [ACTION:SCROLL_REGION|targetOr#Container|up/down/left/right], [ACTION:LONG_PRESS|labelOr#IndexOrRegion], [ACTION:DOUBLE_TAP|label], [ACTION:TRIPLE_TAP|labelOrRegion], [ACTION:DRAG_DROP|from|to], [ACTION:SLIDER_SCRUB|target|0-100%], [ACTION:GESTURE|pull_refresh/fling/rotate_cw/rotate_ccw/one_finger_zoom/arc_swipe/long_press_custom/edge_swipe/shape|arg1|arg2], [ACTION:SEARCH_IN_APP|q], [ACTION:TYPE_TEXT|text|field], [ACTION:PASTE|field], [ACTION:COPY|target], [ACTION:EDIT_TEXT|clear/select_all/cut|field], [ACTION:PRESS_KEY|enter/backspace/space], [ACTION:FREE_SCROLL|up/down/left/right/top/bottom|single], [ACTION:MULTI_TOUCH|pinch_out/pinch_in/multi_finger_tap/multi_finger_double_tap/multi_finger_long_press/multi_finger_swipe/multi_finger_pinch/multi_point_tap|args], [ACTION:GLOBAL_NAV|back/split_screen/screenshot], [ACTION:SOCIAL_ACTION|like/repost/dms/reels|platform].")
                 append("Once the Goal is achieved or needs Sir's confirmation before sending/submitting/buying, emit NO action tag and reply concisely.")
             }.trimIndent()
 
@@ -2501,8 +2571,11 @@ class JarvisCommandCoordinator(
 
                     val batchLimit = if (
                         tags.size >= 2 &&
-                        tags[0].kind in setOf(SystemIntentKind.TAP_TEXT, SystemIntentKind.CLICK_NODE_INDEX) &&
-                        tags[1].kind in setOf(SystemIntentKind.TYPE_TEXT, SystemIntentKind.PASTE_TEXT, SystemIntentKind.PRESS_KEY)
+                        (
+                            (tags[0].kind in setOf(SystemIntentKind.TAP_TEXT, SystemIntentKind.CLICK_NODE_INDEX, SystemIntentKind.TAP_AT) &&
+                                tags[1].kind in setOf(SystemIntentKind.TYPE_TEXT, SystemIntentKind.PASTE_TEXT, SystemIntentKind.PRESS_KEY, SystemIntentKind.UI_WAIT)) ||
+                            tags[1].kind == SystemIntentKind.UI_WAIT
+                        )
                     ) 2 else 1
                     val batch = tags.take(batchLimit)
                     val unblocked = batch.filter { candidate ->
@@ -2535,7 +2608,7 @@ class JarvisCommandCoordinator(
                         )
                         stepLog.add("RECOVERY:${recoveryCmd.kind}:${recoveryCmd.primaryArg}")
                         if (recChanged || recOk) consecutiveNoProgress = 0 else consecutiveNoProgress++
-                        if (consecutiveNoProgress >= 2) {
+                        if (consecutiveNoProgress >= 3) {
                             _autonomousStepStatus.value = ""
                             return false to "I stopped after seeing no screen change while trying \"$goal\", Sir. Tell me which item to tap or open."
                         }
@@ -2585,13 +2658,13 @@ class JarvisCommandCoordinator(
                     }
 
                     consecutiveNoProgress = if (anyStepProgress) 0 else consecutiveNoProgress + 1
-                    if (consecutiveNoProgress >= 2) {
+                    if (consecutiveNoProgress >= 3) {
                         _autonomousStepStatus.value = ""
                         val cleanWorkflow = AutonomousLoopGuard.distillCleanSteps(stepLog)
                         if (lastPkg.isNotBlank() && cleanWorkflow.isNotBlank()) {
                             localRepo.saveLearnedWorkflow(lastPkg, goal, cleanWorkflow)
                         }
-                        return false to "I paused after 2 steps with no screen progress on \"$goal\", Sir — let me know which specific control to use."
+                        return false to "I paused after 3 steps with no screen progress on \"$goal\", Sir — let me know which specific control to use."
                     }
                 }
                 else -> {
@@ -2774,15 +2847,23 @@ class JarvisCommandCoordinator(
                         category = SearchEffectCategory.GOOGLE,
                         seedHint = parsed.primaryArg
                     )
+                    val liveSummaryTask = scope.async(Dispatchers.IO) {
+                        if (OfflineAssistantEngine.isNetworkConnected(context)) {
+                            withTimeoutOrNull(2_800L) {
+                                webClient.searchWikipediaAndWeb(parsed.primaryArg).formatForUserReply()
+                            }
+                        } else null
+                    }
                     val exec = JarvisSystemAssistant.execute(context, parsed)
+                    val liveSummary = liveSummaryTask.await().orEmpty()
                     cueJob?.join()
                     localRepo.logAiActivity("WEB_SEARCH", "Chrome Search: ${parsed.primaryArg}")
-                    val reply = if (cueJob != null) {
-                        "Here's Google for \"${parsed.primaryArg}\", Sir."
-                    } else {
-                        "$effectPhrase Opening Google results for \"${parsed.primaryArg}\" now, Sir."
+                    val reply = when {
+                        liveSummary.isNotBlank() -> "Here's what I found for \"${parsed.primaryArg}\", Rocky: $liveSummary"
+                        cueJob != null -> "Here's Google for \"${parsed.primaryArg}\", Sir."
+                        else -> "$effectPhrase Opening Google results for \"${parsed.primaryArg}\" now, Sir."
                     }
-                    DirectCommandOutcome(reply, exec.actionLabel, exec.launchedTarget)
+                    DirectCommandOutcome(reply, exec.actionLabel, exec.launchedTarget || liveSummary.isNotBlank())
                 }
                 SystemIntentKind.PLATFORM_SEARCH -> {
                     val platLower = parsed.primaryArg.lowercase(Locale.US).trim()
@@ -2794,26 +2875,34 @@ class JarvisCommandCoordinator(
                         platformLabel = platLabel,
                         seedHint = parsed.secondaryArg
                     )
-                    val wikiSpokenTask = if (platLower == "wikipedia" || platLower == "wiki") {
+                    val liveSpokenTask = if (platLower in setOf("wikipedia", "wiki", "google", "duckduckgo", "bing")) {
                         scope.async(Dispatchers.IO) {
                             if (OfflineAssistantEngine.isNetworkConnected(context)) {
-                                withTimeoutOrNull(2_400L) {
-                                    webClient.fetchWikipediaWithExtracts(parsed.secondaryArg, maxItems = 2)
-                                        .firstOrNull()?.snippet
+                                withTimeoutOrNull(2_800L) {
+                                    if (platLower == "wikipedia" || platLower == "wiki") {
+                                        webClient.fetchWikipediaWithExtracts(parsed.secondaryArg, maxItems = 2)
+                                            .firstOrNull()?.snippet
+                                            ?: webClient.searchWikipediaAndWeb(parsed.secondaryArg).formatForUserReply()
+                                    } else {
+                                        webClient.searchWikipediaAndWeb(parsed.secondaryArg).formatForUserReply()
+                                    }
                                 }
                             } else null
                         }
                     } else null
                     val exec = JarvisSystemAssistant.execute(context, parsed)
-                    val wikiExtract = wikiSpokenTask?.await()
+                    val spokenExtract = liveSpokenTask?.await().orEmpty()
                     cueJob?.join()
                     localRepo.logAiActivity("PLATFORM_SEARCH", "$platLabel: ${parsed.secondaryArg}")
                     val reply = when {
-                        !wikiExtract.isNullOrBlank() -> "From Wikipedia on ${parsed.secondaryArg}, Sir: $wikiExtract"
+                        spokenExtract.isNotBlank() && (platLower == "wikipedia" || platLower == "wiki") ->
+                            "From Wikipedia on ${parsed.secondaryArg}, Rocky: $spokenExtract"
+                        spokenExtract.isNotBlank() ->
+                            "Here's what I found on $platLabel for \"${parsed.secondaryArg}\", Rocky: $spokenExtract"
                         cueJob != null -> "Here's $platLabel for \"${parsed.secondaryArg}\", Sir."
                         else -> "$effectPhrase Opening $platLabel for \"${parsed.secondaryArg}\" now, Sir."
                     }
-                    DirectCommandOutcome(reply, exec.actionLabel, exec.launchedTarget)
+                    DirectCommandOutcome(reply, exec.actionLabel, exec.launchedTarget || spokenExtract.isNotBlank())
                 }
                 SystemIntentKind.TEXT_CONTACT -> {
                     val res = executeCrossPlatformTextFlow(parsed, currentSettings, fromVoice)
@@ -4107,7 +4196,7 @@ class JarvisCommandCoordinator(
         records.forEach { rec ->
             val status = if (rec.success) "SUCCEEDED" else "FAILED"
             val fg = rec.foregroundPackage.takeIf { it.isNotBlank() }?.let { " | foreground=$it" }.orEmpty()
-            appendLine("Step ${rec.stepNumber} [${rec.actionName} target=${rec.target}] -> $status: ${rec.detail.take(220)}$fg")
+            appendLine("Step ${rec.stepNumber} [${rec.actionName} target=${rec.target}] -> $status: ${rec.detail.take(700)}$fg")
         }
     }.trim()
 
@@ -4249,10 +4338,13 @@ class JarvisCommandCoordinator(
         }
 
         localRepo.logAiActivity("AUTOMATION_RUN", "Running scheduled task: ${task.title}")
-        scope.launch {
+        runCatching { JarvisAccessibilityClient.wakeScreenBriefly(context, 25_000L) }
+        val launchedJob = withContext(Dispatchers.Main) {
             _aiHudHeadline.value = task.title
             submitQuery(task.commandPrompt, fromVoice = false)
+            activeCommandJob
         }
+        launchedJob?.join()
     }
 
     fun triggerOrScheduleSuggestion(suggestion: FuturisticMissionSuggestion) {
@@ -4670,7 +4762,7 @@ class JarvisCommandCoordinator(
                 words.size >= 10 ||
                 Regex("\\b(fill|sign|compare|book|order|schedule|setup|configure|register|create account|verify)\\b")
                     .containsMatchIn(lower)
-            return if (isComplexMultiStep) 8 else 5
+            return if (isComplexMultiStep) 12 else 7
         }
 
         internal fun isOnlineOrKnowledgeQuery(prompt: String): Boolean {
@@ -4699,7 +4791,7 @@ class JarvisCommandCoordinator(
             }
 
             val explicitUiGestureOrScreenVerb = Regex(
-                """\b(tap|tapp|click|press|triple|highlight|drag|fling|flick|scrub|slide|swipe|zoom|pinch|scroll|pan|screenshot|screen shot|capture screen|snap screen|split screen|quick settings|flashlight|torch|lock screen|unlock|shut down|shutdown|restart|reboot|make the device sleep|go back|go home|take a selfie|take a photo|sign me in|fill my|check my notifications|read my notifications|open the app|open app|launch app|enter pin|input pin|type pin)\b"""
+                """\b(tap|tapp|click|press|triple|highlight|drag|fling|flick|scrub|slide|swipe|zoom|pinch|scroll|pan|screenshot|screen shot|capture screen|snap screen|split screen|quick settings|flashlight|torch|lock screen|unlock|shut down|shutdown|restart|reboot|make the device sleep|go back|go home|take a selfie|take a photo|sign me in|fill my|check my notifications|read my notifications|open the app|open app|launch app|enter pin|input pin|type pin|do this on my phone|finish this|adjust the|change the)\b"""
             ).containsMatchIn(lower)
 
             val explicitLeadAppLaunch = Regex(
@@ -4715,6 +4807,18 @@ class JarvisCommandCoordinator(
             ).containsMatchIn(lower)
         }
 
+        internal fun isSearchPromiseWithoutResults(reply: String): Boolean {
+            val trimmed = reply.trim()
+            if (trimmed.isBlank()) return false
+            val lower = trimmed.lowercase(Locale.US)
+            if (lower.contains("http://") || lower.contains("https://")) return false
+            if (trimmed.length >= 240) return false
+            val promisePattern = Regex(
+                "\\b(let me search|i['’]?ll search|i will search|searching for|searching online|searching the web|looking that up|let me look that up|let me look it up|i['’]?ll look that up|checking online|let me check online|i['’]?ll check online|checking the web|let me look into|give me a moment while i search|one second while i check)\\b"
+            )
+            return promisePattern.containsMatchIn(lower)
+        }
+
         internal fun isAiActionAllowedForPrompt(promptOrGoal: String, cmd: ParsedSystemCommand): Boolean {
             val lower = promptOrGoal.lowercase(Locale.US)
             val screenHelperOnlyKinds = setOf(
@@ -4722,6 +4826,8 @@ class JarvisCommandCoordinator(
                 SystemIntentKind.READ_SCREEN,
                 SystemIntentKind.GUIDE_SCREEN,
                 SystemIntentKind.TAP_TEXT,
+                SystemIntentKind.TAP_AT,
+                SystemIntentKind.SWIPE_COORDS,
                 SystemIntentKind.CLICK_NODE_INDEX,
                 SystemIntentKind.SCROLL_TO_TEXT,
                 SystemIntentKind.SCROLL_REGION,
@@ -4748,15 +4854,17 @@ class JarvisCommandCoordinator(
                 SystemIntentKind.DEVICE_POWER -> Regex(
                     "\\b(sleep|lock|shut\\s*down|power\\s*off|restart|reboot|done using my phone|done with my phone)\\b"
                 ).containsMatchIn(lower)
-                SystemIntentKind.UNLOCK_DEVICE -> lower.contains("unlock")
-                SystemIntentKind.INSTALL_APP -> Regex("\\b(install|download|play store|get app|app store)\\b").containsMatchIn(lower)
+                SystemIntentKind.UNLOCK_DEVICE -> lower.contains("unlock") || lower.contains("wake up screen") || lower.contains("wake my phone")
+                SystemIntentKind.INSTALL_APP -> Regex(
+                    "\\b(install|download|play store|get app|app store|need an app|get me an? .*app|find an app)\\b"
+                ).containsMatchIn(lower)
                 SystemIntentKind.DEVICE_SETTING_CONTROL,
                 SystemIntentKind.OPEN_SETTINGS,
                 SystemIntentKind.APP_SETTINGS,
                 SystemIntentKind.QUICK_SETTINGS_TILE -> {
                     val settingWord = cmd.primaryArg.lowercase(Locale.US).trim()
                     val explicitSettingTopic = Regex(
-                        "\\b(setting|settings|quick setting|quick settings|tile|wifi|wi-fi|wlan|bluetooth|hotspot|tethering|mobile data|cellular data|airplane|flight mode|dark mode|dark theme|night display|brightness|volume|sound|ringer|vibrate|silent|flashlight|torch|battery|location|gps|nfc|auto[- ]?rotate|screen rotation|do not disturb|dnd|extra dim|eye care|blue light|cast|sync|developer|accessibility|overlay|too bright|too dark|dim the screen|storage|privacy|security|notifications)\\b"
+                        "\\b(setting|settings|quick setting|quick settings|tile|wifi|wi-fi|wlan|bluetooth|hotspot|tethering|mobile data|cellular data|airplane|flight mode|dark mode|dark theme|night display|brightness|volume|sound|ringer|vibrate|silent|flashlight|torch|battery|location|gps|nfc|auto[- ]?rotate|screen rotation|do not disturb|dnd|extra dim|eye care|blue light|cast|sync|developer|accessibility|overlay|too bright|too dark|dim the screen|storage|privacy|security|notifications|eyes hurt|eye strain|too loud|too quiet|can'?t hear|cant hear|no sound|no internet|offline|can'?t connect|cant connect|headphones|earbuds|pair |save battery|low battery|screen timeout|keep screen on|larger text|font size|ringtone|haptic)\\b"
                     ).containsMatchIn(lower)
                     explicitSettingTopic || (settingWord.length >= 3 && settingWord != "general" && lower.contains(settingWord))
                 }

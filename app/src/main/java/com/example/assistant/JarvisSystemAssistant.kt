@@ -103,7 +103,10 @@ enum class SystemIntentKind {
     MUSIC_CHANGE_SOURCE,
     SHARE_TO_APP,
     PRIVATE_API,
-    ENTER_PIN
+    ENTER_PIN,
+    TAP_AT,
+    SWIPE_COORDS,
+    UI_WAIT
 }
 
 data class ParsedSystemCommand(
@@ -329,7 +332,7 @@ object JarvisSystemAssistant {
     }
 
     private val compoundActionLeadRegex = Regex(
-        "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+|would\\s+you\\s+)?(?:open|launch|start|run|go\\s+to|go\\s+back|go\\s+home|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+(?:up|for)|locate|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|three[- ]?finger|four[- ]?finger|edge\\s+swipe|draw|scroll|pan|swipe|zoom|pinch|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|call|dial|ring|video\\s+call|voice\\s+call|send\\s+(?:a\\s+)?(?:text|message|dm)|send|post|forward|study|check|verify|screenshot|screen\\s+shot|screen\\s+capture|take\\s+(?:a\\s+)?screenshot|capture\\s+(?:the\\s+)?(?:screen|screenshot)|snap\\s+(?:a\\s+)?(?:screen|screenshot)|grab\\s+(?:a\\s+)?screenshot)\\b",
+        "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+|would\\s+you\\s+)?(?:open|launch|start|run|go\\s+to|go\\s+back|go\\s+home|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+(?:up|for)|locate|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|two[- ]?finger|three[- ]?finger|four[- ]?finger|five[- ]?finger|multi[- ]?finger|multi[- ]?point|chord|one[- ]?finger|arc\\s+swipe|edge\\s+swipe|swipe\\s+from|draw|scroll|pan|swipe|zoom|pinch|wait|pause|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|call|dial|ring|video\\s+call|voice\\s+call|send\\s+(?:a\\s+)?(?:text|message|dm)|send|post|forward|study|check|verify|screenshot|screen\\s+shot|screen\\s+capture|take\\s+(?:a\\s+)?screenshot|capture\\s+(?:the\\s+)?(?:screen|screenshot)|snap\\s+(?:a\\s+)?(?:screen|screenshot)|grab\\s+(?:a\\s+)?screenshot)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -1255,24 +1258,80 @@ object JarvisSystemAssistant {
             }
         }
 
-        val alarmMatch = Regex("(?:set\\s+(?:an\\s+)?alarm\\s+(?:for|at)|wake\\s+me\\s+up\\s+at)\\s+(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?(?:\\s+(?:called|labeled|for)\\s+(.+))?").find(lower)
+        val relAlarmMatch = Regex(
+            "(?:set\\s+(?:an\\s+)?alarm|create\\s+(?:a\\s+)?(?:new\\s+)?alarm|make\\s+(?:an?\\s+)?alarm|add\\s+(?:an?\\s+)?alarm|wake\\s+me\\s+(?:up)?|alarm)\\s+(?:for\\s+|in\\s+)(\\d+)\\s*(minute|minutes|min|mins|hour|hours|hr|hrs)(?:\\s+from\\s+now)?(?:\\s+(?:called|labeled|for)\\s+(.+))?"
+        ).find(lower)
+        if (relAlarmMatch != null) {
+            val amount = (relAlarmMatch.groupValues[1].toIntOrNull() ?: 5).coerceIn(1, 1440)
+            val unit = relAlarmMatch.groupValues[2]
+            val deltaMins = if (unit.startsWith("h")) amount * 60 else amount
+            val targetCal = java.util.Calendar.getInstance().apply {
+                add(java.util.Calendar.MINUTE, deltaMins)
+            }
+            val label = relAlarmMatch.groupValues[3].trim().ifBlank { "ZYRAX Alarm" }
+            return ParsedSystemCommand(
+                SystemIntentKind.SET_ALARM,
+                label,
+                hour = targetCal.get(java.util.Calendar.HOUR_OF_DAY),
+                minute = targetCal.get(java.util.Calendar.MINUTE)
+            )
+        }
+
+        val alarmMatch = Regex(
+            "(?:(?:please\\s+)?(?:set|create|make|add|put|change|edit|schedule)\\s+(?:a\\s+|an\\s+)?(?:new\\s+)?alarm(?:\\s+(?:for|at|to))?|wake\\s+me\\s+(?:up\\s+)?at|alarm\\s+(?:for|at))\\s+(noon|midnight|midday|half\\s+past\\s+\\d{1,2}|quarter\\s+(?:past|to)\\s+\\d{1,2}|\\d{1,2}(?::\\d{2})?)\\s*(am|pm|a\\.m\\.|p\\.m\\.)?(?:\\s+(?:tonight|this\\s+evening|in\\s+the\\s+evening|this\\s+morning|in\\s+the\\s+morning|afternoon))?(?:\\s+(?:called|labeled|for|named)\\s+(.+))?"
+        ).find(lower)
         if (alarmMatch != null) {
-            var hour = alarmMatch.groupValues[1].toIntOrNull() ?: 7
-            val minute = alarmMatch.groupValues[2].toIntOrNull() ?: 0
-            val amPm = alarmMatch.groupValues[3]
-            if (amPm == "pm" && hour in 1..11) hour += 12
-            if (amPm == "am" && hour == 12) hour = 0
-            val label = alarmMatch.groupValues[4].ifBlank { "ZYRAX Alarm" }
+            val timeToken = alarmMatch.groupValues[1].trim()
+            val amPmRaw = alarmMatch.groupValues[2].replace(".", "")
+            val fullSlice = alarmMatch.value
+            val eveningHint = fullSlice.contains("tonight") || fullSlice.contains("evening") || fullSlice.contains("afternoon")
+            val morningHint = fullSlice.contains("morning")
+            var hour = 7
+            var minute = 0
+            when {
+                timeToken == "noon" || timeToken == "midday" -> { hour = 12; minute = 0 }
+                timeToken == "midnight" -> { hour = 0; minute = 0 }
+                timeToken.startsWith("half past") -> {
+                    hour = timeToken.removePrefix("half past").trim().toIntOrNull() ?: 7
+                    minute = 30
+                }
+                timeToken.startsWith("quarter past") -> {
+                    hour = timeToken.removePrefix("quarter past").trim().toIntOrNull() ?: 7
+                    minute = 15
+                }
+                timeToken.startsWith("quarter to") -> {
+                    val base = timeToken.removePrefix("quarter to").trim().toIntOrNull() ?: 7
+                    hour = if (base <= 1) 12 else base - 1
+                    minute = 45
+                }
+                else -> {
+                    val parts = timeToken.split(":")
+                    hour = parts.getOrNull(0)?.toIntOrNull() ?: 7
+                    minute = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                }
+            }
+            when {
+                amPmRaw == "pm" && hour in 1..11 -> hour += 12
+                amPmRaw == "am" && hour == 12 -> hour = 0
+                amPmRaw.isBlank() && eveningHint && hour in 1..11 -> hour += 12
+                amPmRaw.isBlank() && morningHint && hour == 12 -> hour = 0
+            }
+            val label = alarmMatch.groupValues[3].trim().ifBlank { "ZYRAX Alarm" }
             return ParsedSystemCommand(SystemIntentKind.SET_ALARM, label, hour = hour.coerceIn(0, 23), minute = minute.coerceIn(0, 59))
         }
         if (
-            Regex("\\b(?:set|create|make|add|need|put)\\b.*\\balarm\\b", RegexOption.IGNORE_CASE).containsMatchIn(lower) ||
+            Regex("\\b(?:set|create|make|add|need|put|open|show)\\b.*\\balarms?\\b", RegexOption.IGNORE_CASE).containsMatchIn(lower) ||
             lower == "set alarm" || lower == "alarm please" || lower == "wake me up"
         ) {
             return ParsedSystemCommand(SystemIntentKind.DELEGATE_CAPABILITY, "alarm", trimmed)
         }
 
-        val timerMatch = Regex("(?:set\\s+(?:a\\s+)?timer\\s+(?:for\\s+)?|timer\\s+(?:for\\s+)?)(\\d+)\\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)(?:\\s+(?:for|called)\\s+(.+))?").find(lower)
+        val timerMatch = Regex(
+            "(?:(?:set|start|create|make|add|put)\\s+(?:a\\s+)?(?:new\\s+)?timer(?:\\s+(?:for))?|timer(?:\\s+(?:for))?|count\\s*down(?:\\s+(?:from|for))?)\\s*(\\d+)\\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)(?:\\s+(?:for|called|named)\\s+(.+))?"
+        ).find(lower)
+            ?: Regex(
+                "(\\d+)\\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)\\s+(?:timer|countdown)(?:\\s+(?:for|called|named)\\s+(.+))?"
+            ).find(lower)
         if (timerMatch != null) {
             val amount = timerMatch.groupValues[1].toIntOrNull() ?: 1
             val unit = timerMatch.groupValues[2]
@@ -1281,10 +1340,10 @@ object JarvisSystemAssistant {
                 unit.startsWith("m") -> amount * 60
                 else -> amount
             }.coerceAtLeast(1)
-            val label = timerMatch.groupValues[3].ifBlank { "ZYRAX Timer" }
+            val label = timerMatch.groupValues[3].trim().ifBlank { "ZYRAX Timer" }
             return ParsedSystemCommand(SystemIntentKind.SET_TIMER, label, durationSeconds = seconds)
         }
-        if (Regex("\\b(?:set|start|create)\\b.*\\btimer\\b", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+        if (Regex("\\b(?:set|start|create|make|add|open|show)\\b.*\\btimer\\b", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
             return ParsedSystemCommand(SystemIntentKind.DELEGATE_CAPABILITY, "timer", trimmed)
         }
 
@@ -1520,22 +1579,128 @@ object JarvisSystemAssistant {
                 "two_finger_scroll_${twoFingerScrollMatch.groupValues[1].lowercase(Locale.US)}"
             )
         }
+        val multiDoubleTapMatch = Regex(
+            "^(?:please\\s+)?(two|2|three|3|four|4|five|5)[- ]?finger\\s+(?:double[- ]?tap|double[- ]?click)$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (multiDoubleTapMatch != null) {
+            return ParsedSystemCommand(
+                SystemIntentKind.MULTI_TOUCH,
+                "multi_finger_double_tap",
+                parseFingerCountWord(multiDoubleTapMatch.groupValues[1])
+            )
+        }
+        val multiHoldMatch = Regex(
+            "^(?:please\\s+)?(two|2|three|3|four|4|five|5)[- ]?finger\\s+(?:long[- ]?press|press\\s+and\\s+hold|hold)(?:\\s+(?:for\\s+)?(\\d+(?:\\.\\d+)?)\\s*(seconds?|secs?|s|ms|milliseconds?))?$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (multiHoldMatch != null) {
+            val count = parseFingerCountWord(multiHoldMatch.groupValues[1])
+            val durMs = parseDurationMs(multiHoldMatch.groupValues[2], multiHoldMatch.groupValues[3], 750L)
+            return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "multi_finger_long_press", "$count|$durMs")
+        }
         val multiTapMatch = Regex(
-            "^(?:please\\s+)?(two|2|three|3|four|4)[- ]finger\\s+tap$",
+            "^(?:please\\s+)?(two|2|three|3|four|4|five|5)[- ]?finger\\s+(?:tap|touch|press)$",
             RegexOption.IGNORE_CASE
         ).find(lower)
         if (multiTapMatch != null) {
-            val count = when (multiTapMatch.groupValues[1].lowercase(Locale.US)) {
-                "3", "three" -> "3"
-                "4", "four" -> "4"
-                else -> "2"
+            return ParsedSystemCommand(
+                SystemIntentKind.MULTI_TOUCH,
+                "multi_finger_tap",
+                parseFingerCountWord(multiTapMatch.groupValues[1])
+            )
+        }
+        val nFingerPinchMatch = Regex(
+            "^(?:please\\s+)?(two|2|three|3|five|5)[- ]?finger\\s+(spread|pinch\\s+out|open|pinch\\s+in|pinch|close)(?:\\s+(?:by|to)?\\s*(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (nFingerPinchMatch != null) {
+            val count = parseFingerCountWord(nFingerPinchMatch.groupValues[1])
+            val act = nFingerPinchMatch.groupValues[2].lowercase(Locale.US)
+            val spread = act.contains("spread") || act.contains("out") || act == "open"
+            val intensity = parseIntensityArg(nFingerPinchMatch.groupValues[3]) ?: 1.0f
+            return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "multi_finger_pinch", "$count|$spread|$intensity")
+        }
+        val chordTapMatch = Regex(
+            "^(?:please\\s+)?(?:(?:multi[- ]?point|chord|simultaneously)\\s+(?:tap|touch|press)|(?:tap|touch|press|hold)\\s+(.+?)\\s+(?:together|simultaneously|at\\s+the\\s+same\\s+time))$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (chordTapMatch != null) {
+            val rawTargets = chordTapMatch.groupValues[1].trim()
+            val parts = rawTargets.split(Regex("\\s*(?:,|\\band\\b|\\+)\\s*", RegexOption.IGNORE_CASE))
+                .map { it.trim().trim('"', '\'') }
+                .filter { it.isNotBlank() }
+            if (parts.size >= 2) {
+                return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "multi_point_tap", parts.joinToString("|"))
             }
-            return ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, "multi_finger_tap", count)
         }
         return null
     }
 
+    private fun parseFingerCountWord(raw: String): String = when (raw.lowercase(Locale.US).trim()) {
+        "3", "three" -> "3"
+        "4", "four" -> "4"
+        "5", "five" -> "5"
+        else -> "2"
+    }
+
+    private fun parseDurationMs(amountRaw: String, unitRaw: String, defaultMs: Long): Long {
+        val amount = amountRaw.toFloatOrNull() ?: return defaultMs
+        val unit = unitRaw.lowercase(Locale.US).trim()
+        val ms = if (unit.startsWith("ms") || unit.startsWith("millisecond")) {
+            amount.toLong()
+        } else {
+            (amount * 1000f).toLong()
+        }
+        return ms.coerceIn(100L, 10_000L)
+    }
+
     internal fun parseExtendedGestureCommand(trimmed: String, lower: String): ParsedSystemCommand? {
+        // 0. Exact coordinate tap ("tap at 50%, 72%" / "touch 30%, 40%") & coordinate swipe
+        val coordTapMatch = Regex(
+            "^(?:please\\s+)?(?:tap|touch|click|press)(?:\\s+at)?\\s+(\\d{1,3}(?:\\.\\d+)?)%?\\s*[,x ]\\s*(\\d{1,3}(?:\\.\\d+)?)%?(?:\\s+(\\d+)\\s*times)?$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (coordTapMatch != null) {
+            val x = coordTapMatch.groupValues[1]
+            val y = coordTapMatch.groupValues[2]
+            val count = coordTapMatch.groupValues[3].ifBlank { "1" }
+            return ParsedSystemCommand(SystemIntentKind.TAP_AT, "$x|$y", count)
+        }
+        val coordSwipeMatch = Regex(
+            "^(?:please\\s+)?(?:swipe|drag|slide)\\s+(?:from\\s+)?(\\d{1,3}(?:\\.\\d+)?)%?\\s*[,x ]\\s*(\\d{1,3}(?:\\.\\d+)?)%?\\s+to\\s+(\\d{1,3}(?:\\.\\d+)?)%?\\s*[,x ]\\s*(\\d{1,3}(?:\\.\\d+)?)%?(?:\\s+(?:in|over)\\s+(\\d+)\\s*ms)?$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (coordSwipeMatch != null) {
+            val sx = coordSwipeMatch.groupValues[1]
+            val sy = coordSwipeMatch.groupValues[2]
+            val ex = coordSwipeMatch.groupValues[3]
+            val ey = coordSwipeMatch.groupValues[4]
+            val dur = coordSwipeMatch.groupValues[5].ifBlank { "280" }
+            return ParsedSystemCommand(SystemIntentKind.SWIPE_COORDS, "$sx|$sy|$ex|$ey", dur)
+        }
+
+        // 0b. Explicit UI wait/pause for animations or loading ("wait 2 seconds", "pause 500ms")
+        val waitMatch = Regex(
+            "^(?:please\\s+)?(?:wait|pause|sleep)\\s+(?:for\\s+)?(\\d+(?:\\.\\d+)?)\\s*(seconds?|secs?|s|ms|milliseconds?)$",
+            RegexOption.IGNORE_CASE
+        ).find(lower)
+        if (waitMatch != null) {
+            val durMs = parseDurationMs(waitMatch.groupValues[1], waitMatch.groupValues[2], 1_000L)
+            return ParsedSystemCommand(SystemIntentKind.UI_WAIT, durMs.toString())
+        }
+
+        // 0c. Custom duration long press ("hold Play for 3 seconds", "press and hold for 2 seconds")
+        val customHoldMatch = Regex(
+            "^(?:please\\s+)?(?:long[- ]?press|press\\s+and\\s+hold|tap\\s+and\\s+hold|hold)(?:\\s+(?:on\\s+)?(?:the\\s+)?(.+?))?\\s+for\\s+(\\d+(?:\\.\\d+)?)\\s*(seconds?|secs?|s|ms|milliseconds?)$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (customHoldMatch != null) {
+            val rawTarget = customHoldMatch.groupValues[1].trim().ifBlank { "center" }
+            val durMs = parseDurationMs(customHoldMatch.groupValues[2], customHoldMatch.groupValues[3], 800L)
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "long_press_custom", "$rawTarget|$durMs")
+        }
+
         // 1. Triple-tap target or region
         val tripleTapMatch = Regex(
             "^(?:please\\s+)?(?:triple[- ]?tap|triple[- ]?click)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?(?:\\s+(?:button|icon|item|word|paragraph))?$",
@@ -1582,6 +1747,17 @@ object JarvisSystemAssistant {
             return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "pull_refresh", "")
         }
 
+        // 4b. Curved Bezier arc swipe
+        val arcSwipeMatch = Regex(
+            "^(?:please\\s+)?(?:arc\\s+swipe|curved\\s+swipe|curve\\s+swipe|swipe\\s+in\\s+an?\\s+arc)\\s+(up|down|left|right)(?:\\s+(?:in|inside|on)\\s+(?:the\\s+)?(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (arcSwipeMatch != null) {
+            val dir = arcSwipeMatch.groupValues[1].lowercase(Locale.US)
+            val region = arcSwipeMatch.groupValues[2].trim()
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "arc_swipe", "$dir|$region")
+        }
+
         // 5. High-velocity Fling / Flick (full screen or inside region)
         val flingMatch = Regex(
             "^(?:please\\s+)?(?:fling|flick|quick\\s+flick|fast\\s+swipe)\\s+(up|down|left|right)(?:\\s+(?:in|inside|on)\\s+(?:the\\s+)?(.+))?$",
@@ -1605,17 +1781,19 @@ object JarvisSystemAssistant {
             return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, mode, deg)
         }
 
-        // 7. Three-finger parallel swipe
-        val threeSwipeMatch = Regex(
-            "^(?:please\\s+)?(?:three|3)[- ]?finger\\s+(?:swipe|scroll|flick)\\s+(up|down|left|right)$",
+        // 7. Parallel multi-finger swipes (3-finger preserves legacy mode name; 4 or 5-finger routes to multi_finger_swipe)
+        val multiSwipeMatch = Regex(
+            "^(?:please\\s+)?(three|3|four|4|five|5)[- ]?finger\\s+(?:swipe|scroll|flick)\\s+(up|down|left|right)$",
             RegexOption.IGNORE_CASE
         ).find(lower)
-        if (threeSwipeMatch != null) {
-            return ParsedSystemCommand(
-                SystemIntentKind.PERFORM_GESTURE,
-                "three_finger_swipe",
-                threeSwipeMatch.groupValues[1].lowercase(Locale.US)
-            )
+        if (multiSwipeMatch != null) {
+            val countStr = parseFingerCountWord(multiSwipeMatch.groupValues[1])
+            val dir = multiSwipeMatch.groupValues[2].lowercase(Locale.US)
+            return if (countStr == "3") {
+                ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "three_finger_swipe", dir)
+            } else {
+                ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "multi_finger_swipe", "$countStr|$dir")
+            }
         }
 
         // 8. Four-finger spread / pinch
@@ -1633,9 +1811,9 @@ object JarvisSystemAssistant {
             return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, mode, "")
         }
 
-        // 9. Edge swipe (left, right, top left, top right, bottom)
+        // 9. Edge swipe (left, right, top_left, top_right, bottom_left, bottom_right, top, bottom)
         val edgeMatch = Regex(
-            "^(?:please\\s+)?(?:edge\\s+swipe(?:\\s+from)?\\s+(?:the\\s+)?(top[- ]?left|top[- ]?right|left|right|top|bottom)|swipe\\s+from\\s+(?:the\\s+)?(top[- ]?left|top[- ]?right|left|right|top|bottom)\\s+edge)$",
+            "^(?:please\\s+)?(?:edge\\s+swipe(?:\\s+from)?\\s+(?:the\\s+)?(top[- ]?left|top[- ]?right|bottom[- ]?left|bottom[- ]?right|left|right|top|bottom)|swipe\\s+from\\s+(?:the\\s+)?(top[- ]?left|top[- ]?right|bottom[- ]?left|bottom[- ]?right|left|right|top|bottom)\\s+(?:edge|corner))$",
             RegexOption.IGNORE_CASE
         ).find(lower)
         if (edgeMatch != null) {
@@ -1657,18 +1835,19 @@ object JarvisSystemAssistant {
             return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "hold_and_drag", "$dir|$target")
         }
         val oneFingerZoomMatch = Regex(
-            "^(?:please\\s+)?one[- ]?finger\\s+zoom\\s+(in|out|up|down)$",
+            "^(?:please\\s+)?one[- ]?finger\\s+zoom\\s+(in|out|up|down)(?:\\s+(?:by|to)?\\s*(.+))?$",
             RegexOption.IGNORE_CASE
         ).find(lower)
         if (oneFingerZoomMatch != null) {
             val arg = oneFingerZoomMatch.groupValues[1].lowercase(Locale.US)
-            val dir = if (arg == "in" || arg == "down") "down" else "up"
-            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "hold_and_drag", "$dir|")
+            val zoomIn = arg == "in" || arg == "down"
+            val intensity = parseIntensityArg(oneFingerZoomMatch.groupValues[2]) ?: 1.0f
+            return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "one_finger_zoom", "${if (zoomIn) "in" else "out"}|$intensity")
         }
 
         // 11. Geometric / curved path gestures (full-screen or inside a partial region)
         val shapeMatch = Regex(
-            "^(?:please\\s+)?(?:draw|swipe|do|perform)\\s+(?:a\\s+)?(clockwise\\s+circle|counter[- ]?clockwise\\s+circle|anticlockwise\\s+circle|circle|upward\\s+arc|downward\\s+arc|smile\\s+arc|rainbow\\s+arc|zigzag|wave|checkmark|l[- ]?swipe)(?:\\s+(?:gesture|shape|path))?(?:\\s+(?:in|inside|on)\\s+(?:the\\s+)?(.+))?$",
+            "^(?:please\\s+)?(?:draw|swipe|do|perform)\\s+(?:a\\s+|an\\s+)?(clockwise\\s+circle|counter[- ]?clockwise\\s+circle|anticlockwise\\s+circle|circle|upward\\s+arc|downward\\s+arc|smile\\s+arc|rainbow\\s+arc|zigzag|wave|checkmark|check\\s+mark|l[- ]?swipe|square|box|rectangle|triangle|heart|x[- ]?mark|cross|infinity|figure[- ]?8|figure\\s+eight|star|straight\\s+line|line)(?:\\s+(?:gesture|shape|path))?(?:\\s+(?:in|inside|on)\\s+(?:the\\s+)?(.+))?$",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (shapeMatch != null) {
@@ -1681,6 +1860,13 @@ object JarvisSystemAssistant {
                 rawShape.contains("downward") || rawShape.contains("rainbow") -> "arc_down"
                 rawShape.contains("zigzag") || rawShape.contains("wave") -> "zigzag"
                 rawShape.contains("check") -> "checkmark"
+                rawShape == "square" || rawShape == "box" || rawShape == "rectangle" -> "square"
+                rawShape == "triangle" -> "triangle"
+                rawShape == "heart" -> "heart"
+                rawShape.contains("x") || rawShape == "cross" -> "x_mark"
+                rawShape == "infinity" || rawShape.contains("figure") -> "infinity"
+                rawShape == "star" -> "star"
+                rawShape.contains("line") -> "line"
                 else -> "l_swipe"
             }
             return ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, "shape", "$normShape|$region")
@@ -2504,13 +2690,38 @@ object JarvisSystemAssistant {
                 }
                 "MULTI_TOUCH" -> {
                     val mode = parts.getOrNull(0)?.lowercase(Locale.US)?.ifBlank { "pinch_out" } ?: "pinch_out"
-                    val rawArg = parts.getOrElse(1) { "" }.trim()
+                    val rest = parts.drop(1).map { it.trim() }.filter { it.isNotBlank() }
                     val arg = if (mode in setOf("pinch_in", "pinch_out", "zoom_in", "zoom_out")) {
-                        (parseIntensityArg(rawArg) ?: 1.0f).toString()
+                        (parseIntensityArg(rest.firstOrNull().orEmpty()) ?: 1.0f).toString()
+                    } else if (rest.isNotEmpty()) {
+                        rest.joinToString("|")
                     } else {
-                        rawArg.ifBlank { "1.0" }
+                        "1.0"
                     }
                     commands.add(ParsedSystemCommand(SystemIntentKind.MULTI_TOUCH, mode, arg))
+                }
+                "TAP_AT" -> {
+                    val x = parts.getOrNull(0)?.removeSuffix("%")?.toFloatOrNull()
+                    val y = parts.getOrNull(1)?.removeSuffix("%")?.toFloatOrNull()
+                    val count = parts.getOrNull(2)?.toIntOrNull()?.coerceIn(1, 5) ?: 1
+                    val holdMs = parts.getOrNull(3)?.toLongOrNull()?.coerceIn(40L, 5_000L) ?: 55L
+                    if (x != null && y != null) {
+                        commands.add(ParsedSystemCommand(SystemIntentKind.TAP_AT, "$x|$y", "$count|$holdMs"))
+                    }
+                }
+                "SWIPE" -> {
+                    val sx = parts.getOrNull(0)?.removeSuffix("%")?.toFloatOrNull()
+                    val sy = parts.getOrNull(1)?.removeSuffix("%")?.toFloatOrNull()
+                    val ex = parts.getOrNull(2)?.removeSuffix("%")?.toFloatOrNull()
+                    val ey = parts.getOrNull(3)?.removeSuffix("%")?.toFloatOrNull()
+                    val durMs = parts.getOrNull(4)?.toLongOrNull()?.coerceIn(80L, 2_500L) ?: 280L
+                    if (sx != null && sy != null && ex != null && ey != null) {
+                        commands.add(ParsedSystemCommand(SystemIntentKind.SWIPE_COORDS, "$sx|$sy|$ex|$ey", durMs.toString()))
+                    }
+                }
+                "WAIT" -> {
+                    val ms = parts.firstOrNull()?.toLongOrNull()?.coerceIn(100L, 10_000L) ?: 1_000L
+                    commands.add(ParsedSystemCommand(SystemIntentKind.UI_WAIT, ms.toString()))
                 }
                 "FREE_SCROLL" -> {
                     val dir = parts.getOrNull(0)?.lowercase(Locale.US)?.ifBlank { "down" } ?: "down"
@@ -2571,9 +2782,7 @@ object JarvisSystemAssistant {
                 "GESTURE" -> {
                     val mode = parts.getOrNull(0)?.lowercase(Locale.US)?.trim().orEmpty()
                     if (mode.isNotBlank()) {
-                        val p1 = parts.getOrNull(1)?.trim().orEmpty()
-                        val p2 = parts.getOrNull(2)?.trim().orEmpty()
-                        val arg = if (p2.isNotBlank()) "$p1|$p2" else p1
+                        val arg = parts.drop(1).map { it.trim() }.filter { it.isNotBlank() }.joinToString("|")
                         commands.add(ParsedSystemCommand(SystemIntentKind.PERFORM_GESTURE, mode, arg))
                     }
                 }
@@ -2783,6 +2992,12 @@ object JarvisSystemAssistant {
             SystemIntentKind.SET_ALARM -> {
                 val h = command.hour ?: 7
                 val m = command.minute ?: 0
+                val displayH = when {
+                    h == 0 -> 12
+                    h > 12 -> h - 12
+                    else -> h
+                }
+                val suffix = if (h >= 12) "PM" else "AM"
                 val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
                     putExtra(AlarmClock.EXTRA_HOUR, h)
                     putExtra(AlarmClock.EXTRA_MINUTES, m)
@@ -2792,13 +3007,18 @@ object JarvisSystemAssistant {
                 launchIntent(
                     context = context,
                     intent = intent,
-                    successReply = "Alarm set for ${"%02d:%02d".format(h, m)}, Sir.",
+                    successReply = "Alarm set for $displayH:${"%02d".format(m)} $suffix, Rocky.",
                     failureReply = "No Clock alarm handler is available on this device, Sir.",
                     actionLabel = "System Alarm"
                 )
             }
             SystemIntentKind.SET_TIMER -> {
                 val secs = command.durationSeconds ?: 60
+                val spokenDuration = when {
+                    secs >= 3600 && secs % 3600 == 0 -> "${secs / 3600} hour${if (secs == 3600) "" else "s"}"
+                    secs >= 60 && secs % 60 == 0 -> "${secs / 60} minute${if (secs == 60) "" else "s"}"
+                    else -> "$secs seconds"
+                }
                 val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
                     putExtra(AlarmClock.EXTRA_LENGTH, secs)
                     putExtra(AlarmClock.EXTRA_MESSAGE, command.primaryArg.ifBlank { "ZYRAX Timer" })
@@ -2807,7 +3027,7 @@ object JarvisSystemAssistant {
                 launchIntent(
                     context = context,
                     intent = intent,
-                    successReply = "Timer started for $secs seconds, Sir.",
+                    successReply = "Timer started for $spokenDuration, Rocky.",
                     failureReply = "No Clock timer handler is available on this device, Sir.",
                     actionLabel = "System Timer"
                 )
@@ -3047,8 +3267,9 @@ object JarvisSystemAssistant {
                         actionLabel = "Screen Helper Needed"
                     )
                 } else {
-                    val mode = command.primaryArg.lowercase(Locale.US)
-                    val parsedLevel = parseIntensityArg(command.secondaryArg) ?: 1.0f
+                    val mode = command.primaryArg.lowercase(Locale.US).trim()
+                    val subParts = command.secondaryArg.split("|").map { it.trim() }
+                    val parsedLevel = parseIntensityArg(subParts.firstOrNull().orEmpty()) ?: 1.0f
                     val outcome = when {
                         mode == "pinch_out" || mode == "zoom_in" ->
                             JarvisAccessibilityClient.performPinchZoom(context, zoomIn = true, intensity = parsedLevel)
@@ -3056,12 +3277,60 @@ object JarvisSystemAssistant {
                             JarvisAccessibilityClient.performPinchZoom(context, zoomIn = false, intensity = parsedLevel)
                         mode.startsWith("two_finger_scroll_") ->
                             JarvisAccessibilityClient.performTwoFingerScroll(context, mode.removePrefix("two_finger_scroll_"))
+                        mode == "multi_finger_double_tap" ->
+                            JarvisAccessibilityClient.performMultiFingerDoubleTap(context, subParts.firstOrNull()?.toIntOrNull() ?: 2)
+                        mode == "multi_finger_long_press" -> {
+                            val count = subParts.getOrNull(0)?.toIntOrNull() ?: 2
+                            val durMs = subParts.getOrNull(1)?.toLongOrNull() ?: 750L
+                            JarvisAccessibilityClient.performMultiFingerLongPress(context, count, durMs)
+                        }
+                        mode == "multi_finger_pinch" -> {
+                            val count = subParts.getOrNull(0)?.toIntOrNull() ?: 4
+                            val spread = subParts.getOrNull(1)?.toBooleanStrictOrNull() ?: false
+                            val intensity = subParts.getOrNull(2)?.toFloatOrNull() ?: 1.0f
+                            JarvisAccessibilityClient.performMultiFingerPinch(context, count, spread, intensity)
+                        }
+                        mode == "multi_point_tap" || mode == "chord_tap" ->
+                            JarvisAccessibilityClient.performMultiPointChordTap(context, subParts.filter { it.isNotBlank() })
                         mode == "multi_finger_tap" ->
-                            JarvisAccessibilityClient.performMultiFingerTap(context, command.secondaryArg.toIntOrNull() ?: 2)
+                            JarvisAccessibilityClient.performMultiFingerTap(context, subParts.firstOrNull()?.toIntOrNull() ?: 2)
                         else -> JarvisAccessibilityClient.performMultiFingerTap(context, 2)
                     }
                     SystemExecutionResult(true, outcome.message, "Multi-Touch", outcome.success)
                 }
+            }
+            SystemIntentKind.TAP_AT -> {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
+                    SystemExecutionResult(true, screenHelperStatusMessage(context, "tap that coordinate on screen"), "Screen Helper Needed")
+                } else {
+                    val xy = command.primaryArg.split("|")
+                    val x = xy.getOrNull(0)?.toFloatOrNull() ?: 50f
+                    val y = xy.getOrNull(1)?.toFloatOrNull() ?: 50f
+                    val extras = command.secondaryArg.split("|")
+                    val count = extras.getOrNull(0)?.toIntOrNull() ?: 1
+                    val holdMs = extras.getOrNull(1)?.toLongOrNull() ?: 55L
+                    val outcome = JarvisAccessibilityClient.tapAtPercent(context, x, y, count, holdMs)
+                    SystemExecutionResult(true, outcome.message, "Coordinate Tap", outcome.success)
+                }
+            }
+            SystemIntentKind.SWIPE_COORDS -> {
+                if (!JarvisAccessibilityClient.ensureConnected(context)) {
+                    SystemExecutionResult(true, screenHelperStatusMessage(context, "swipe on screen"), "Screen Helper Needed")
+                } else {
+                    val coords = command.primaryArg.split("|")
+                    val sx = coords.getOrNull(0)?.toFloatOrNull() ?: 50f
+                    val sy = coords.getOrNull(1)?.toFloatOrNull() ?: 60f
+                    val ex = coords.getOrNull(2)?.toFloatOrNull() ?: 50f
+                    val ey = coords.getOrNull(3)?.toFloatOrNull() ?: 25f
+                    val durMs = command.secondaryArg.toLongOrNull() ?: 280L
+                    val outcome = JarvisAccessibilityClient.swipePercent(context, sx, sy, ex, ey, durMs)
+                    SystemExecutionResult(true, outcome.message, "Coordinate Swipe", outcome.success)
+                }
+            }
+            SystemIntentKind.UI_WAIT -> {
+                val ms = (command.primaryArg.toLongOrNull() ?: 1_000L).coerceIn(100L, 10_000L)
+                kotlinx.coroutines.delay(ms)
+                SystemExecutionResult(true, "Paused ${ms}ms.", "UI Wait", true)
             }
             SystemIntentKind.FREE_ROAM_SCROLL -> {
                 if (!JarvisAccessibilityClient.ensureConnected(context)) {
@@ -3222,15 +3491,30 @@ object JarvisSystemAssistant {
         if (!JarvisAccessibilityClient.ensureConnected(context)) {
             return SystemExecutionResult(true, "Turn on Screen Helper in Home or Settings first, Sir, so I can execute that gesture.", "Screen Helper Needed")
         }
-        val parts = arg.split("|", limit = 2)
+        val parts = arg.split("|")
         val p1 = parts.getOrElse(0) { "" }.trim()
         val p2 = parts.getOrElse(1) { "" }.trim()
+        val p3 = parts.getOrElse(2) { "" }.trim()
         val outcome = when (mode.lowercase(Locale.US).trim()) {
             "pull_refresh" -> JarvisAccessibilityClient.performPullToRefresh(context)
             "fling" -> JarvisAccessibilityClient.performFlingGesture(context, p1.ifBlank { "down" }, p2)
+            "arc_swipe" -> JarvisAccessibilityClient.performArcSwipe(context, p1.ifBlank { "right" }, p2)
+            "long_press_custom" -> JarvisAccessibilityClient.performLongPressCustom(context, p1, p2.toLongOrNull() ?: 800L)
+            "one_finger_zoom" -> {
+                val zoomIn = !p1.equals("out", ignoreCase = true) && !p1.equals("up", ignoreCase = true)
+                val intensity = p2.toFloatOrNull() ?: 1.0f
+                JarvisAccessibilityClient.performOneFingerZoom(context, zoomIn, intensity)
+            }
             "rotate_cw" -> JarvisAccessibilityClient.performTwoFingerRotate(context, clockwise = true, angleDegrees = p1.toFloatOrNull() ?: 90f)
             "rotate_ccw" -> JarvisAccessibilityClient.performTwoFingerRotate(context, clockwise = false, angleDegrees = p1.toFloatOrNull() ?: 90f)
             "three_finger_swipe" -> JarvisAccessibilityClient.performThreeFingerSwipe(context, p1.ifBlank { "down" })
+            "multi_finger_swipe" -> JarvisAccessibilityClient.performMultiFingerSwipe(context, p1.toIntOrNull() ?: 3, p2.ifBlank { "down" })
+            "multi_finger_pinch" -> JarvisAccessibilityClient.performMultiFingerPinch(
+                context,
+                p1.toIntOrNull() ?: 4,
+                p2.toBooleanStrictOrNull() ?: false,
+                p3.toFloatOrNull() ?: 1.0f
+            )
             "four_finger_spread" -> JarvisAccessibilityClient.performFourFingerPinch(context, spread = true)
             "four_finger_pinch" -> JarvisAccessibilityClient.performFourFingerPinch(context, spread = false)
             "edge_swipe" -> JarvisAccessibilityClient.performEdgeSwipe(context, p1.ifBlank { "left" })

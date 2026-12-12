@@ -70,6 +70,16 @@ internal object JarvisA11yBridgeContract {
     const val METHOD_EDGE_SWIPE = "edge_swipe"
     const val METHOD_HOLD_AND_DRAG = "hold_and_drag"
     const val METHOD_SHAPE_GESTURE = "shape_gesture"
+    const val METHOD_TAP_AT_PERCENT = "tap_at_percent"
+    const val METHOD_SWIPE_PERCENT = "swipe_percent"
+    const val METHOD_ARC_SWIPE = "arc_swipe"
+    const val METHOD_LONG_PRESS_CUSTOM = "long_press_custom"
+    const val METHOD_ONE_FINGER_ZOOM = "one_finger_zoom"
+    const val METHOD_MULTI_FINGER_DOUBLE_TAP = "multi_finger_double_tap"
+    const val METHOD_MULTI_FINGER_LONG_PRESS = "multi_finger_long_press"
+    const val METHOD_MULTI_POINT_CHORD_TAP = "multi_point_chord_tap"
+    const val METHOD_MULTI_FINGER_SWIPE = "multi_finger_swipe"
+    const val METHOD_MULTI_FINGER_PINCH = "multi_finger_pinch"
     const val METHOD_QS_TILE = "qs_tile"
     const val METHOD_CLOSE_SETTINGS = "close_settings"
     const val METHOD_TOGGLE_SETTING_SWITCH = "toggle_setting_switch"
@@ -144,6 +154,12 @@ internal object JarvisA11yBridgeContract {
     const val KEY_TIMEOUT_MS = "timeout_ms"
     const val KEY_DOTS = "dots"
     const val KEY_INTENT = "intent"
+    const val KEY_X_PCT = "x_pct"
+    const val KEY_Y_PCT = "y_pct"
+    const val KEY_END_X_PCT = "end_x_pct"
+    const val KEY_END_Y_PCT = "end_y_pct"
+    const val KEY_TAP_COUNT = "tap_count"
+    const val KEY_TARGETS = "targets"
 
     // Form vault fields
     const val KEY_PROF_FULL_NAME = "prof_full_name"
@@ -701,6 +717,93 @@ class JarvisAccessibilityBridgeProvider : ContentProvider() {
                 val region = params.getString(JarvisA11yBridgeContract.KEY_TARGET).orEmpty()
                 with(JarvisA11yBridgeContract) {
                     (svc?.performShapeGesture(shape, region) ?: disconnectedResult()).toBundle()
+                }
+            }
+
+            JarvisA11yBridgeContract.METHOD_TAP_AT_PERCENT -> {
+                val x = params.getFloat(JarvisA11yBridgeContract.KEY_X_PCT, 50f)
+                val y = params.getFloat(JarvisA11yBridgeContract.KEY_Y_PCT, 50f)
+                val count = params.getInt(JarvisA11yBridgeContract.KEY_TAP_COUNT, 1)
+                val holdMs = params.getLong(JarvisA11yBridgeContract.KEY_DURATION_MS, 55L)
+                with(JarvisA11yBridgeContract) {
+                    (svc?.tapAtPercent(x, y, count, holdMs) ?: disconnectedResult()).toBundle()
+                }
+            }
+
+            JarvisA11yBridgeContract.METHOD_SWIPE_PERCENT -> {
+                val sx = params.getFloat(JarvisA11yBridgeContract.KEY_X_PCT, 50f)
+                val sy = params.getFloat(JarvisA11yBridgeContract.KEY_Y_PCT, 60f)
+                val ex = params.getFloat(JarvisA11yBridgeContract.KEY_END_X_PCT, 50f)
+                val ey = params.getFloat(JarvisA11yBridgeContract.KEY_END_Y_PCT, 25f)
+                val dur = params.getLong(JarvisA11yBridgeContract.KEY_DURATION_MS, 280L)
+                with(JarvisA11yBridgeContract) {
+                    (svc?.swipePercent(sx, sy, ex, ey, dur) ?: disconnectedResult()).toBundle()
+                }
+            }
+
+            JarvisA11yBridgeContract.METHOD_ARC_SWIPE -> {
+                val dir = params.getString(JarvisA11yBridgeContract.KEY_DIRECTION).orEmpty()
+                val region = params.getString(JarvisA11yBridgeContract.KEY_TARGET).orEmpty()
+                with(JarvisA11yBridgeContract) {
+                    (svc?.performArcSwipe(dir, region) ?: disconnectedResult()).toBundle()
+                }
+            }
+
+            JarvisA11yBridgeContract.METHOD_LONG_PRESS_CUSTOM -> {
+                val target = params.getString(JarvisA11yBridgeContract.KEY_TARGET).orEmpty()
+                val dur = params.getLong(JarvisA11yBridgeContract.KEY_DURATION_MS, 800L)
+                with(JarvisA11yBridgeContract) {
+                    (svc?.performLongPressCustom(target, dur) ?: disconnectedResult()).toBundle()
+                }
+            }
+
+            JarvisA11yBridgeContract.METHOD_ONE_FINGER_ZOOM -> {
+                val zoomIn = params.getBoolean(JarvisA11yBridgeContract.KEY_ZOOM_IN, true)
+                val intensity = params.getFloat(JarvisA11yBridgeContract.KEY_INTENSITY, 1.0f)
+                val res = if (svc == null) {
+                    disconnectedResult()
+                } else {
+                    runSuspendBridgeAction(method, appCtx) { svc.performOneFingerZoom(zoomIn, intensity) }
+                }
+                with(JarvisA11yBridgeContract) { res.toBundle() }
+            }
+
+            JarvisA11yBridgeContract.METHOD_MULTI_FINGER_DOUBLE_TAP -> {
+                val count = params.getInt(JarvisA11yBridgeContract.KEY_FINGER_COUNT, 2)
+                with(JarvisA11yBridgeContract) {
+                    (svc?.performMultiFingerDoubleTap(count) ?: disconnectedResult()).toBundle()
+                }
+            }
+
+            JarvisA11yBridgeContract.METHOD_MULTI_FINGER_LONG_PRESS -> {
+                val count = params.getInt(JarvisA11yBridgeContract.KEY_FINGER_COUNT, 2)
+                val dur = params.getLong(JarvisA11yBridgeContract.KEY_DURATION_MS, 700L)
+                with(JarvisA11yBridgeContract) {
+                    (svc?.performMultiFingerLongPress(count, dur) ?: disconnectedResult()).toBundle()
+                }
+            }
+
+            JarvisA11yBridgeContract.METHOD_MULTI_POINT_CHORD_TAP -> {
+                val targets = params.getStringArrayList(JarvisA11yBridgeContract.KEY_TARGETS).orEmpty()
+                with(JarvisA11yBridgeContract) {
+                    (svc?.performMultiPointChordTap(targets) ?: disconnectedResult()).toBundle()
+                }
+            }
+
+            JarvisA11yBridgeContract.METHOD_MULTI_FINGER_SWIPE -> {
+                val count = params.getInt(JarvisA11yBridgeContract.KEY_FINGER_COUNT, 3)
+                val dir = params.getString(JarvisA11yBridgeContract.KEY_DIRECTION).orEmpty()
+                with(JarvisA11yBridgeContract) {
+                    (svc?.performMultiFingerSwipe(count, dir) ?: disconnectedResult()).toBundle()
+                }
+            }
+
+            JarvisA11yBridgeContract.METHOD_MULTI_FINGER_PINCH -> {
+                val count = params.getInt(JarvisA11yBridgeContract.KEY_FINGER_COUNT, 4)
+                val spread = params.getBoolean(JarvisA11yBridgeContract.KEY_SPREAD, false)
+                val intensity = params.getFloat(JarvisA11yBridgeContract.KEY_INTENSITY, 1.0f)
+                with(JarvisA11yBridgeContract) {
+                    (svc?.performMultiFingerPinch(count, spread, intensity) ?: disconnectedResult()).toBundle()
                 }
             }
 

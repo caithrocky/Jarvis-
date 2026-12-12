@@ -12,6 +12,7 @@ import com.example.assistant.MemoryConsolidator
 import com.example.assistant.MusicAppChoice
 import com.example.assistant.MusicAssistantEngine
 import com.example.assistant.ParsedSystemCommand
+import com.example.assistant.ScheduledAutomationEngine
 import com.example.assistant.ScreenNodeMatcher
 import com.example.assistant.SearchEffectCategory
 import com.example.assistant.SearchFeedbackCatalog
@@ -1185,9 +1186,9 @@ class JarvisEngineUnitTest {
 
     @Test
     fun `autonomous loop caps steps below 15 and blocks unrequested system or settings meddling`() {
-        assertEquals(5, JarvisCommandCoordinator.computeMaxStepsForGoal("scroll down"))
+        assertEquals(7, JarvisCommandCoordinator.computeMaxStepsForGoal("scroll down"))
         assertEquals(
-            8,
+            12,
             JarvisCommandCoordinator.computeMaxStepsForGoal(
                 "open WhatsApp and find Alex and message him I am running late"
             )
@@ -1786,4 +1787,112 @@ class JarvisEngineUnitTest {
         assertTrue(JarvisCommandCoordinator.isOnlineOrKnowledgeQuery("did you understand what I just said"))
         assertFalse(JarvisCommandCoordinator.looksLikeDeviceTaskRequest("did you understand what I just said"))
     }
+
+    @Test
+    fun `natural alarms timers and arbitrary scheduled tasks parse accurately`() {
+        val alarmNew = JarvisSystemAssistant.parseCommands("create a new alarm for 7 am")
+        assertEquals(SystemIntentKind.SET_ALARM, alarmNew.first().kind)
+        assertEquals(7, alarmNew.first().hour)
+        assertEquals(0, alarmNew.first().minute)
+
+        val alarmHalf = JarvisSystemAssistant.parseCommands("add alarm half past 6 pm")
+        assertEquals(SystemIntentKind.SET_ALARM, alarmHalf.first().kind)
+        assertEquals(18, alarmHalf.first().hour)
+        assertEquals(30, alarmHalf.first().minute)
+
+        val timerShort = JarvisSystemAssistant.parseCommands("5 minute timer")
+        assertEquals(SystemIntentKind.SET_TIMER, timerShort.first().kind)
+        assertEquals(300, timerShort.first().durationSeconds)
+
+        val timerCountdown = JarvisSystemAssistant.parseCommands("countdown 90 seconds")
+        assertEquals(SystemIntentKind.SET_TIMER, timerCountdown.first().kind)
+        assertEquals(90, timerCountdown.first().durationSeconds)
+
+        val schedRelative = ScheduledAutomationEngine.parseScheduleCommand("in 15 minutes turn off wifi")
+        assertNotNull(schedRelative)
+        assertTrue(schedRelative!!.commandPrompt.contains("turn off wifi", ignoreCase = true))
+
+        val schedDaily = ScheduledAutomationEngine.parseScheduleCommand("every morning at 7 give me my daily briefing")
+        assertNotNull(schedDaily)
+        assertTrue(schedDaily!!.repeatDaily)
+
+        val schedHistorical = ScheduledAutomationEngine.parseScheduleCommand("what happened at 7 pm yesterday?")
+        assertNull(schedHistorical)
+    }
+
+    @Test
+    fun `expanded single and multi touch gestures and ai action tags parse cleanly`() {
+        assertEquals(
+            SystemIntentKind.MULTI_TOUCH,
+            JarvisSystemAssistant.parseCommands("5-finger tap").first().kind
+        )
+        assertEquals(
+            "multi_finger_double_tap",
+            JarvisSystemAssistant.parseCommands("2-finger double tap").first().primaryArg
+        )
+        assertEquals(
+            "multi_finger_pinch",
+            JarvisSystemAssistant.parseCommands("3-finger pinch").first().primaryArg
+        )
+        assertEquals(
+            "three_finger_swipe",
+            JarvisSystemAssistant.parseCommands("three-finger swipe down").first().primaryArg
+        )
+        assertEquals(
+            "multi_finger_swipe",
+            JarvisSystemAssistant.parseCommands("4-finger swipe left").first().primaryArg
+        )
+        assertEquals(
+            SystemIntentKind.TAP_AT,
+            JarvisSystemAssistant.parseCommands("tap at 45%, 72%").first().kind
+        )
+        assertEquals(
+            SystemIntentKind.SWIPE_COORDS,
+            JarvisSystemAssistant.parseCommands("swipe from 20%,80% to 80%,20%").first().kind
+        )
+        assertEquals(
+            SystemIntentKind.UI_WAIT,
+            JarvisSystemAssistant.parseCommands("wait 2 seconds").first().kind
+        )
+        assertEquals(
+            "shape",
+            JarvisSystemAssistant.parseCommands("draw a heart").first().primaryArg
+        )
+        assertEquals(
+            "one_finger_zoom",
+            JarvisSystemAssistant.parseCommands("one finger zoom in").first().primaryArg
+        )
+
+        val (_, extracted) = JarvisSystemAssistant.extractAndStripAiActions(
+            "[ACTION:TAP_AT|30|65] [ACTION:WAIT|800] [ACTION:SWIPE|20|80|80|20|300]"
+        )
+        assertEquals(3, extracted.size)
+        assertEquals(SystemIntentKind.TAP_AT, extracted[0].kind)
+        assertEquals(SystemIntentKind.UI_WAIT, extracted[1].kind)
+        assertEquals(SystemIntentKind.SWIPE_COORDS, extracted[2].kind)
+    }
+
+    @Test
+    fun `search promise detection catches empty search promises and allows indirect intent cues`() {
+        assertTrue(JarvisCommandCoordinator.isSearchPromiseWithoutResults("Sure, let me search that for you right now."))
+        assertTrue(JarvisCommandCoordinator.isSearchPromiseWithoutResults("I'll look that up online for you."))
+        assertFalse(
+            JarvisCommandCoordinator.isSearchPromiseWithoutResults(
+                "Here is the live summary from Wikipedia: https://en.wikipedia.org/wiki/Bitcoin shows Bitcoin is a decentralized digital currency."
+            )
+        )
+        assertTrue(
+            JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                "my eyes hurt looking at this screen",
+                ParsedSystemCommand(SystemIntentKind.DEVICE_SETTING_CONTROL, "dark_theme", "on")
+            )
+        )
+        assertFalse(
+            JarvisCommandCoordinator.isAiActionAllowedForPrompt(
+                "how does Pine Script calculate EMA?",
+                ParsedSystemCommand(SystemIntentKind.TAP_AT, "50|50")
+            )
+        )
+    }
 }
+

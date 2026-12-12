@@ -3,10 +3,12 @@ package com.example.assistant
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import com.example.JarvisApplication
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Executes due scheduled voice/AI automations when woken by AlarmManager.
@@ -20,10 +22,23 @@ class ScheduledAutomationReceiver : BroadcastReceiver() {
 
         val app = context.applicationContext as? JarvisApplication ?: return
         val pendingResult = goAsync()
+        val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = runCatching {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JarvisAI::ScheduledTaskWake")?.apply {
+                setReferenceCounted(false)
+                acquire(120_000L)
+            }
+        }.getOrNull()
+
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                app.commandCoordinator.executeScheduledAutomationById(taskId)
+                withTimeoutOrNull(95_000L) {
+                    app.commandCoordinator.executeScheduledAutomationById(taskId)
+                }
             } finally {
+                runCatching {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                }
                 pendingResult.finish()
             }
         }

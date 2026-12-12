@@ -856,6 +856,146 @@ object JarvisAccessibilityClient {
         }
     }
 
+    suspend fun tapAtPercent(
+        context: Context,
+        xPercent: Float,
+        yPercent: Float,
+        tapCount: Int = 1,
+        holdMs: Long = 55L
+    ): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.tapAtPercent(xPercent, yPercent, tapCount, holdMs)
+        val args = Bundle().apply {
+            putFloat(JarvisA11yBridgeContract.KEY_X_PCT, xPercent)
+            putFloat(JarvisA11yBridgeContract.KEY_Y_PCT, yPercent)
+            putInt(JarvisA11yBridgeContract.KEY_TAP_COUNT, tapCount)
+            putLong(JarvisA11yBridgeContract.KEY_DURATION_MS, holdMs)
+        }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_TAP_AT_PERCENT, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun swipePercent(
+        context: Context,
+        startXPercent: Float,
+        startYPercent: Float,
+        endXPercent: Float,
+        endYPercent: Float,
+        durationMs: Long = 280L
+    ): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.swipePercent(startXPercent, startYPercent, endXPercent, endYPercent, durationMs)
+        val args = Bundle().apply {
+            putFloat(JarvisA11yBridgeContract.KEY_X_PCT, startXPercent)
+            putFloat(JarvisA11yBridgeContract.KEY_Y_PCT, startYPercent)
+            putFloat(JarvisA11yBridgeContract.KEY_END_X_PCT, endXPercent)
+            putFloat(JarvisA11yBridgeContract.KEY_END_Y_PCT, endYPercent)
+            putLong(JarvisA11yBridgeContract.KEY_DURATION_MS, durationMs)
+        }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_SWIPE_PERCENT, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun performArcSwipe(context: Context, direction: String, regionSpec: String = ""): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.performArcSwipe(direction, regionSpec)
+        val args = Bundle().apply {
+            putString(JarvisA11yBridgeContract.KEY_DIRECTION, direction)
+            putString(JarvisA11yBridgeContract.KEY_TARGET, regionSpec)
+        }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_ARC_SWIPE, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun performLongPressCustom(context: Context, targetSpec: String, durationMs: Long = 800L): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.performLongPressCustom(targetSpec, durationMs)
+        val args = Bundle().apply {
+            putString(JarvisA11yBridgeContract.KEY_TARGET, targetSpec)
+            putLong(JarvisA11yBridgeContract.KEY_DURATION_MS, durationMs)
+        }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_LONG_PRESS_CUSTOM, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun performOneFingerZoom(context: Context, zoomIn: Boolean, intensity: Float = 1.0f): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.performOneFingerZoom(zoomIn, intensity)
+        val args = Bundle().apply {
+            putBoolean(JarvisA11yBridgeContract.KEY_ZOOM_IN, zoomIn)
+            putFloat(JarvisA11yBridgeContract.KEY_INTENSITY, intensity)
+        }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_ONE_FINGER_ZOOM, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun performMultiFingerDoubleTap(context: Context, fingerCount: Int = 2): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.performMultiFingerDoubleTap(fingerCount)
+        val args = Bundle().apply { putInt(JarvisA11yBridgeContract.KEY_FINGER_COUNT, fingerCount) }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_MULTI_FINGER_DOUBLE_TAP, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun performMultiFingerLongPress(context: Context, fingerCount: Int = 2, durationMs: Long = 700L): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.performMultiFingerLongPress(fingerCount, durationMs)
+        val args = Bundle().apply {
+            putInt(JarvisA11yBridgeContract.KEY_FINGER_COUNT, fingerCount)
+            putLong(JarvisA11yBridgeContract.KEY_DURATION_MS, durationMs)
+        }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_MULTI_FINGER_LONG_PRESS, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun performMultiPointChordTap(context: Context, targets: List<String>): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.performMultiPointChordTap(targets)
+        val args = Bundle().apply {
+            putStringArrayList(JarvisA11yBridgeContract.KEY_TARGETS, ArrayList(targets))
+        }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_MULTI_POINT_CHORD_TAP, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun performMultiFingerSwipe(context: Context, fingerCount: Int = 3, direction: String = "down"): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.performMultiFingerSwipe(fingerCount, direction)
+        val args = Bundle().apply {
+            putInt(JarvisA11yBridgeContract.KEY_FINGER_COUNT, fingerCount)
+            putString(JarvisA11yBridgeContract.KEY_DIRECTION, direction)
+        }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_MULTI_FINGER_SWIPE, args).toScreenActionResult()
+        }
+    }
+
+    suspend fun performMultiFingerPinch(
+        context: Context,
+        fingerCount: Int = 4,
+        spread: Boolean = false,
+        intensity: Float = 1.0f
+    ): ScreenActionResult {
+        val local = JarvisAccessibilityService.activeInstance()
+        if (local != null) return local.performMultiFingerPinch(fingerCount, spread, intensity)
+        val args = Bundle().apply {
+            putInt(JarvisA11yBridgeContract.KEY_FINGER_COUNT, fingerCount)
+            putBoolean(JarvisA11yBridgeContract.KEY_SPREAD, spread)
+            putFloat(JarvisA11yBridgeContract.KEY_INTENSITY, intensity)
+        }
+        return with(JarvisA11yBridgeContract) {
+            callIpc(context, METHOD_MULTI_FINGER_PINCH, args).toScreenActionResult()
+        }
+    }
+
     suspend fun toggleQuickSettingsTile(
         context: Context,
         keywords: List<String>,
