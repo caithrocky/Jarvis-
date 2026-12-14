@@ -1584,6 +1584,7 @@ class JarvisVoiceEngine(
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBuf <= 0) {
+                kotlinx.coroutines.delay(450L)
                 mainHandler.post { startDirectRecognizerSession() }
                 return@launch
             }
@@ -1601,6 +1602,7 @@ class JarvisVoiceEngine(
 
             if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
                 runCatching { recorder?.release() }
+                kotlinx.coroutines.delay(450L)
                 mainHandler.post { startDirectRecognizerSession() }
                 return@launch
             }
@@ -1703,13 +1705,17 @@ class JarvisVoiceEngine(
 
                     vad.updateAmbientRms(rawRms)
 
-                    // Genuine Offline Vosk STT path when internet is offline & Vosk model is installed
-                    val voskDir = if (!isNetworkConnected()) offlineModelManager?.getVoskModelDirIfReady() else null
+                    // Local Vosk standby works both offline and online (always-on private hotword detection without Google background throttling)
+                    val voskDir = offlineModelManager?.getVoskModelDirIfReady()
                     if (voskDir != null) {
                         if (!voskStandbyPrepared) {
                             voskStandbyPrepared = voskOfflineStt.prepareSession(voskDir)
                             if (voskStandbyPrepared && _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY) {
-                                _statusDetail.value = "Offline Voice (Vosk) • Listening for \"Hey ZYRAX\""
+                                _statusDetail.value = if (isNetworkConnected()) {
+                                    "Local Hotword (Vosk) • Listening for \"Hey ZYRAX\""
+                                } else {
+                                    "Offline Voice (Vosk) • Listening for \"Hey ZYRAX\""
+                                }
                             }
                         }
                         if (voskStandbyPrepared) {
@@ -1806,7 +1812,8 @@ class JarvisVoiceEngine(
                     }
                 }
             } catch (_: Throwable) {
-                // Recover cleanly via watchdog/handoff
+                // Recover cleanly via watchdog/handoff with brief backoff
+                kotlinx.coroutines.delay(350L)
             } finally {
                 runCatching { pipeStream?.close() }
                 isPipeSessionActive = false

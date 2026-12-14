@@ -31,9 +31,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FlashlightOff
+import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
@@ -95,7 +99,8 @@ fun HomeDashboardScreen(
     onTriggerSuggestion: (FuturisticMissionSuggestion) -> Unit,
     onRunAutomationNow: (ScheduledAutomationEntity) -> Unit,
     onDeleteAutomation: (Long) -> Unit,
-    onOpenScreenHelperDialog: () -> Unit = {}
+    onOpenScreenHelperDialog: () -> Unit = {},
+    onToggleTorch: () -> Unit = {}
 ) {
     val triggerVoice = {
         if (!hasMicPermission) onRequestMicPermission() else onOrbTap()
@@ -568,6 +573,79 @@ fun HomeDashboardScreen(
                                             }
                                         }
                                     }
+                                }
+                            }
+                            // Next-Gen AR Vision Eyes, Neural Hub (500MB+ Core & Modes), and Flashlight Torch Pill Bar
+                            val modeBadge = com.example.assistant.ZyraxCognitiveMode.fromId(settings.cognitiveModeId).shortBadge
+                            val footprintMb = com.example.assistant.OfflineModelManager.formatMb(
+                                uiState.offlineModelsState.totalFootprintBytes
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color(0x4709224D))
+                                        .border(1.dp, ArcCyan.copy(alpha = 0.42f), RoundedCornerShape(16.dp))
+                                        .clickable { onNavigate(JarvisSection.VISION) }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                                        .testTag("home_vision_eyes_btn"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(Icons.Filled.Visibility, contentDescription = null, tint = ArcCyan, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Vision Eyes", style = MaterialTheme.typography.labelLarge, color = Color.White, maxLines = 1)
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color(0x4709224D))
+                                        .border(1.dp, SoftViolet.copy(alpha = 0.48f), RoundedCornerShape(16.dp))
+                                        .clickable { onNavigate(JarvisSection.NEURAL_HUB) }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                                        .testTag("home_neural_hub_btn"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(Icons.Filled.Hub, contentDescription = null, tint = SoftViolet, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "$modeBadge • $footprintMb",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(if (uiState.torchEnabled) Color(0x55F59E0B) else Color(0x4709224D))
+                                        .border(
+                                            1.dp,
+                                            if (uiState.torchEnabled) WarningAmber else ArcCyan.copy(alpha = 0.35f),
+                                            RoundedCornerShape(16.dp)
+                                        )
+                                        .clickable(onClick = onToggleTorch)
+                                        .testTag("home_torch_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = if (uiState.torchEnabled) Icons.Filled.FlashlightOn else Icons.Filled.FlashlightOff,
+                                        contentDescription = "Toggle flashlight",
+                                        tint = if (uiState.torchEnabled) WarningAmber else Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
                                 }
                             }
                         }

@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,9 +29,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -35,6 +43,8 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -89,12 +99,27 @@ fun JarvisChatScreen(
     onClearMemories: () -> Unit,
     onClearSummary: () -> Unit = {},
     onExportMemoriesText: () -> String,
-    onClearChat: () -> Unit
+    onClearChat: () -> Unit,
+    onAttachDocument: (Uri) -> Unit = {},
+    onAttachMedia: (Uri) -> Unit = {},
+    onClearAttachment: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val jc = LocalJarvisColors.current
     var showMemoryDialog by remember { mutableStateOf(false) }
+    var showAttachMenu by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+
+    val docPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onAttachDocument(uri)
+    }
+    val mediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) onAttachMedia(uri)
+    }
 
     LaunchedEffect(messages.size, uiState.streamingReply) {
         if (messages.isNotEmpty()) {
@@ -245,7 +270,54 @@ fun JarvisChatScreen(
             }
         }
 
-        // Pure Oral Voice Control Dock (zero typing)
+        // Attached File / Media Context Chip (if attached)
+        uiState.attachedContextLabel?.let { attachLabel ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0x3310264C))
+                    .border(1.dp, ArcCyan.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AttachFile,
+                        contentDescription = null,
+                        tint = ArcCyan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Attached: $attachLabel",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ArcCyan,
+                        maxLines = 1
+                    )
+                }
+                IconButton(
+                    onClick = onClearAttachment,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("clear_attachment_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Remove attachment",
+                        tint = jc.mutedSlate,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
+        // Pure Oral Voice Control Dock + Zero-Permission Attach Menu
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -253,6 +325,47 @@ fun JarvisChatScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            Box {
+                IconButton(
+                    onClick = { showAttachMenu = true },
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(Color(0x3314264A))
+                        .border(1.dp, Color(0x446EC1FF), RoundedCornerShape(26.dp))
+                        .testTag("chat_attach_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AttachFile,
+                        contentDescription = "Attach file or media",
+                        tint = ArcCyan
+                    )
+                }
+                DropdownMenu(
+                    expanded = showAttachMenu,
+                    onDismissRequest = { showAttachMenu = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Attach Document or Code") },
+                        leadingIcon = { Icon(Icons.Filled.Description, contentDescription = null) },
+                        onClick = {
+                            showAttachMenu = false
+                            docPickerLauncher.launch(arrayOf("*/*"))
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Attach Photo or Video") },
+                        leadingIcon = { Icon(Icons.Filled.Image, contentDescription = null) },
+                        onClick = {
+                            showAttachMenu = false
+                            mediaPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                            )
+                        }
+                    )
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .weight(1f)

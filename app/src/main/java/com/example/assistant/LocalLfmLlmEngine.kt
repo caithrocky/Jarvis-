@@ -58,16 +58,18 @@ class LocalLfmLlmEngine(
         history: List<ConversationMessageEntity>,
         memories: List<MemoryFactEntity>,
         snapshot: NvidiaNimClient.LiveContextSnapshot,
-        maxTokens: Int = 280
+        maxTokens: Int = 280,
+        preferredPackId: String = OfflineModelManager.PACK_LFM25
     ): JarvisAiResult = withContext(Dispatchers.IO) {
-        val modelPath = modelManager.getLfmModelPathIfReady()
+        val selected = modelManager.getBestReadyLlmModelPath(preferredPackId)
             ?: return@withContext JarvisAiResult.ConfigurationRequired(
-                "LFM2.5 1.2B offline model isn't downloaded yet. Open ZYRAX Settings → Offline AI Engine to download it."
+                "Offline neural brain isn't downloaded yet. Open Neural Hub or Settings to install the 772MB+ Core."
             )
+        val (modelLabel, modelPath) = selected
 
         if (!isArm64Supported()) {
             return@withContext JarvisAiResult.Error(
-                "LFM2.5 local native runtime requires a 64-bit ARM (arm64-v8a) device."
+                "Local GGUF native runtime requires a 64-bit ARM (arm64-v8a) device."
             )
         }
 
@@ -88,13 +90,13 @@ class LocalLfmLlmEngine(
 
                 val reply = cleanLfmOutput(result.text)
                 if (reply.isBlank()) {
-                    return@withContext JarvisAiResult.Error("LFM2.5 1.2B returned an empty response.")
+                    return@withContext JarvisAiResult.Error("$modelLabel returned an empty response.")
                 }
 
                 JarvisAiResult.Success(
                     replyText = reply,
-                    modelUsed = "LFM2.5-1.2B-Instruct (Offline)",
-                    toolCallsExecuted = listOf("On-Device LFM2.5")
+                    modelUsed = "$modelLabel (Offline)",
+                    toolCallsExecuted = listOf("On-Device $modelLabel")
                 )
             } catch (ex: Throwable) {
                 if (loadedPath != null && !java.io.File(modelPath).exists()) {
@@ -102,7 +104,7 @@ class LocalLfmLlmEngine(
                     loadedPath = null
                     _isModelLoaded.value = false
                 }
-                JarvisAiResult.Error("LFM2.5 offline error: ${ex.message ?: "Inference failed"}")
+                JarvisAiResult.Error("Offline AI error: ${ex.message ?: "Inference failed"}")
             } finally {
                 _isGenerating.value = false
             }

@@ -18,6 +18,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 
 enum class ModelInstallStage {
@@ -27,6 +28,23 @@ enum class ModelInstallStage {
     INSTALLED,
     ERROR
 }
+
+enum class NeuralPackKind {
+    LLM_GGUF,
+    SPEECH_VOSK
+}
+
+data class NeuralPackSpec(
+    val id: String,
+    val displayName: String,
+    val roleSummary: String,
+    val kind: NeuralPackKind,
+    val downloadUrl: String,
+    val fileName: String,
+    val folderName: String,
+    val approxBytes: Long,
+    val minValidBytes: Long
+)
 
 data class OfflineModelItemState(
     val stage: ModelInstallStage = ModelInstallStage.NOT_INSTALLED,
@@ -39,13 +57,24 @@ data class OfflineModelItemState(
 
 data class OfflineModelsUiState(
     val lfmModel: OfflineModelItemState = OfflineModelItemState(),
-    val voskSttModel: OfflineModelItemState = OfflineModelItemState()
-)
+    val voskSttModel: OfflineModelItemState = OfflineModelItemState(),
+    val extraPacks: Map<String, OfflineModelItemState> = emptyMap(),
+    val appBinaryBytes: Long = 0L,
+    val installedNeuralBytes: Long = 0L
+) {
+    val totalFootprintBytes: Long
+        get() = appBinaryBytes + installedNeuralBytes
+
+    val meets500MbCoreTarget: Boolean
+        get() = totalFootprintBytes >= 500L * 1024L * 1024L
+}
 
 /**
- * Downloads, validates, extracts, and manages genuine on-device models inside app-private storage:
- * 1. Liquid AI LFM2.5-1.2B-Instruct (GGUF Q4_K_M) for offline LLM reasoning.
- * 2. Vosk Small English (vosk-model-small-en-us-0.15) for offline speech recognition.
+ * Downloads, validates, extracts, and manages genuine multi-brain on-device models inside app storage:
+ * 1. Liquid AI LFM2.5-1.2B-Instruct (GGUF Q4_K_M, ~731 MB) — Balanced Autonomous & Device Reasoning
+ * 2. Qwen 2.5 1.5B Instruct (GGUF Q4_K_M, ~986 MB) — Math, Coding & Multilingual Specialist
+ * 3. Llama 3.2 1B Instruct (GGUF Q4_K_M, ~807 MB) — Fast Edge Voice Brain
+ * 4. Vosk English Offline STT (~41 MB) — Hands-free offline voice intake
  */
 class OfflineModelManager(
     private val context: Context,
@@ -68,6 +97,8 @@ class OfflineModelManager(
 
     private var lfmDownloadJob: Job? = null
     private var voskDownloadJob: Job? = null
+    private var bundleJob: Job? = null
+    private val extraJobs = ConcurrentHashMap<String, Job>()
 
     private val _state = MutableStateFlow(OfflineModelsUiState())
     val state: StateFlow<OfflineModelsUiState> = _state.asStateFlow()
@@ -82,6 +113,7 @@ class OfflineModelManager(
         val lfmReady = isLfmFileValid(lfmFinalFile)
         val lfmPartBytes = lfmPartFile.takeIf { it.exists() }?.length() ?: 0L
         val voskReady = isVoskDirValid(voskModelDir)
+        val apkBytes = measureApkAndNativeFootprintBytes()
 
         _state.update { current ->
             val nextLfm = if (lfmDownloadJob?.isActive == true) {
@@ -124,18 +156,184 @@ class OfflineModelManager(
                 )
             }
 
-            OfflineModelsUiState(lfmModel = nextLfm, voskSttModel = nextVosk)
+            val nextExtra = buildMap {
+                EXTRA_GGUF_PACKS.forEach { spec ->
+                    val activeJob = extraJobs[spec.id]?.isActive == true
+                    if (activeJob) {
+                        current.extraPacks[spec.id]?.let { put(spec.id, it); return@forEach }
+                    }
+                    val finalFile = extraFinalFile(spec)
+                    val partFile = extraPartFile(spec)
+                    if (isGgufFileValid(finalFile, spec.minValidBytes)) {
+                        val size = finalFile.length()
+                        put(
+                            spec.id,
+                            OfflineModelItemState(
+                                stage = ModelInstallStage.INSTALLED,
+                                downloadedBytes = size,
+                                totalBytes = size,
+                                progressFraction = 1f,
+                                installedSizeBytes = size
+                            )
+                        )
+                    } else {
+                        val pLen = partFile.takeIf { it.exists() }?.length() ?: 0L
+                        put(
+                            spec.id,
+                            OfflineModelItemState(
+                                stage = ModelInstallStage.NOT_INSTALLED,
+                                downloadedBytes = pLen,
+                                totalBytes = spec.approxBytes,
+                                progressFraction = if (pLen > 0L) (pLen.toFloat() / spec.approxBytes).coerceIn(0f, 0.99f) else 0f
+                            )
+                        )
+                    }
+                }
+            }
+
+            val neuralSum = nextLfm.installedSizeBytes +
+                nextVosk.installedSizeBytes +
+                nextExtra.values.sumOf { it.installedSizeBytes }
+
+            OfflineModelsUiState(
+                lfmModel = nextLfm,
+                voskSttModel = nextVosk,
+                extraPacks = nextExtra,
+                appBinaryBytes = apkBytes,
+                installedNeuralBytes = neuralSum
+            )
         }
     }
+
+    private fun measureApkAndNativeFootprintBytes(): Long = runCatching {
+        val srcDir = context.applicationInfo?.sourceDir
+        val apkSize = if (!srcDir.isNullOrBlank()) File(srcDir).takeIf { it.exists() }?.length() ?: 0L else 0L
+        val splitSizes = context.applicationInfo?.splitSourceDirs
+            ?.sumOf { File(it).takeIf { f -> f.exists() }?.length() ?: 0L } ?: 0L
+        val cacheBrainBytes = directorySizeBytes(File(context.filesDir, "jarvis_knowledge"))
+        maxOf(apkSize + splitSizes + cacheBrainBytes, 24_000_000L)
+    }.getOrDefault(24_000_000L)
 
     fun getLfmModelPathIfReady(): String? =
         lfmFinalFile.takeIf { isLfmFileValid(it) }?.absolutePath
 
+    fun getBestReadyLlmModelPath(preferredPackId: String = PACK_LFM25): Pair<String, String>? {
+        val orderedIds = buildList {
+            if (preferredPackId.isNotBlank()) add(preferredPackId)
+            add(PACK_LFM25)
+            add(PACK_QWEN25_15B)
+            add(PACK_LLAMA32_1B)
+        }.distinct()
+
+        for (id in orderedIds) {
+            if (id == PACK_LFM25) {
+                val path = getLfmModelPathIfReady()
+                if (path != null) return LFM_MODEL_DISPLAY_NAME to path
+            } else {
+                val spec = EXTRA_GGUF_PACKS.firstOrNull { it.id == id } ?: continue
+                val file = extraFinalFile(spec)
+                if (isGgufFileValid(file, spec.minValidBytes)) {
+                    return spec.displayName to file.absolutePath
+                }
+            }
+        }
+        return null
+    }
+
     fun getVoskModelDirIfReady(): File? =
         voskModelDir.takeIf { isVoskDirValid(it) }
 
-    fun isLfmModelInstalled(): Boolean = getLfmModelPathIfReady() != null
+    fun isLfmModelInstalled(): Boolean = getBestReadyLlmModelPath() != null
     fun isVoskModelInstalled(): Boolean = getVoskModelDirIfReady() != null
+
+    fun downloadStarterNeuralCore() {
+        if (bundleJob?.isActive == true) return
+        bundleJob = scope.launch {
+            if (!isVoskModelInstalled()) {
+                downloadVoskSttModel()
+            }
+            if (!isLfmFileValid(lfmFinalFile)) {
+                downloadLfmModel()
+            }
+        }
+    }
+
+    fun downloadExtraPack(packId: String) {
+        val spec = EXTRA_GGUF_PACKS.firstOrNull { it.id == packId } ?: return
+        if (extraJobs[packId]?.isActive == true) return
+        if (!OfflineAssistantEngine.isNetworkConnected(context)) {
+            _state.update { cur ->
+                val updated = cur.extraPacks.toMutableMap()
+                updated[packId] = (updated[packId] ?: OfflineModelItemState(totalBytes = spec.approxBytes)).copy(
+                    stage = ModelInstallStage.ERROR,
+                    errorMessage = "Connect to Wi-Fi or mobile data to download ${spec.displayName}."
+                )
+                cur.copy(extraPacks = updated)
+            }
+            return
+        }
+
+        val job = scope.launch {
+            try {
+                val dir = File(rootDir, spec.folderName).apply { mkdirs() }
+                val part = extraPartFile(spec)
+                val finalFile = extraFinalFile(spec)
+                streamFileWithResume(
+                    url = spec.downloadUrl,
+                    partFile = part,
+                    approxTotalBytes = spec.approxBytes
+                ) { downloaded, total ->
+                    val frac = if (total > 0L) (downloaded.toFloat() / total).coerceIn(0f, 0.99f) else 0f
+                    _state.update { cur ->
+                        val updated = cur.extraPacks.toMutableMap()
+                        updated[packId] = OfflineModelItemState(
+                            stage = ModelInstallStage.DOWNLOADING,
+                            downloadedBytes = downloaded,
+                            totalBytes = total,
+                            progressFraction = frac
+                        )
+                        cur.copy(extraPacks = updated)
+                    }
+                }
+                if (!isGgufFileValid(part, spec.minValidBytes)) {
+                    throw IllegalStateException("Downloaded ${spec.displayName} failed GGUF verification.")
+                }
+                if (finalFile.exists()) finalFile.delete()
+                if (!part.renameTo(finalFile)) {
+                    part.copyTo(finalFile, overwrite = true)
+                    part.delete()
+                }
+                refreshInstalledStates()
+            } catch (_: CancellationException) {
+                refreshInstalledStates()
+            } catch (ex: Throwable) {
+                _state.update { cur ->
+                    val updated = cur.extraPacks.toMutableMap()
+                    updated[packId] = OfflineModelItemState(
+                        stage = ModelInstallStage.ERROR,
+                        downloadedBytes = extraPartFile(spec).takeIf { it.exists() }?.length() ?: 0L,
+                        totalBytes = spec.approxBytes,
+                        errorMessage = ex.message ?: "Download failed"
+                    )
+                    cur.copy(extraPacks = updated)
+                }
+            }
+        }
+        extraJobs[packId] = job
+    }
+
+    fun cancelExtraPack(packId: String) {
+        extraJobs.remove(packId)?.cancel()
+        refreshInstalledStates()
+    }
+
+    fun deleteExtraPack(packId: String) {
+        val spec = EXTRA_GGUF_PACKS.firstOrNull { it.id == packId } ?: return
+        extraJobs.remove(packId)?.cancel()
+        runCatching { extraFinalFile(spec).delete() }
+        runCatching { extraPartFile(spec).delete() }
+        refreshInstalledStates()
+    }
 
     fun downloadLfmModel() {
         if (lfmDownloadJob?.isActive == true) return
@@ -180,18 +378,7 @@ class OfflineModelManager(
                     lfmPartFile.copyTo(lfmFinalFile, overwrite = true)
                     lfmPartFile.delete()
                 }
-                val finalBytes = lfmFinalFile.length()
-                _state.update {
-                    it.copy(
-                        lfmModel = OfflineModelItemState(
-                            stage = ModelInstallStage.INSTALLED,
-                            downloadedBytes = finalBytes,
-                            totalBytes = finalBytes,
-                            progressFraction = 1f,
-                            installedSizeBytes = finalBytes
-                        )
-                    )
-                }
+                refreshInstalledStates()
             } catch (_: CancellationException) {
                 refreshInstalledStates()
             } catch (ex: Throwable) {
@@ -283,18 +470,7 @@ class OfflineModelManager(
                 voskReadyMarker.writeText("ok")
                 runCatching { voskZipPartFile.delete() }
 
-                val totalBytes = directorySizeBytes(voskModelDir)
-                _state.update {
-                    it.copy(
-                        voskSttModel = OfflineModelItemState(
-                            stage = ModelInstallStage.INSTALLED,
-                            downloadedBytes = totalBytes,
-                            totalBytes = totalBytes,
-                            progressFraction = 1f,
-                            installedSizeBytes = totalBytes
-                        )
-                    )
-                }
+                refreshInstalledStates()
             } catch (_: CancellationException) {
                 refreshInstalledStates()
             } catch (ex: Throwable) {
@@ -326,6 +502,12 @@ class OfflineModelManager(
         refreshInstalledStates()
     }
 
+    private fun extraFinalFile(spec: NeuralPackSpec): File =
+        File(File(rootDir, spec.folderName), spec.fileName)
+
+    private fun extraPartFile(spec: NeuralPackSpec): File =
+        File(File(rootDir, spec.folderName), "${spec.fileName}.part")
+
     private suspend fun kotlinx.coroutines.CoroutineScope.streamFileWithResume(
         url: String,
         partFile: File,
@@ -346,7 +528,6 @@ class OfflineModelManager(
 
         downloadClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (resp.code == 416 && existingBytes > 0L) {
-                // Local .part size matched or exceeded remote length — reset and verify
                 partFile.delete()
                 streamFileWithResume(url, partFile, approxTotalBytes, onProgress)
                 return
@@ -393,8 +574,11 @@ class OfflineModelManager(
         }
     }
 
-    private fun isLfmFileValid(file: File): Boolean {
-        if (!file.exists() || file.length() < MIN_VALID_LFM_BYTES) return false
+    private fun isLfmFileValid(file: File): Boolean =
+        isGgufFileValid(file, MIN_VALID_LFM_BYTES)
+
+    private fun isGgufFileValid(file: File, minBytes: Long): Boolean {
+        if (!file.exists() || file.length() < minBytes) return false
         return runCatching {
             FileInputStream(file).use { fis ->
                 val magic = ByteArray(4)
@@ -424,6 +608,11 @@ class OfflineModelManager(
     }
 
     companion object {
+        const val PACK_LFM25 = "lfm25"
+        const val PACK_QWEN25_15B = "qwen25"
+        const val PACK_LLAMA32_1B = "llama32"
+        const val TARGET_MINIMUM_CORE_BYTES = 500L * 1024L * 1024L
+
         const val LFM_MODEL_DISPLAY_NAME = "Liquid AI LFM2.5 1.2B Instruct (Q4_K_M)"
         const val LFM_MODEL_URL =
             "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/main/LFM2.5-1.2B-Instruct-Q4_K_M.gguf"
@@ -436,6 +625,31 @@ class OfflineModelManager(
             "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
         private const val VOSK_ZIP_FILENAME = "vosk-model-small-en-us-0.15.zip"
         private const val VOSK_APPROX_BYTES = 41_200_000L
+
+        val EXTRA_GGUF_PACKS: List<NeuralPackSpec> = listOf(
+            NeuralPackSpec(
+                id = PACK_QWEN25_15B,
+                displayName = "Qwen 2.5 1.5B Instruct (Q4_K_M)",
+                roleSummary = "Coding, step-by-step math & multilingual offline brain (~986 MB)",
+                kind = NeuralPackKind.LLM_GGUF,
+                downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                fileName = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                folderName = "qwen2.5-1.5b",
+                approxBytes = 986_000_000L,
+                minValidBytes = 400_000_000L
+            ),
+            NeuralPackSpec(
+                id = PACK_LLAMA32_1B,
+                displayName = "Llama 3.2 1B Instruct (Q4_K_M)",
+                roleSummary = "Fast conversational & device-action offline brain (~807 MB)",
+                kind = NeuralPackKind.LLM_GGUF,
+                downloadUrl = "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+                fileName = "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+                folderName = "llama3.2-1b",
+                approxBytes = 807_000_000L,
+                minValidBytes = 350_000_000L
+            )
+        )
 
         internal fun extractZipSafely(
             zipFile: File,
@@ -483,6 +697,10 @@ class OfflineModelManager(
 
         fun formatMb(bytes: Long): String {
             if (bytes <= 0L) return "0 MB"
+            val gb = bytes / (1024.0 * 1024.0 * 1024.0)
+            if (gb >= 1.0) {
+                return String.format(java.util.Locale.US, "%.2f GB", gb)
+            }
             val mb = bytes / (1024.0 * 1024.0)
             return if (mb >= 100.0) {
                 "${mb.toInt()} MB"

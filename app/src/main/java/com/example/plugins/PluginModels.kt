@@ -15,6 +15,14 @@ enum class PluginCategory(val label: String) {
     CUSTOM("Custom Plugins")
 }
 
+enum class PluginConnectionMode(val badgeLabel: String) {
+    INSTANT_PUBLIC("1-Tap Instant"),
+    APP_BRIDGE("Phone App Bridge"),
+    OAUTH_WEB("1-Click Auth"),
+    TOKEN_OR_KEY("Quick Token"),
+    CUSTOM_ENDPOINT("Custom API")
+}
+
 enum class PluginAuthType(
     val credentialLabel: String,
     val credentialHint: String,
@@ -43,7 +51,14 @@ data class PluginDefinition(
     val defaultHttpMethod: String = "GET",
     val defaultAuthHeaderName: String = "Authorization",
     val defaultAuthPrefix: String = "Bearer",
-    val defaultBodyTemplate: String = ""
+    val defaultBodyTemplate: String = "",
+    val connectionMode: PluginConnectionMode = when (authType) {
+        PluginAuthType.OAUTH_BEARER -> PluginConnectionMode.OAUTH_WEB
+        PluginAuthType.WEBHOOK_URL,
+        PluginAuthType.API_ENDPOINT_AND_KEY -> PluginConnectionMode.CUSTOM_ENDPOINT
+        else -> PluginConnectionMode.TOKEN_OR_KEY
+    },
+    val companionPackages: List<String> = emptyList()
 )
 
 data class ConnectedPluginConfig(
@@ -57,7 +72,9 @@ data class ConnectedPluginConfig(
     val authPrefix: String = "Bearer",
     val customHeadersJson: String = "",
     val bodyTemplate: String = "",
-    val connectedAtMs: Long = System.currentTimeMillis()
+    val connectedAtMs: Long = System.currentTimeMillis(),
+    val connectionMode: PluginConnectionMode = PluginConnectionMode.TOKEN_OR_KEY,
+    val enabled: Boolean = true
 )
 
 data class PluginExecutionOutcome(
@@ -65,7 +82,8 @@ data class PluginExecutionOutcome(
     val replyText: String,
     val actionLabel: String,
     val requiresConfirmation: Boolean = false,
-    val pendingDraft: PendingPluginActionDraft? = null
+    val pendingDraft: PendingPluginActionDraft? = null,
+    val requiresAppBridge: Boolean = false
 )
 
 data class PendingPluginActionDraft(

@@ -22,13 +22,46 @@ class PluginRepository(
 
     fun isConnected(pluginId: String): Boolean {
         val cfg = _connectedPlugins.value[pluginId] ?: return false
-        return cfg.apiToken.isNotBlank() || cfg.endpointUrl.isNotBlank()
+        if (!cfg.enabled) return false
+        return when (cfg.connectionMode) {
+            PluginConnectionMode.INSTANT_PUBLIC,
+            PluginConnectionMode.APP_BRIDGE -> true
+            else -> cfg.apiToken.isNotBlank() || cfg.endpointUrl.isNotBlank()
+        }
     }
 
     fun getConnection(pluginId: String): ConnectedPluginConfig? = _connectedPlugins.value[pluginId]
 
     fun findPluginById(pluginId: String): PluginDefinition? =
         _allPlugins.value.firstOrNull { it.id == pluginId }
+
+    fun quickConnectPlugin(
+        plugin: PluginDefinition,
+        mode: PluginConnectionMode = plugin.connectionMode,
+        accountLabel: String = ""
+    ): ConnectedPluginConfig {
+        val label = accountLabel.trim().ifBlank {
+            when (mode) {
+                PluginConnectionMode.INSTANT_PUBLIC -> "Instant Public API"
+                PluginConnectionMode.APP_BRIDGE -> "Phone App Bridge"
+                else -> plugin.name
+            }
+        }
+        val cfg = ConnectedPluginConfig(
+            pluginId = plugin.id,
+            accountLabel = label,
+            apiToken = "",
+            endpointUrl = plugin.defaultEndpointUrl,
+            httpMethod = plugin.defaultHttpMethod,
+            authHeaderName = plugin.defaultAuthHeaderName,
+            authPrefix = plugin.defaultAuthPrefix,
+            bodyTemplate = plugin.defaultBodyTemplate,
+            connectionMode = mode,
+            enabled = true
+        )
+        saveConnection(cfg)
+        return cfg
+    }
 
     fun saveConnection(config: ConnectedPluginConfig) {
         val updated = _connectedPlugins.value.toMutableMap()
@@ -42,7 +75,8 @@ class PluginRepository(
             authPrefix = config.authPrefix.trim(),
             customHeadersJson = config.customHeadersJson.trim(),
             bodyTemplate = config.bodyTemplate.trim(),
-            connectedAtMs = System.currentTimeMillis()
+            connectedAtMs = System.currentTimeMillis(),
+            enabled = true
         )
         persistConnectedConfigs(updated)
         _connectedPlugins.value = updated
@@ -134,6 +168,9 @@ class PluginRepository(
                 val obj = arr.optJSONObject(i) ?: continue
                 val id = obj.optString("pluginId").trim()
                 if (id.isBlank()) continue
+                val modeName = obj.optString("connectionMode")
+                val mode = PluginConnectionMode.entries.firstOrNull { it.name == modeName }
+                    ?: PluginConnectionMode.TOKEN_OR_KEY
                 map[id] = ConnectedPluginConfig(
                     pluginId = id,
                     accountLabel = obj.optString("accountLabel"),
@@ -145,7 +182,9 @@ class PluginRepository(
                     authPrefix = obj.optString("authPrefix", "Bearer"),
                     customHeadersJson = obj.optString("customHeadersJson", ""),
                     bodyTemplate = obj.optString("bodyTemplate", ""),
-                    connectedAtMs = obj.optLong("connectedAtMs", System.currentTimeMillis())
+                    connectedAtMs = obj.optLong("connectedAtMs", System.currentTimeMillis()),
+                    connectionMode = mode,
+                    enabled = obj.optBoolean("enabled", true)
                 )
             }
             map
@@ -168,6 +207,8 @@ class PluginRepository(
                     put("customHeadersJson", c.customHeadersJson)
                     put("bodyTemplate", c.bodyTemplate)
                     put("connectedAtMs", c.connectedAtMs)
+                    put("connectionMode", c.connectionMode.name)
+                    put("enabled", c.enabled)
                 }
             )
         }

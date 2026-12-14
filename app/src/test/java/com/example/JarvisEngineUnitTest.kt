@@ -9,15 +9,22 @@ import com.example.assistant.AppUiFlowGuide
 import com.example.assistant.JarvisCommandCoordinator
 import com.example.assistant.JarvisSystemAssistant
 import com.example.assistant.MemoryConsolidator
+import com.example.assistant.ModelInstallStage
 import com.example.assistant.MusicAppChoice
 import com.example.assistant.MusicAssistantEngine
+import com.example.assistant.NextGenCapabilitiesEngine
+import com.example.assistant.OfflineModelItemState
+import com.example.assistant.OfflineModelManager
+import com.example.assistant.OfflineModelsUiState
 import com.example.assistant.ParsedSystemCommand
 import com.example.assistant.ScheduledAutomationEngine
 import com.example.assistant.ScreenNodeMatcher
 import com.example.assistant.SearchEffectCategory
 import com.example.assistant.SearchFeedbackCatalog
 import com.example.assistant.SystemIntentKind
+import com.example.assistant.ZyraxCognitiveMode
 import com.example.data.local.ConversationMessageEntity
+import com.example.data.local.MemoryFactEntity
 import com.example.data.remote.NewsAndResearchEngine
 import com.example.data.remote.NvidiaMagpieTtsClient
 import com.example.data.remote.NvidiaNimClient
@@ -32,15 +39,18 @@ import com.example.plugins.ConnectedPluginConfig
 import com.example.plugins.PluginAuthType
 import com.example.plugins.PluginCatalog
 import com.example.plugins.PluginCategory
+import com.example.plugins.PluginConnectionMode
 import com.example.plugins.PluginDefinition
 import com.example.plugins.PluginExecutionEngine
 import com.example.security.SecretsConfig
+import com.example.security.SecureCredentialStore
 import com.example.voice.ContextualWakeDetector
 import com.example.voice.JarvisVoiceEngine
 import com.example.voice.VoiceNaturalnessSanitizer
 import com.example.voice.WakeGreetingCatalog
 import com.example.voice.WakeGreetingContext
 import com.example.voice.WakeIntent
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1894,5 +1904,197 @@ class JarvisEngineUnitTest {
             )
         )
     }
+
+    @Test
+    fun `one tap instant public plugins and phone app bridge work cleanly`() = runBlocking {
+        val instantPlugins = PluginCatalog.builtInPlugins.filter {
+            it.connectionMode == PluginConnectionMode.INSTANT_PUBLIC
+        }
+        assertTrue(instantPlugins.size >= 5)
+        val wiki = PluginCatalog.builtInPlugins.first { it.id == "wikipedia" }
+        assertEquals(PluginConnectionMode.INSTANT_PUBLIC, wiki.connectionMode)
+
+        val gmail = PluginCatalog.builtInPlugins.first { it.id == "gmail" }
+        assertTrue(gmail.companionPackages.contains("com.google.android.gm"))
+
+        val engine = PluginExecutionEngine(OkHttpClient())
+        val bridgeConfig = ConnectedPluginConfig(
+            pluginId = "gmail",
+            accountLabel = "Phone App Bridge",
+            connectionMode = PluginConnectionMode.APP_BRIDGE,
+            enabled = true
+        )
+        val bridgeOutcome = engine.executePrompt(gmail, bridgeConfig, "check my inbox")
+        assertTrue(bridgeOutcome.success)
+        assertTrue(bridgeOutcome.requiresAppBridge)
+
+        val verifyBridge = engine.verifyConnection(gmail, bridgeConfig)
+        assertTrue(verifyBridge.first)
+    }
+
+    @Test
+    fun `voice macros normalize and match spoken triggers reliably`() {
+        val macros = listOf(
+            SecureCredentialStore.VoiceMacroEntry(
+                id = "m1",
+                triggerPhrase = "Work Mode",
+                stepsPrompt = "turn off bluetooth and open Gmail",
+                createdAtMs = 1000L
+            ),
+            SecureCredentialStore.VoiceMacroEntry(
+                id = "m2",
+                triggerPhrase = "Morning Brief",
+                stepsPrompt = "read my notifications and open Chrome",
+                createdAtMs = 2000L
+            )
+        )
+        assertEquals("work mode", SecureCredentialStore.normalizeMacroTrigger("Hey, Work Mode!"))
+
+        val matchedExact = SecureCredentialStore.matchVoiceMacro("Work Mode!", macros)
+        assertNotNull(matchedExact)
+        assertEquals("m1", matchedExact!!.id)
+
+        val matchedRunPrefix = SecureCredentialStore.matchVoiceMacro("run my morning brief", macros)
+        assertNotNull(matchedRunPrefix)
+        assertEquals("m2", matchedRunPrefix!!.id)
+
+        assertNull(SecureCredentialStore.matchVoiceMacro("save routine Work Mode to open Gmail", macros))
+        assertNull(SecureCredentialStore.matchVoiceMacro("play jazz music", macros))
+    }
+
+    @Test
+    fun `screen intelligence, clipboard actions, macros, and paraphrased tasks route accurately`() {
+        val sumScreen = JarvisSystemAssistant.parseCommands("summarize what's on my screen")
+        assertEquals(1, sumScreen.size)
+        assertEquals(SystemIntentKind.SCREEN_INTEL, sumScreen.first().kind)
+        assertEquals("summarize", sumScreen.first().primaryArg)
+
+        val trScreen = JarvisSystemAssistant.parseCommands("translate screen to Spanish")
+        assertEquals(SystemIntentKind.SCREEN_INTEL, trScreen.first().kind)
+        assertEquals("translate", trScreen.first().primaryArg)
+        assertEquals("Spanish", trScreen.first().secondaryArg)
+
+        val clipOpen = JarvisSystemAssistant.parseCommands("open clipboard link")
+        assertEquals(SystemIntentKind.CLIPBOARD_ACTION, clipOpen.first().kind)
+        assertEquals("open_url", clipOpen.first().primaryArg)
+
+        val saveMacro = JarvisSystemAssistant.parseCommands("save routine Study Mode to turn on do not disturb and open Chrome")
+        assertEquals(SystemIntentKind.SAVE_MACRO, saveMacro.first().kind)
+        assertEquals("Study Mode", saveMacro.first().primaryArg)
+        assertTrue(saveMacro.first().secondaryArg.contains("open Chrome"))
+
+        val (_, extracted) = JarvisSystemAssistant.extractAndStripAiActions(
+            "[ACTION:SCREEN_INTEL|draft_reply|polite] [ACTION:CLIPBOARD_ACTION|save] [ACTION:SAVE_MACRO|Gym|play workout music] [ACTION:RUN_MACRO|Gym] [ACTION:LIST_MACROS]"
+        )
+        assertEquals(5, extracted.size)
+        assertEquals(SystemIntentKind.SCREEN_INTEL, extracted[0].kind)
+        assertEquals(SystemIntentKind.CLIPBOARD_ACTION, extracted[1].kind)
+        assertEquals(SystemIntentKind.SAVE_MACRO, extracted[2].kind)
+        assertEquals(SystemIntentKind.RUN_MACRO, extracted[3].kind)
+        assertEquals(SystemIntentKind.LIST_MACROS, extracted[4].kind)
+
+        assertTrue(JarvisCommandCoordinator.looksLikeDeviceTaskRequest("make sure I don't oversleep tomorrow"))
+        assertTrue(JarvisCommandCoordinator.looksLikeDeviceTaskRequest("summarize what's on my screen"))
+        assertFalse(JarvisCommandCoordinator.looksLikeDeviceTaskRequest("translate good morning to Swahili"))
+        assertTrue(JarvisCommandCoordinator.isProsePromisingDeviceAction("I'll open WhatsApp and set that up for you right away."))
+    }
+
+    @Test
+    fun `offline neural core catalog and 500MB target tracking work accurately`() {
+        assertTrue(OfflineModelManager.EXTRA_GGUF_PACKS.any { it.id == OfflineModelManager.PACK_QWEN25_15B })
+        assertTrue(OfflineModelManager.EXTRA_GGUF_PACKS.any { it.id == OfflineModelManager.PACK_LLAMA32_1B })
+
+        val baseState = OfflineModelsUiState(
+            appBinaryBytes = 42L * 1024L * 1024L,
+            installedNeuralBytes = 41L * 1024L * 1024L
+        )
+        assertFalse(baseState.meets500MbCoreTarget)
+        assertEquals(83L * 1024L * 1024L, baseState.totalFootprintBytes)
+
+        val neuralCoreReady = OfflineModelsUiState(
+            lfmModel = OfflineModelItemState(
+                stage = ModelInstallStage.INSTALLED,
+                installedSizeBytes = 731_000_000L
+            ),
+            appBinaryBytes = 42L * 1024L * 1024L,
+            installedNeuralBytes = 772_200_000L
+        )
+        assertTrue(neuralCoreReady.meets500MbCoreTarget)
+        assertTrue(OfflineModelManager.formatMb(neuralCoreReady.totalFootprintBytes).contains("MB"))
+    }
+
+    @Test
+    fun `next gen capabilities engine handles cognitive modes, semantic RAG, and instant quant math`() {
+        assertEquals(ZyraxCognitiveMode.CODE_QUANT, ZyraxCognitiveMode.fromId("code_quant"))
+        assertEquals(ZyraxCognitiveMode.DEEP_RESEARCH, ZyraxCognitiveMode.fromId("DEEP_RESEARCH"))
+        assertEquals(ZyraxCognitiveMode.AUTONOMOUS, ZyraxCognitiveMode.fromId("unknown_mode"))
+
+        val memories = (1..30).map { idx ->
+            MemoryFactEntity(
+                id = idx.toLong(),
+                category = if (idx == 7) "trading" else "general",
+                summary = if (idx == 7) "Rocky prefers Pine Script EMA crossover risk rules at 1.5% max" else "Unrelated daily note number $idx",
+                createdAtMs = 1_000_000L + idx
+            )
+        }
+        val ranked = NextGenCapabilitiesEngine.rankRelevantMemories(
+            query = "Help me calculate Pine Script EMA risk",
+            memories = memories,
+            topK = 5
+        )
+        assertEquals(5, ranked.size)
+        assertEquals(7L, ranked.first().id)
+
+        val pct = NextGenCapabilitiesEngine.tryEvaluateMathOrConversion("what is 15% of 400")
+        assertNotNull(pct)
+        assertTrue(pct!!.spokenAnswer.contains("60"))
+
+        val conv = NextGenCapabilitiesEngine.tryEvaluateMathOrConversion("convert 100 km to miles")
+        assertNotNull(conv)
+        assertTrue(conv!!.spokenAnswer.contains("62.1371"))
+
+        val expr = NextGenCapabilitiesEngine.tryEvaluateMathOrConversion("calculate (12 + 8) * 3 - 5")
+        assertNotNull(expr)
+        assertTrue(expr!!.spokenAnswer.contains("55"))
+
+        val divZero = NextGenCapabilitiesEngine.tryEvaluateMathOrConversion("10 / 0")
+        assertNull(divZero)
+    }
+
+    @Test
+    fun `next gen vision, flashlight, cognitive mode, and diagnostics commands parse cleanly`() {
+        val visionCmd = JarvisSystemAssistant.parseCommands("open zyrax vision eyes")
+        assertEquals(1, visionCmd.size)
+        assertEquals(SystemIntentKind.VISION_SCAN, visionCmd.first().kind)
+
+        val torchOn = JarvisSystemAssistant.parseCommands("turn on flashlight")
+        assertEquals(SystemIntentKind.DEVICE_SETTING_CONTROL, torchOn.first().kind)
+        assertEquals("flashlight", torchOn.first().primaryArg)
+        assertEquals("on", torchOn.first().secondaryArg)
+
+        val torchSos = JarvisSystemAssistant.parseCommands("flash sos on torch")
+        assertEquals(SystemIntentKind.FLASHLIGHT_CONTROL, torchSos.first().kind)
+        assertEquals("sos", torchSos.first().primaryArg)
+
+        val modeSwitch = JarvisSystemAssistant.parseCommands("switch to deep research mode")
+        assertEquals(SystemIntentKind.COGNITIVE_MODE, modeSwitch.first().kind)
+        assertEquals(ZyraxCognitiveMode.DEEP_RESEARCH.id, modeSwitch.first().primaryArg)
+
+        val diagCmd = JarvisSystemAssistant.parseCommands("run full diagnostics")
+        assertEquals(SystemIntentKind.SYSTEM_DIAGNOSTICS, diagCmd.first().kind)
+
+        val (_, extracted) = JarvisSystemAssistant.extractAndStripAiActions(
+            "[ACTION:VISION_SCAN|read this equation] [ACTION:FLASHLIGHT|sos] [ACTION:COGNITIVE_MODE|CODE_QUANT] [ACTION:SYSTEM_DIAGNOSTICS]"
+        )
+        assertEquals(4, extracted.size)
+        assertEquals(SystemIntentKind.VISION_SCAN, extracted[0].kind)
+        assertEquals("read this equation", extracted[0].primaryArg)
+        assertEquals(SystemIntentKind.FLASHLIGHT_CONTROL, extracted[1].kind)
+        assertEquals("sos", extracted[1].primaryArg)
+        assertEquals(SystemIntentKind.COGNITIVE_MODE, extracted[2].kind)
+        assertEquals("CODE_QUANT", extracted[2].primaryArg)
+        assertEquals(SystemIntentKind.SYSTEM_DIAGNOSTICS, extracted[3].kind)
+    }
 }
+
 

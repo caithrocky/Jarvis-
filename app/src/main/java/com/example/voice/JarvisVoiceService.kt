@@ -87,6 +87,7 @@ class JarvisVoiceService : Service() {
         if (!foregroundStarted) {
             isServiceRunning = false
             releaseSleepWakeLock()
+            runCatching { JarvisNotificationHelper.postResumeListenerNotification(this) }
             JarvisQuickListenTileService.syncTileState(this)
             stopSelf()
             return START_NOT_STICKY
@@ -159,8 +160,12 @@ class JarvisVoiceService : Service() {
         super.onTaskRemoved(rootIntent)
         val app = application as? JarvisApplication ?: return
         if (!app.voiceEngine.hasMicPermission() || app.voiceEngine.isMuted.value) return
-        // Android 12+ (API 31+) restricts background/alarm FGS starts; skip to prevent crash loops
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
+        // On Android 12+ (API 31+), restart in background when ZYRAX holds VoiceInteractionService
+        // or unrestricted battery exemption; otherwise post a 1-tap notification to resume cleanly.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasBackgroundMicFgsExemption(applicationContext)) {
+            runCatching { JarvisNotificationHelper.postResumeListenerNotification(applicationContext) }
+            return
+        }
 
         val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         val restartIntent = Intent(applicationContext, BootRecoveryReceiver::class.java).apply {
@@ -174,7 +179,7 @@ class JarvisVoiceService : Service() {
         )
         alarmManager?.set(
             AlarmManager.ELAPSED_REALTIME_WAKEUP,
-            SystemClock.elapsedRealtime() + 700L,
+            SystemClock.elapsedRealtime() + 550L,
             pi
         )
     }
@@ -198,8 +203,18 @@ class JarvisVoiceService : Service() {
         var isServiceRunning: Boolean = false
             private set
 
-        fun isProcessForegroundEligible(): Boolean {
+        fun hasBackgroundMicFgsExemption(context: Context): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+            if (ZyraxVoiceInteractionService.isBound || ZyraxVoiceInteractionService.isAssistantDefault(context)) {
+                return true
+            }
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            return pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+        }
+
+        fun isProcessForegroundEligible(context: Context? = null): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+            if (context != null && hasBackgroundMicFgsExemption(context)) return true
             val info = android.app.ActivityManager.RunningAppProcessInfo()
             return runCatching {
                 android.app.ActivityManager.getMyMemoryState(info)
@@ -212,13 +227,14 @@ class JarvisVoiceService : Service() {
             allowFromResumedActivity: Boolean = false,
             fromQuickTile: Boolean = false
         ) {
-            if (!allowFromResumedActivity && !isProcessForegroundEligible()) {
+            if (!allowFromResumedActivity && !isProcessForegroundEligible(context)) {
                 AccessibilityDiagnostics.recordNonFatalError(
                     "JarvisVoiceService.start",
-                    IllegalStateException("Skipped background FGS launch on API ${Build.VERSION.SDK_INT}"),
+                    IllegalStateException("Skipped background FGS launch on API ${Build.VERSION.SDK_INT} (needs Default Assistant or Unrestricted Battery)"),
                     context,
                     affectsAccessibilityHealth = false
                 )
+                runCatching { JarvisNotificationHelper.postResumeListenerNotification(context) }
                 return
             }
             val intent = Intent(context, JarvisVoiceService::class.java).apply {
@@ -238,6 +254,7 @@ class JarvisVoiceService : Service() {
                     context,
                     affectsAccessibilityHealth = false
                 )
+                runCatching { JarvisNotificationHelper.postResumeListenerNotification(context) }
             }
         }
 

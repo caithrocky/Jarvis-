@@ -106,7 +106,16 @@ enum class SystemIntentKind {
     ENTER_PIN,
     TAP_AT,
     SWIPE_COORDS,
-    UI_WAIT
+    UI_WAIT,
+    SCREEN_INTEL,
+    CLIPBOARD_ACTION,
+    SAVE_MACRO,
+    RUN_MACRO,
+    LIST_MACROS,
+    VISION_SCAN,
+    FLASHLIGHT_CONTROL,
+    COGNITIVE_MODE,
+    SYSTEM_DIAGNOSTICS
 }
 
 data class ParsedSystemCommand(
@@ -314,7 +323,8 @@ object JarvisSystemAssistant {
     )
 
     private val internalSectionKeywords = setOf(
-        "home", "dashboard", "zyrax", "chat", "credentials", "vault", "plugin", "history", "activity"
+        "home", "dashboard", "zyrax", "chat", "credentials", "vault", "plugin", "history", "activity",
+        "vision", "vision eyes", "ar vision", "scanner", "neural hub", "command center"
     )
 
     fun extractDirectUrlOrDomain(raw: String): String? {
@@ -375,6 +385,21 @@ object JarvisSystemAssistant {
         }
         val trimmed = normalizeConversationalCommand(afterWake)
         if (trimmed.isBlank()) return emptyList()
+        val trimmedLower = trimmed.lowercase(Locale.US).replace(Regex("[!?.,]+$"), "").trim()
+
+        // Preserve compound phrases inside routine definitions & scheduled automations before splitting on "and"
+        parseFuturisticMacroOrIntelCommand(trimmed, trimmedLower)?.takeIf {
+            it.kind == SystemIntentKind.SAVE_MACRO
+        }?.let { return listOf(it) }
+        ScheduledAutomationEngine.parseScheduleCommand(trimmed)?.let { spec ->
+            return listOf(
+                ParsedSystemCommand(
+                    kind = SystemIntentKind.SCHEDULE_TASK,
+                    primaryArg = "${spec.triggerAtMs}|${spec.repeatDaily}|${spec.title}",
+                    secondaryArg = spec.commandPrompt
+                )
+            )
+        }
 
         val separatorRegex = Regex(
             "(?:\\s*,\\s*then\\s+|\\s+and\\s+then\\s+|\\s+then\\s+|\\s*;\\s*|\\s*,\\s+and\\s+|\\s+and\\s+|\\s+(?:ant|end)\\s+(?=(?:please\\s+|then\\s+)?(?:open|launch|start|check|view|show|inspect|search|look|go|tap|tapp|tab|click|press|type|write|enter|input|paste|copy|screenshot|screen\\s+shot|capture|take|snap|share|send|post|scroll|read|guide|fill|sign|close|back|home|ask|call|verify|text|message|dm|reply|unlock|set)\\b)|\\s*&\\s*|\\s*,\\s+(?=(?:please\\s+|then\\s+)?(?:open|launch|start|check|view|show|inspect|search|look|go|tap|tapp|tab|click|press|type|write|enter|input|paste|copy|screenshot|screen\\s+shot|capture|take\\s+(?:a\\s+)?screenshot|snap|share|send|post|scroll|read|guide|fill|sign|close|back|home|ask|call|verify|text|message|dm|reply|unlock|set)\\b))",
@@ -792,7 +817,9 @@ object JarvisSystemAssistant {
         // Kenyan, Custom-Timeframe & Global News / Weather / Traffic / Market Research
         parseNewsResearchCommand(trimmed, lower)?.let { return it }
 
-        // 3. Step-by-step screen guidance & reading
+        // 3. Step-by-step screen guidance, futuristic Screen Intelligence, Voice Macros & Clipboard Intelligence
+        parseFuturisticMacroOrIntelCommand(trimmed, lower)?.let { return it }
+
         if (
             lower.contains("guide me") ||
             lower.contains("what should i do on this screen") ||
@@ -1479,7 +1506,7 @@ object JarvisSystemAssistant {
             return ParsedSystemCommand(SystemIntentKind.OPEN_APP, target)
         }
 
-        val navMatch = Regex("^(?:go\\s+to|show|switch\\s+to)\\s+(?:the\\s+)?(home|dashboard|zyrax|chat|credentials|vault|plugin|history|activity|settings)(?:\\s+screen|\\s+tab)?$", RegexOption.IGNORE_CASE).find(trimmed)
+        val navMatch = Regex("^(?:go\\s+to|show|switch\\s+to)\\s+(?:the\\s+)?(home|dashboard|zyrax|chat|credentials|vault|plugin|history|activity|settings|vision(?:\\s+eyes)?|ar\\s+vision|scanner|neural\\s+hub|command\\s+center)(?:\\s+screen|\\s+tab)?$", RegexOption.IGNORE_CASE).find(trimmed)
         if (navMatch != null) {
             return ParsedSystemCommand(SystemIntentKind.NAVIGATE_SECTION, navMatch.groupValues[1].lowercase(Locale.US))
         }
@@ -2836,6 +2863,45 @@ object JarvisSystemAssistant {
                         commands.add(ParsedSystemCommand(SystemIntentKind.PRIVATE_API, pluginTarget, payload))
                     }
                 }
+                "SCREEN_INTEL" -> {
+                    val mode = parts.getOrNull(0)?.lowercase(Locale.US)?.trim().orEmpty().ifBlank { "summarize" }
+                    val detail = parts.getOrElse(1) { "" }.trim()
+                    commands.add(ParsedSystemCommand(SystemIntentKind.SCREEN_INTEL, mode, detail))
+                }
+                "CLIPBOARD_ACTION" -> {
+                    val mode = parts.getOrNull(0)?.lowercase(Locale.US)?.trim().orEmpty().ifBlank { "read" }
+                    val detail = parts.getOrElse(1) { "" }.trim()
+                    commands.add(ParsedSystemCommand(SystemIntentKind.CLIPBOARD_ACTION, mode, detail))
+                }
+                "SAVE_MACRO" -> {
+                    val trigger = parts.getOrNull(0)?.trim().orEmpty()
+                    val steps = parts.getOrElse(1) { "" }.trim()
+                    if (trigger.isNotBlank() && steps.isNotBlank()) {
+                        commands.add(ParsedSystemCommand(SystemIntentKind.SAVE_MACRO, trigger, steps))
+                    }
+                }
+                "RUN_MACRO" -> {
+                    val trigger = parts.getOrNull(0)?.trim().orEmpty()
+                    if (trigger.isNotBlank()) {
+                        commands.add(ParsedSystemCommand(SystemIntentKind.RUN_MACRO, trigger))
+                    }
+                }
+                "LIST_MACROS" -> commands.add(ParsedSystemCommand(SystemIntentKind.LIST_MACROS))
+                "VISION_SCAN" -> {
+                    val promptOrMode = parts.firstOrNull()?.trim().orEmpty().ifBlank { "Identify what you see in front of me." }
+                    commands.add(ParsedSystemCommand(SystemIntentKind.VISION_SCAN, promptOrMode))
+                }
+                "FLASHLIGHT", "TORCH" -> {
+                    val mode = parts.firstOrNull()?.lowercase(Locale.US)?.trim().orEmpty().ifBlank { "toggle" }
+                    commands.add(ParsedSystemCommand(SystemIntentKind.FLASHLIGHT_CONTROL, mode))
+                }
+                "COGNITIVE_MODE", "COPILOT_MODE" -> {
+                    val mode = parts.firstOrNull()?.uppercase(Locale.US)?.trim().orEmpty().ifBlank { "AUTONOMOUS" }
+                    commands.add(ParsedSystemCommand(SystemIntentKind.COGNITIVE_MODE, mode))
+                }
+                "SYSTEM_DIAGNOSTICS", "DIAGNOSTICS" -> {
+                    commands.add(ParsedSystemCommand(SystemIntentKind.SYSTEM_DIAGNOSTICS, parts.firstOrNull()?.trim().orEmpty()))
+                }
             }
         }
         val cleaned = MemoryConsolidator.extractAndStripMemoryTags(
@@ -3685,17 +3751,127 @@ object JarvisSystemAssistant {
         return ParsedSystemCommand(SystemIntentKind.ENTER_PIN, digits, "true")
     }
 
+    private fun compactAppKey(raw: String): String =
+        raw.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+
+    internal fun parseFuturisticMacroOrIntelCommand(trimmed: String, lower: String): ParsedSystemCommand? {
+        if (
+            lower in setOf("list routines", "list my routines", "list macros", "list my macros", "show routines", "show my routines", "show macros", "what routines do i have") ||
+            lower.contains("saved routines") || lower.contains("saved macros")
+        ) {
+            return ParsedSystemCommand(SystemIntentKind.LIST_MACROS)
+        }
+        val saveMacroMatch = Regex(
+            "^(?:please\\s+)?(?:(?:save|create|add|make)\\s+(?:a\\s+)?(?:voice\\s+)?(?:routine|macro|shortcut)\\s+[\"']?(.+?)[\"']?\\s+(?:to|that\\s+will|that|->|:)\\s+(.+)|when(?:ever)?\\s+i\\s+say\\s+[\"']?(.+?)[\"']?(?:,|\\s+then|\\s+do|\\s+run|\\s+execute)\\s+(.+))$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (saveMacroMatch != null) {
+            val trigger = (saveMacroMatch.groupValues[1].ifBlank { saveMacroMatch.groupValues[3] }).trim()
+            val steps = (saveMacroMatch.groupValues[2].ifBlank { saveMacroMatch.groupValues[4] }).trim()
+            if (trigger.isNotBlank() && steps.isNotBlank()) {
+                return ParsedSystemCommand(SystemIntentKind.SAVE_MACRO, trigger, steps)
+            }
+        }
+
+        // Screen Intelligence: summarize / translate / extract / draft reply for live screen
+        val screenTranslateMatch = Regex(
+            "^(?:please\\s+)?translate\\s+(?:what'?s\\s+on\\s+|what\\s+is\\s+on\\s+|this\\s+|the\\s+)?screen(?:\\s+(?:in)?to\\s+(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (screenTranslateMatch != null) {
+            val lang = screenTranslateMatch.groupValues[1].trim().ifBlank { "English" }
+            return ParsedSystemCommand(SystemIntentKind.SCREEN_INTEL, "translate", lang)
+        }
+        if (Regex(
+                "^(?:please\\s+)?(?:summarize|sum\\s+up|explain|analyze|tldr)\\s+(?:what'?s\\s+on\\s+|what\\s+is\\s+on\\s+)?(?:my\\s+|this\\s+|the\\s+)?screen$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower)
+        ) {
+            return ParsedSystemCommand(SystemIntentKind.SCREEN_INTEL, "summarize", trimmed)
+        }
+        if (Regex(
+                "^(?:please\\s+)?(?:extract|pull|get)\\s+(?:key\\s+info|details|links|numbers|facts|text)\\s+from\\s+(?:my\\s+|this\\s+|the\\s+)?screen$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower)
+        ) {
+            return ParsedSystemCommand(SystemIntentKind.SCREEN_INTEL, "extract", trimmed)
+        }
+        if (Regex(
+                "^(?:please\\s+)?(?:draft|write|suggest)\\s+(?:a\\s+)?reply\\s+(?:to\\s+)?(?:this|this\\s+message|what'?s\\s+on\\s+(?:my\\s+|the\\s+)?screen)$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower)
+        ) {
+            return ParsedSystemCommand(SystemIntentKind.SCREEN_INTEL, "draft_reply", trimmed)
+        }
+
+        // Clipboard Intelligence
+        return when {
+            lower == "read my clipboard" || lower == "what's on my clipboard" || lower == "whats on my clipboard" || lower == "check clipboard" ->
+                ParsedSystemCommand(SystemIntentKind.CLIPBOARD_ACTION, "read")
+            lower == "summarize my clipboard" || lower == "summarize clipboard" || lower == "analyze my clipboard" ->
+                ParsedSystemCommand(SystemIntentKind.CLIPBOARD_ACTION, "summarize")
+            lower == "open link in clipboard" || lower == "open clipboard link" || lower == "open copied link" ->
+                ParsedSystemCommand(SystemIntentKind.CLIPBOARD_ACTION, "open_url")
+            lower == "save my clipboard" || lower == "remember my clipboard" ->
+                ParsedSystemCommand(SystemIntentKind.CLIPBOARD_ACTION, "save")
+            Regex("^(?:please\\s+)?translate\\s+(?:my\\s+)?clipboard(?:\\s+(?:in)?to\\s+(.+))?$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                val lang = Regex("into\\s+(.+)$|to\\s+(.+)$", RegexOption.IGNORE_CASE)
+                    .find(trimmed)?.let { m -> m.groupValues[1].ifBlank { m.groupValues[2] } }?.trim().orEmpty().ifBlank { "English" }
+                ParsedSystemCommand(SystemIntentKind.CLIPBOARD_ACTION, "translate", lang)
+            }
+            // Live AR Vision Eyes & Camera Intelligence
+            Regex(
+                "^(?:please\\s+)?(?:open\\s+(?:zyrax\\s+)?(?:vision(?:\\s+eyes)?|ar\\s+vision|visual\\s+scanner)|what\\s+(?:am\\s+i|is\\s+this|are\\s+we)\\s+looking\\s+at(?:\\s+here)?|look\\s+(?:at\\s+this\\s+)?through\\s+(?:my\\s+|the\\s+)?camera|scan\\s+(?:this|what'?s\\s+in\\s+front\\s+of\\s+me|this\\s+(?:sign|object|document|page|qr|code|math|problem))|use\\s+vision\\s+(?:eyes|mode)(?:\\s+to\\s+(.+))?)$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.VISION_SCAN, trimmed)
+            }
+            // Emergency SOS Morse Pulse on Hardware Flashlight
+            Regex(
+                "^(?:please\\s+)?(?:flash|signal|activate|send)\\s+sos(?:\\s+(?:on|with)\\s+(?:my\\s+|the\\s+)?(?:flashlight|torch))?$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.FLASHLIGHT_CONTROL, "sos")
+            }
+            // Cognitive Copilot Modes
+            Regex(
+                "^(?:please\\s+)?(?:switch|set|change|enable|activate)\\s+(?:to\\s+|into\\s+)?(autonomous|jarvis|deep\\s+research|research|code(?:\\s+and|\\s*&)?\\s+quant|quant|coding|live\\s+translator|translator|interpreter|meeting\\s+scribe|scribe)\\s*(?:mode|copilot|persona)?$",
+                RegexOption.IGNORE_CASE
+            ).find(lower) != null -> {
+                val targetMode = when {
+                    lower.contains("research") -> ZyraxCognitiveMode.DEEP_RESEARCH.id
+                    lower.contains("quant") || lower.contains("code") || lower.contains("coding") -> ZyraxCognitiveMode.CODE_QUANT.id
+                    lower.contains("translat") || lower.contains("interpret") -> ZyraxCognitiveMode.LIVE_TRANSLATOR.id
+                    lower.contains("scribe") || lower.contains("meeting") -> ZyraxCognitiveMode.MEETING_SCRIBE.id
+                    else -> ZyraxCognitiveMode.AUTONOMOUS.id
+                }
+                ParsedSystemCommand(SystemIntentKind.COGNITIVE_MODE, targetMode)
+            }
+            // Hardware Sensors, Compass, RAM/Storage, & Neural Core Size Diagnostics
+            Regex(
+                "^(?:please\\s+)?(?:run\\s+(?:full\\s+|system\\s+)?diagnostics|check\\s+(?:my\\s+)?(?:sensors|compass|heading|ram|memory\\s+and\\s+storage|storage|neural\\s+core|model\\s+size)|what\\s+(?:direction|way)\\s+am\\s+i\\s+facing|how\\s+(?:much\\s+storage|big)\\s+(?:is|are)\\s+zyrax'?s?\\s*(?:neural|models?|app)?|neural\\s+core\\s+status)$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.SYSTEM_DIAGNOSTICS, trimmed)
+            }
+            else -> null
+        }
+    }
+
     fun canResolveInstalledApp(context: Context, rawQuery: String): Boolean {
         val cleanQuery = rawQuery.trim()
         val queryLower = cleanQuery.lowercase(Locale.US)
+        val queryCompact = compactAppKey(cleanQuery)
         if (cleanQuery.isBlank()) return false
         if (queryLower == "settings" || queryLower == "system settings") return true
         val installedApps = listInstalledLauncherApps(context)
         if (installedApps.any { it.appName.equals(cleanQuery, ignoreCase = true) }) return true
+        if (queryCompact.length >= 3 && installedApps.any { compactAppKey(it.appName) == queryCompact }) return true
         if (knownAppAliases.containsKey(queryLower)) return true
         if (installedApps.any {
                 it.appName.lowercase(Locale.US).startsWith(queryLower) ||
-                    (queryLower.length >= 4 && it.appName.lowercase(Locale.US).contains(queryLower))
+                    (queryLower.length >= 4 && it.appName.lowercase(Locale.US).contains(queryLower)) ||
+                    (queryCompact.length >= 4 && compactAppKey(it.appName).contains(queryCompact))
             }
         ) return true
         if (websiteDirectory.containsKey(queryLower)) return true
@@ -3709,6 +3885,7 @@ object JarvisSystemAssistant {
     private fun launchInstalledApp(context: Context, rawQuery: String): SystemExecutionResult {
         val cleanQuery = rawQuery.trim()
         val queryLower = cleanQuery.lowercase(Locale.US)
+        val queryCompact = compactAppKey(cleanQuery)
         val pm = context.packageManager
 
         if (queryLower == "settings" || queryLower == "system settings") {
@@ -3717,8 +3894,9 @@ object JarvisSystemAssistant {
 
         val installedApps = listInstalledLauncherApps(context)
 
-        // 1. Exact label match
+        // 1. Exact label match (including punctuation/space-collapsed match like "Chat GPT" -> "ChatGPT")
         val exactMatch = installedApps.firstOrNull { it.appName.equals(cleanQuery, ignoreCase = true) }
+            ?: installedApps.firstOrNull { queryCompact.length >= 2 && compactAppKey(it.appName) == queryCompact }
         if (exactMatch != null) {
             pm.getLaunchIntentForPackage(exactMatch.packageName)?.let { intent ->
                 intent.addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
@@ -3765,8 +3943,13 @@ object JarvisSystemAssistant {
         }
 
         // 3. Fuzzy installed app label match
+        val queryTokens = queryLower.split(Regex("\\s+")).filter { it.length >= 2 }
         val fuzzyMatch = installedApps.firstOrNull { it.appName.lowercase(Locale.US).startsWith(queryLower) }
             ?: installedApps.firstOrNull { queryLower.length >= 3 && it.appName.lowercase(Locale.US).contains(queryLower) }
+            ?: installedApps.firstOrNull { queryCompact.length >= 3 && compactAppKey(it.appName).contains(queryCompact) }
+            ?: installedApps.firstOrNull { app ->
+                queryTokens.size >= 2 && queryTokens.all { tok -> app.appName.lowercase(Locale.US).contains(tok) }
+            }
             ?: installedApps.firstOrNull { it.appName.length >= 3 && queryLower.contains(it.appName.lowercase(Locale.US)) }
 
         if (fuzzyMatch != null) {

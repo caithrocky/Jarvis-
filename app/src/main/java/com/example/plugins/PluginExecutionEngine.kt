@@ -20,6 +20,14 @@ class PluginExecutionEngine(
         config: ConnectedPluginConfig,
         userPrompt: String
     ): PluginExecutionOutcome = withContext(Dispatchers.IO) {
+        if (config.connectionMode == PluginConnectionMode.APP_BRIDGE) {
+            return@withContext PluginExecutionOutcome(
+                success = true,
+                replyText = "Bridging through your ${plugin.name} app now, Rocky.",
+                actionLabel = "${plugin.name} App Bridge",
+                requiresAppBridge = true
+            )
+        }
         val lower = userPrompt.lowercase(Locale.US)
         runCatching {
             when (plugin.id) {
@@ -33,6 +41,13 @@ class PluginExecutionEngine(
                 "discord" -> executeWebhookPostPrompt(plugin, config, userPrompt, isDiscord = true)
                 "telegram_bot" -> executeTelegramBotPrompt(config, userPrompt, lower)
                 "openweather" -> executeOpenWeatherPrompt(config, userPrompt)
+                "wikipedia" -> executeWikipediaPrompt(userPrompt)
+                "hacker_news" -> executeHackerNewsPrompt()
+                "coingecko" -> executeCoinGeckoPrompt(userPrompt, lower)
+                "open_meteo" -> executeOpenMeteoPrompt(userPrompt)
+                "arxiv_scholar" -> executeArxivPrompt(userPrompt)
+                "rest_countries" -> executeRestCountriesPrompt(userPrompt)
+                "nasa_apod" -> executeNasaApodPrompt()
                 else -> executeGenericHttpPlugin(plugin, config, userPrompt, lower)
             }
         }.getOrElse { err ->
@@ -73,8 +88,14 @@ class PluginExecutionEngine(
 
     suspend fun verifyConnection(plugin: PluginDefinition, config: ConnectedPluginConfig): Pair<Boolean, String> =
         withContext(Dispatchers.IO) {
+            if (config.connectionMode == PluginConnectionMode.APP_BRIDGE) {
+                return@withContext true to "${plugin.name} App Bridge connected — ZYRAX can operate it on your phone."
+            }
+            if (config.connectionMode == PluginConnectionMode.INSTANT_PUBLIC) {
+                return@withContext true to "${plugin.name} 1-tap public connector ready."
+            }
             if (config.apiToken.isBlank() && config.endpointUrl.isBlank()) {
-                return@withContext false to "Enter a token or endpoint URL first."
+                return@withContext false to "Paste a token or choose Connect via Phone App."
             }
             runCatching {
                 when (plugin.id) {
@@ -556,6 +577,152 @@ class PluginExecutionEngine(
             val temp = json.optJSONObject("main")?.optDouble("temp")
             val desc = json.optJSONArray("weather")?.optJSONObject(0)?.optString("description").orEmpty()
             PluginExecutionOutcome(true, "Live weather in $city, Sir: $desc, ${temp?.let { "$it°C" } ?: ""}.", "OpenWeather")
+        }
+    }
+
+    private fun executeWikipediaPrompt(userPrompt: String): PluginExecutionOutcome {
+        val topic = userPrompt
+            .replace(Regex("^(?:please\\s+)?(?:check|search|look\\s+up|ask|use)\\s+(?:wikipedia\\s+(?:for|about)?\\s*)?", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .ifBlank { "Artificial intelligence" }
+        val slug = URLEncoder.encode(topic.replace(' ', '_'), "UTF-8")
+        val req = Request.Builder()
+            .url("https://en.wikipedia.org/api/rest_v1/page/summary/$slug")
+            .header("User-Agent", "ZYRAX-Android/1.0")
+            .build()
+        return httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                return PluginExecutionOutcome(false, "Wikipedia didn't have an exact match for \"$topic\", Rocky.", "Wikipedia")
+            }
+            val json = JSONObject(resp.body?.string().orEmpty())
+            val title = json.optString("title", topic)
+            val extract = json.optString("extract").take(420)
+            PluginExecutionOutcome(true, "$title: $extract", "Wikipedia")
+        }
+    }
+
+    private fun executeHackerNewsPrompt(): PluginExecutionOutcome {
+        val req = Request.Builder().url("https://hacker-news.firebaseio.com/v0/topstories.json").build()
+        val ids = httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return PluginExecutionOutcome(false, "Hacker News returned HTTP ${resp.code}.", "Hacker News")
+            JSONArray(resp.body?.string().orEmpty())
+        }
+        val titles = mutableListOf<String>()
+        for (i in 0 until minOf(ids.length(), 4)) {
+            val id = ids.optLong(i)
+            val itemReq = Request.Builder().url("https://hacker-news.firebaseio.com/v0/item/$id.json").build()
+            httpClient.newCall(itemReq).execute().use { r ->
+                if (r.isSuccessful) {
+                    val t = JSONObject(r.body?.string().orEmpty()).optString("title")
+                    if (t.isNotBlank()) titles.add(t)
+                }
+            }
+        }
+        val msg = if (titles.isEmpty()) "No Hacker News headlines loaded right now."
+        else "Top Hacker News stories right now, Rocky: ${titles.joinToString("; ")}."
+        return PluginExecutionOutcome(true, msg, "Hacker News")
+    }
+
+    private fun executeCoinGeckoPrompt(userPrompt: String, lower: String): PluginExecutionOutcome {
+        val coinId = when {
+            lower.contains("ethereum") || lower.contains("eth") -> "ethereum"
+            lower.contains("solana") || lower.contains("sol") -> "solana"
+            lower.contains("ripple") || lower.contains("xrp") -> "ripple"
+            lower.contains("doge") -> "dogecoin"
+            lower.contains("cardano") || lower.contains("ada") -> "cardano"
+            else -> "bitcoin"
+        }
+        val req = Request.Builder()
+            .url("https://api.coingecko.com/api/v3/simple/price?ids=$coinId&vs_currencies=usd&include_24hr_change=true")
+            .build()
+        return httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return PluginExecutionOutcome(false, "CoinGecko returned HTTP ${resp.code}.", "CoinGecko")
+            val obj = JSONObject(resp.body?.string().orEmpty()).optJSONObject(coinId)
+                ?: return PluginExecutionOutcome(false, "No price returned for $coinId.", "CoinGecko")
+            val price = obj.optDouble("usd")
+            val change = obj.optDouble("usd_24h_change", 0.0)
+            val dir = if (change >= 0) "up" else "down"
+            PluginExecutionOutcome(
+                true,
+                "${coinId.replaceFirstChar { it.uppercase() }} is at $${String.format(Locale.US, "%,.2f", price)} ($dir ${String.format(Locale.US, "%.2f", kotlin.math.abs(change))}% in 24h).",
+                "CoinGecko"
+            )
+        }
+    }
+
+    private fun executeOpenMeteoPrompt(userPrompt: String): PluginExecutionOutcome {
+        val city = Regex("\\b(?:in|for)\\s+([A-Za-z\\s]{2,28})$", RegexOption.IGNORE_CASE).find(userPrompt)?.groupValues?.get(1)?.trim()
+            ?: "Nairobi"
+        val geoReq = Request.Builder()
+            .url("https://geocoding-api.open-meteo.com/v1/search?name=${URLEncoder.encode(city, "UTF-8")}&count=1")
+            .build()
+        val (lat, lon, resolvedName) = httpClient.newCall(geoReq).execute().use { resp ->
+            if (!resp.isSuccessful) return PluginExecutionOutcome(false, "Couldn't find weather location for $city.", "Open-Meteo")
+            val first = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results")?.optJSONObject(0)
+                ?: return PluginExecutionOutcome(false, "Couldn't find $city on Open-Meteo.", "Open-Meteo")
+            Triple(first.optDouble("latitude"), first.optDouble("longitude"), first.optString("name", city))
+        }
+        val wxReq = Request.Builder()
+            .url("https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current_weather=true")
+            .build()
+        return httpClient.newCall(wxReq).execute().use { resp ->
+            if (!resp.isSuccessful) return PluginExecutionOutcome(false, "Open-Meteo returned HTTP ${resp.code}.", "Open-Meteo")
+            val cw = JSONObject(resp.body?.string().orEmpty()).optJSONObject("current_weather")
+            val temp = cw?.optDouble("temperature")
+            val wind = cw?.optDouble("windspeed")
+            PluginExecutionOutcome(true, "Live weather in $resolvedName: ${temp?.let { "$it°C" } ?: "clear"}, wind ${wind?.let { "$it km/h" } ?: "calm"}.", "Open-Meteo")
+        }
+    }
+
+    private fun executeArxivPrompt(userPrompt: String): PluginExecutionOutcome {
+        val query = userPrompt
+            .replace(Regex("^(?:please\\s+)?(?:search|find|check|fetch)\\s+(?:arxiv\\s+(?:for|about)?\\s*)?", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .ifBlank { "artificial intelligence" }
+        val req = Request.Builder()
+            .url("https://export.arxiv.org/api/query?search_query=all:${URLEncoder.encode(query, "UTF-8")}&start=0&max_results=3")
+            .build()
+        return httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return PluginExecutionOutcome(false, "arXiv returned HTTP ${resp.code}.", "arXiv")
+            val xml = resp.body?.string().orEmpty()
+            val titles = Regex("<entry>[\\s\\S]*?<title>([\\s\\S]*?)</title>").findAll(xml)
+                .map { it.groupValues[1].replace(Regex("\\s+"), " ").trim() }
+                .take(3)
+                .toList()
+            val msg = if (titles.isEmpty()) "No arXiv papers found for \"$query\"."
+            else "Latest arXiv papers on $query: ${titles.joinToString("; ")}."
+            PluginExecutionOutcome(true, msg, "arXiv")
+        }
+    }
+
+    private fun executeRestCountriesPrompt(userPrompt: String): PluginExecutionOutcome {
+        val country = userPrompt
+            .replace(Regex("^(?:please\\s+)?(?:check|search|tell me about|country info for)\\s+", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .ifBlank { "Kenya" }
+        val req = Request.Builder()
+            .url("https://restcountries.com/v3.1/name/${URLEncoder.encode(country, "UTF-8")}?fields=name,capital,population,region")
+            .build()
+        return httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return PluginExecutionOutcome(false, "No country match found for $country.", "World Countries")
+            val first = JSONArray(resp.body?.string().orEmpty()).optJSONObject(0)
+                ?: return PluginExecutionOutcome(false, "No country data for $country.", "World Countries")
+            val name = first.optJSONObject("name")?.optString("common", country) ?: country
+            val capital = first.optJSONArray("capital")?.optString(0) ?: "unknown capital"
+            val region = first.optString("region", "")
+            val pop = first.optLong("population", 0L)
+            PluginExecutionOutcome(true, "$name is in $region, capital $capital, population about ${String.format(Locale.US, "%,d", pop)}.", "World Countries")
+        }
+    }
+
+    private fun executeNasaApodPrompt(): PluginExecutionOutcome {
+        val req = Request.Builder().url("https://api.nasa.gov/planetary/apod?api_key=DEMO_KEY").build()
+        return httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return PluginExecutionOutcome(false, "NASA APOD returned HTTP ${resp.code}.", "NASA")
+            val obj = JSONObject(resp.body?.string().orEmpty())
+            val title = obj.optString("title", "Astronomy Picture")
+            val exp = obj.optString("explanation").take(360)
+            PluginExecutionOutcome(true, "Today's NASA feature — $title: $exp", "NASA Space")
         }
     }
 

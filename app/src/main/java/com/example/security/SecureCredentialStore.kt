@@ -366,6 +366,70 @@ class SecureCredentialStore(context: Context) {
         remove(KEY_NVIDIA_NIM_API_OVERRIDE)
     }
 
+    fun getVoiceMacros(): List<VoiceMacroEntry> {
+        val rawJson = getDecrypted(KEY_VOICE_MACROS_JSON) ?: return emptyList()
+        return parseVoiceMacrosJson(rawJson)
+    }
+
+    fun saveVoiceMacro(triggerPhrase: String, stepsPrompt: String): VoiceMacroEntry {
+        val cleanTrigger = triggerPhrase.trim()
+        val cleanSteps = stepsPrompt.trim()
+        val normTarget = normalizeMacroTrigger(cleanTrigger)
+        val current = getVoiceMacros().toMutableList()
+        val existingIdx = current.indexOfFirst { normalizeMacroTrigger(it.triggerPhrase) == normTarget }
+        val entry = VoiceMacroEntry(
+            id = if (existingIdx >= 0) current[existingIdx].id else UUID.randomUUID().toString(),
+            triggerPhrase = cleanTrigger,
+            stepsPrompt = cleanSteps,
+            createdAtMs = System.currentTimeMillis()
+        )
+        if (existingIdx >= 0) {
+            current[existingIdx] = entry
+        } else {
+            current.add(0, entry)
+        }
+        persistVoiceMacros(current.take(40))
+        return entry
+    }
+
+    fun findMatchingVoiceMacro(spokenText: String): VoiceMacroEntry? {
+        val macros = getVoiceMacros()
+        return matchVoiceMacro(spokenText, macros)
+    }
+
+    fun deleteVoiceMacro(idOrTrigger: String): Boolean {
+        val target = normalizeMacroTrigger(idOrTrigger)
+        val current = getVoiceMacros()
+        val updated = current.filterNot {
+            it.id == idOrTrigger.trim() || normalizeMacroTrigger(it.triggerPhrase) == target
+        }
+        if (updated.size == current.size) return false
+        persistVoiceMacros(updated)
+        return true
+    }
+
+    private fun persistVoiceMacros(entries: List<VoiceMacroEntry>) {
+        val arr = JSONArray()
+        entries.forEach { m ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", m.id)
+                    put("triggerPhrase", m.triggerPhrase)
+                    put("stepsPrompt", m.stepsPrompt)
+                    put("createdAtMs", m.createdAtMs)
+                }
+            )
+        }
+        putEncrypted(KEY_VOICE_MACROS_JSON, arr.toString())
+    }
+
+    data class VoiceMacroEntry(
+        val id: String = UUID.randomUUID().toString(),
+        val triggerPhrase: String,
+        val stepsPrompt: String,
+        val createdAtMs: Long = System.currentTimeMillis()
+    )
+
     data class OwnerVoiceProfile(
         val anchorBands: DoubleArray,
         val adaptiveBands: DoubleArray,
@@ -447,5 +511,52 @@ class SecureCredentialStore(context: Context) {
         const val KEY_DEVICE_SAFE_WORD = "device_safe_word"
         const val KEY_DEVICE_UNLOCK_PATTERN = "device_unlock_pattern"
         const val KEY_DEVICE_UNLOCK_PIN = "device_unlock_pin"
+        const val KEY_VOICE_MACROS_JSON = "voice_macros_json"
+
+        fun normalizeMacroTrigger(raw: String): String =
+            raw.lowercase(Locale.US)
+                .replace(Regex("^(?:(?:hey|ok|okay|yo)(?:[,\\s]+(?:zyrax|jarvis|zy|rax|zee|zax))?|(?:zyrax|jarvis|zy|rax|zee|zax))[,\\s]+"), "")
+                .replace(Regex("^(?:run|execute|activate|trigger|start)\\s+(?:(?:my|the)\\s+)?(?:(?:routine|macro)\\s+)?(?:(?:called|named)\\s+)?"), "")
+                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+
+        fun matchVoiceMacro(spokenText: String, macros: List<VoiceMacroEntry>): VoiceMacroEntry? {
+            if (macros.isEmpty()) return null
+            val normSpoken = normalizeMacroTrigger(spokenText)
+            if (normSpoken.length < 2) return null
+            val rawLower = spokenText.lowercase(Locale.US).trim()
+            if (rawLower.startsWith("save routine") ||
+                rawLower.startsWith("create routine") ||
+                rawLower.startsWith("save macro") ||
+                rawLower.startsWith("create macro") ||
+                rawLower.startsWith("when i say ") ||
+                rawLower.startsWith("delete routine") ||
+                rawLower.startsWith("delete macro")
+            ) {
+                return null
+            }
+            return macros.firstOrNull { normalizeMacroTrigger(it.triggerPhrase) == normSpoken }
+        }
+
+        fun parseVoiceMacrosJson(rawJson: String): List<VoiceMacroEntry> = runCatching {
+            val arr = JSONArray(rawJson)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val trigger = obj.optString("triggerPhrase").trim()
+                    val steps = obj.optString("stepsPrompt").trim()
+                    if (trigger.isBlank() || steps.isBlank()) continue
+                    add(
+                        VoiceMacroEntry(
+                            id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                            triggerPhrase = trigger,
+                            stepsPrompt = steps,
+                            createdAtMs = obj.optLong("createdAtMs", 0L)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 }

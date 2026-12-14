@@ -61,7 +61,9 @@ data class JarvisUserSettings(
     val preferredMusicSourceType: String = "",
     val preferredMusicAppPackage: String = "",
     val preferredMusicAppLabel: String = "",
-    val customNicknames: List<String> = DEFAULT_CUSTOM_NICKNAMES
+    val customNicknames: List<String> = DEFAULT_CUSTOM_NICKNAMES,
+    val activeOfflineBrainId: String = "lfm25",
+    val cognitiveModeId: String = "AUTONOMOUS"
 ) {
     companion object {
         val DEFAULT_CUSTOM_NICKNAMES: List<String> = listOf("Zy", "Rax", "Zee", "Zax")
@@ -126,6 +128,8 @@ class JarvisPreferencesRepository(private val context: Context) {
         val PREFERRED_MUSIC_APP_PACKAGE = stringPreferencesKey("preferred_music_app_package")
         val PREFERRED_MUSIC_APP_LABEL = stringPreferencesKey("preferred_music_app_label")
         val CUSTOM_NICKNAMES_CSV = stringPreferencesKey("custom_wake_nicknames_csv")
+        val ACTIVE_OFFLINE_BRAIN_ID = stringPreferencesKey("active_offline_brain_id")
+        val COGNITIVE_MODE_ID = stringPreferencesKey("cognitive_mode_id")
     }
 
     val settingsFlow: Flow<JarvisUserSettings> = context.jarvisDataStore.data.map { prefs ->
@@ -211,7 +215,9 @@ class JarvisPreferencesRepository(private val context: Context) {
             preferredMusicSourceType = prefs[Keys.PREFERRED_MUSIC_SOURCE_TYPE] ?: "",
             preferredMusicAppPackage = prefs[Keys.PREFERRED_MUSIC_APP_PACKAGE] ?: "",
             preferredMusicAppLabel = prefs[Keys.PREFERRED_MUSIC_APP_LABEL] ?: "",
-            customNicknames = parseNicknamesCsv(prefs[Keys.CUSTOM_NICKNAMES_CSV])
+            customNicknames = parseNicknamesCsv(prefs[Keys.CUSTOM_NICKNAMES_CSV]),
+            activeOfflineBrainId = prefs[Keys.ACTIVE_OFFLINE_BRAIN_ID] ?: "lfm25",
+            cognitiveModeId = prefs[Keys.COGNITIVE_MODE_ID] ?: "AUTONOMOUS"
         )
     }
 
@@ -521,6 +527,18 @@ class JarvisPreferencesRepository(private val context: Context) {
     suspend fun resetDefaultNicknames() {
         context.jarvisDataStore.edit { prefs ->
             prefs[Keys.CUSTOM_NICKNAMES_CSV] = JarvisUserSettings.DEFAULT_CUSTOM_NICKNAMES.joinToString("|")
+        }
+    }
+
+    suspend fun setActiveOfflineBrainId(brainId: String) {
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_OFFLINE_BRAIN_ID] = brainId.trim().ifBlank { "lfm25" }
+        }
+    }
+
+    suspend fun setCognitiveModeId(modeId: String) {
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.COGNITIVE_MODE_ID] = modeId.trim().ifBlank { "AUTONOMOUS" }
         }
     }
 }

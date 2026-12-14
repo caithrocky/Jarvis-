@@ -24,6 +24,12 @@
     <!-- Optional Contact Display-Name / Nickname Resolution -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
 
+    <!-- Live AR Camera Vision & Optional Location Telemetry -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
     <!-- Translucent Floating Orb Overlay & Always-On Sleep/Wake -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -153,6 +159,40 @@
             android:exported="false"
             android:foregroundServiceType="microphone"
             android:stopWithTask="false" />
+
+        <service
+            android:name=".voice.ZyraxVoiceInteractionService"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <meta-data
+                android:name="android.voice_interaction"
+                android:resource="@xml/zyrax_voice_interaction" />
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".voice.ZyraxVoiceInteractionSessionService"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION" />
+
+        <service
+            android:name=".voice.ZyraxRecognitionService"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/app_name">
+            <meta-data
+                android:name="android.speech"
+                android:resource="@xml/zyrax_recognition" />
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
 
         <service
             android:name=".voice.JarvisFloatingOrbService"

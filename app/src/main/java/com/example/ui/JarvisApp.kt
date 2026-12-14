@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.BubbleChart
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Menu
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -101,7 +103,9 @@ import com.example.ui.screens.CredentialsVaultScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeDashboardScreen
 import com.example.ui.screens.JarvisChatScreen
+import com.example.ui.screens.NeuralHubScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.ZyraxVisionScreen
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.JarvisTheme
@@ -256,9 +260,18 @@ fun JarvisApp(viewModel: JarvisViewModel) {
         viewModel.navigateTo(JarvisSection.HOME)
     }
 
-    val drawerItems = remember(uiState.savedCredentials.size, uiState.unreadNotificationCount) {
+    val drawerItems = remember(
+        uiState.savedCredentials.size,
+        uiState.unreadNotificationCount,
+        uiState.offlineModelsState.totalFootprintBytes,
+        settings.cognitiveModeId
+    ) {
+        val coreSize = com.example.assistant.OfflineModelManager.formatMb(uiState.offlineModelsState.totalFootprintBytes)
+        val activeMode = com.example.assistant.ZyraxCognitiveMode.fromId(settings.cognitiveModeId).label
         listOf(
             DrawerNavItem(JarvisSection.HOME, "Home", "Voice-first orb screen", Icons.Filled.Home),
+            DrawerNavItem(JarvisSection.VISION, "ZYRAX Vision Eyes", "Live AR camera & NVIDIA multimodal AI", Icons.Filled.Visibility),
+            DrawerNavItem(JarvisSection.NEURAL_HUB, "Neural Hub", "$coreSize core • $activeMode • Sensors", Icons.Filled.Hub),
             DrawerNavItem(JarvisSection.JARVIS, "Voice Transcript", "Conversation history & memory", Icons.Filled.AutoAwesome),
             DrawerNavItem(
                 JarvisSection.VAULT,
@@ -352,7 +365,8 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                 onTriggerSuggestion = viewModel::triggerOrScheduleSuggestion,
                                 onRunAutomationNow = viewModel::runAutomationNow,
                                 onDeleteAutomation = viewModel::deleteAutomation,
-                                onOpenScreenHelperDialog = { showScreenHelperDisclosure = true }
+                                onOpenScreenHelperDialog = { showScreenHelperDisclosure = true },
+                                onToggleTorch = { viewModel.toggleFlashlight("toggle") }
                             )
                         } else {
                             Column(
@@ -366,6 +380,8 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                 SecondaryScreenTopBar(
                                     title = when (uiState.selectedSection) {
                                         JarvisSection.JARVIS -> "Voice Transcript"
+                                        JarvisSection.VISION -> "ZYRAX Vision Eyes"
+                                        JarvisSection.NEURAL_HUB -> "Neural Command Hub"
                                         JarvisSection.VAULT -> "Credentials Vault"
                                         JarvisSection.HISTORY -> "Activity History"
                                         JarvisSection.SETTINGS -> "Settings"
@@ -379,6 +395,41 @@ fun JarvisApp(viewModel: JarvisViewModel) {
 
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                                     when (uiState.selectedSection) {
+                                        JarvisSection.VISION -> ZyraxVisionScreen(
+                                            uiState = uiState,
+                                            onAnalyzeCapture = viewModel::analyzeVisionCapture,
+                                            onAnalyzeImageUri = viewModel::analyzeVisionImageUri,
+                                            onToggleTorch = { viewModel.toggleFlashlight("toggle") },
+                                            onRefreshTelemetry = viewModel::refreshHardwareTelemetry
+                                        )
+
+                                        JarvisSection.NEURAL_HUB -> NeuralHubScreen(
+                                            uiState = uiState,
+                                            settings = settings,
+                                            onSelectCognitiveMode = viewModel::setCognitiveMode,
+                                            onSelectActiveOfflineBrain = viewModel::setActiveOfflineBrain,
+                                            onDownloadStarterCore = viewModel::downloadStarterNeuralCore,
+                                            onDownloadLfmModel = viewModel::downloadLfmOfflineModel,
+                                            onCancelLfmDownload = viewModel::cancelLfmDownload,
+                                            onDeleteLfmModel = viewModel::deleteLfmOfflineModel,
+                                            onDownloadVoskModel = viewModel::downloadVoskOfflineModel,
+                                            onCancelVoskDownload = viewModel::cancelVoskDownload,
+                                            onDeleteVoskModel = viewModel::deleteVoskOfflineModel,
+                                            onDownloadExtraPack = viewModel::downloadExtraPack,
+                                            onCancelExtraPack = viewModel::cancelExtraPack,
+                                            onDeleteExtraPack = viewModel::deleteExtraPack,
+                                            onRefreshTelemetry = viewModel::refreshHardwareTelemetry,
+                                            onToggleTorch = { viewModel.toggleFlashlight("toggle") },
+                                            onTriggerSosTorch = { viewModel.toggleFlashlight("sos") },
+                                            onRunSpokenDiagnostics = {
+                                                viewModel.sendUserQuery("Run full diagnostics", fromVoice = false)
+                                            },
+                                            onOpenVisionEyes = { viewModel.navigateTo(JarvisSection.VISION) },
+                                            onRunVoiceMacro = viewModel::runVoiceMacro,
+                                            onSaveVoiceMacro = viewModel::saveVoiceMacro,
+                                            onDeleteVoiceMacro = viewModel::deleteVoiceMacro
+                                        )
+
                                         JarvisSection.JARVIS -> JarvisChatScreen(
                                             uiState = uiState,
                                             settings = settings,
@@ -395,7 +446,10 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onClearMemories = viewModel::clearAllMemories,
                                             onClearSummary = viewModel::clearConversationSummary,
                                             onExportMemoriesText = viewModel::buildMemoriesExportText,
-                                            onClearChat = viewModel::clearChatHistory
+                                            onClearChat = viewModel::clearChatHistory,
+                                            onAttachDocument = viewModel::attachChatDocument,
+                                            onAttachMedia = viewModel::attachChatMedia,
+                                            onClearAttachment = viewModel::clearAttachedContext
                                         )
 
                                         JarvisSection.VAULT -> CredentialsVaultScreen(
@@ -461,6 +515,11 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onDownloadVoskModel = viewModel::downloadVoskOfflineModel,
                                             onCancelVoskDownload = viewModel::cancelVoskDownload,
                                             onDeleteVoskModel = viewModel::deleteVoskOfflineModel,
+                                            onDownloadStarterNeuralCore = viewModel::downloadStarterNeuralCore,
+                                            onDownloadExtraPack = viewModel::downloadExtraPack,
+                                            onCancelExtraPack = viewModel::cancelExtraPack,
+                                            onDeleteExtraPack = viewModel::deleteExtraPack,
+                                            onSelectActiveOfflineBrain = viewModel::setActiveOfflineBrain,
                                             onAddQuickSettingsTile = { viewModel.requestAddQuickSettingsTile(context) },
                                             onOpenPluginConnect = viewModel::openPluginConnectDialog,
                                             onDismissPluginConnect = viewModel::dismissPluginConnectDialog,
@@ -469,6 +528,8 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onDisconnectPlugin = viewModel::disconnectPlugin,
                                             onAddCustomPlugin = viewModel::addCustomPlugin,
                                             onRemoveCustomPlugin = viewModel::removeCustomPlugin,
+                                            onQuickTogglePlugin = viewModel::quickTogglePlugin,
+                                            onConnectPluginAppBridge = viewModel::connectPluginViaAppBridge,
                                             onAddCustomNickname = viewModel::addCustomNickname,
                                             onUpdateCustomNickname = viewModel::updateCustomNickname,
                                             onRemoveCustomNickname = viewModel::removeCustomNickname,

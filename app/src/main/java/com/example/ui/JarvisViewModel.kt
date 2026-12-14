@@ -4,24 +4,33 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.BatteryManager
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.JarvisApplication
 import com.example.assistant.AccessibilityDiagnostics
 import com.example.assistant.AccessibilityHealthState
 import com.example.assistant.FuturisticMissionSuggestion
+import com.example.assistant.HardwareTelemetrySnapshot
 import com.example.assistant.JarvisAccessibilityClient
 import com.example.assistant.JarvisAccessibilityService
 import com.example.assistant.JarvisSystemAssistant
 import com.example.assistant.ModelInstallStage
+import com.example.assistant.NextGenCapabilitiesEngine
 import com.example.assistant.NotificationVaultBridge
 import com.example.assistant.OfflineAssistantEngine
+import com.example.assistant.OfflineModelManager
 import com.example.assistant.OfflineModelsUiState
+import com.example.assistant.ZyraxCognitiveMode
 import com.example.data.local.AiActivityLogEntity
 import com.example.data.local.ConversationMessageEntity
 import com.example.data.local.DeviceAppKnowledgeEntity
@@ -58,6 +67,8 @@ import kotlinx.coroutines.launch
 enum class JarvisSection(val route: String, val label: String) {
     HOME("home", "Home"),
     JARVIS("zyrax", "ZYRAX"),
+    VISION("vision", "Vision Eyes"),
+    NEURAL_HUB("neural_hub", "Neural Hub"),
     VAULT("vault", "Credentials"),
     HISTORY("history", "Activity"),
     SETTINGS("settings", "Settings")
@@ -83,6 +94,7 @@ data class JarvisUiState(
     val accessibilityStatusDetail: String = "Permission disabled in Android Accessibility Settings",
     val accessibilityLastFailure: String? = null,
     val hasNotificationAccess: Boolean = false,
+    val isDefaultDigitalAssistant: Boolean = false,
     val unreadNotificationCount: Int = 0,
     val activeUiMode: AssistantUiMode = AssistantUiMode.FULL_APP,
     val taskProgress: TaskExecutionProgress = TaskExecutionProgress(),
@@ -120,7 +132,13 @@ data class JarvisUiState(
     val activePluginConnectTarget: PluginDefinition? = null,
     val pluginVerifyStatus: String? = null,
     val isVerifyingPlugin: Boolean = false,
-    val rollingSummary: String = ""
+    val rollingSummary: String = "",
+    val attachedContextLabel: String? = null,
+    val hardwareTelemetry: HardwareTelemetrySnapshot = HardwareTelemetrySnapshot(),
+    val torchEnabled: Boolean = false,
+    val visionAnalysisResult: String? = null,
+    val isAnalyzingVision: Boolean = false,
+    val savedVoiceMacros: List<SecureCredentialStore.VoiceMacroEntry> = emptyList()
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -213,7 +231,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val hasSafeWord = credentialStore.hasDeviceSafeWord()
         val patternLen = credentialStore.getDeviceUnlockPattern().size
         val pinLen = credentialStore.getDeviceUnlockPin().length
+        val isAssistantDefault = com.example.voice.ZyraxVoiceInteractionService.isAssistantDefault(app)
         val onlineNow = OfflineAssistantEngine.isNetworkConnected(app)
+        val savedMacros = credentialStore.getVoiceMacros()
         _uiState.update {
             it.copy(
                 hasOverlayPermission = overlayOk,
@@ -222,6 +242,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 accessibilityStatusDetail = accSnapshot.detail,
                 accessibilityLastFailure = accSnapshot.lastFailure,
                 hasNotificationAccess = notifOk,
+                isDefaultDigitalAssistant = isAssistantDefault,
                 signupProfile = profile,
                 savedCredentials = credentials,
                 hasRuntimeNvidiaKeyOverride = hasRuntimeKey,
@@ -231,7 +252,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 hasDeviceSafeWord = hasSafeWord,
                 deviceUnlockPatternLength = patternLen,
                 deviceUnlockPinLength = pinLen,
-                isOnline = onlineNow
+                isOnline = onlineNow,
+                savedVoiceMacros = savedMacros
             )
         }
     }
@@ -240,9 +262,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             offlineModelManager.state.collect { modelsState ->
                 _uiState.update { state ->
+                    val anyLlmReady = modelsState.lfmModel.stage == ModelInstallStage.INSTALLED ||
+                        modelsState.extraPacks.values.any { it.stage == ModelInstallStage.INSTALLED }
                     state.copy(
                         offlineModelsState = modelsState,
-                        isLfmOfflineReady = modelsState.lfmModel.stage == ModelInstallStage.INSTALLED,
+                        isLfmOfflineReady = anyLlmReady,
                         isVoskOfflineReady = modelsState.voskSttModel.stage == ModelInstallStage.INSTALLED
                     )
                 }
@@ -321,15 +345,36 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             coordinator.navigationEvents.collect { navTarget ->
-                val section = when (navTarget) {
+                val section = when (navTarget.lowercase()) {
                     "home", "dashboard" -> JarvisSection.HOME
                     "zyrax", "chat" -> JarvisSection.JARVIS
+                    "vision", "vision eyes", "ar vision", "scanner" -> JarvisSection.VISION
+                    "neural_hub", "neural hub", "command center" -> JarvisSection.NEURAL_HUB
                     "vault", "credentials", "plugin" -> JarvisSection.VAULT
                     "history", "activity" -> JarvisSection.HISTORY
                     "settings" -> JarvisSection.SETTINGS
                     else -> JarvisSection.HOME
                 }
                 navigateTo(section)
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                coordinator.hardwareTelemetry,
+                coordinator.torchEnabled,
+                coordinator.visionAnalysisResult,
+                coordinator.isAnalyzingVision
+            ) { tel, torch, visionRes, analyzing ->
+                Tuple5(tel, torch, visionRes, analyzing, Unit)
+            }.collect { (tel, torch, visionRes, analyzing, _) ->
+                _uiState.update {
+                    it.copy(
+                        hardwareTelemetry = tel,
+                        torchEnabled = torch,
+                        visionAnalysisResult = visionRes,
+                        isAnalyzingVision = analyzing
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -356,11 +401,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             combine(
                 coordinator.lastUserPrompt,
-                coordinator.aiHudHeadline
-            ) { prompt, aiHeadline ->
-                prompt to aiHeadline
-            }.collect { (prompt, aiHeadline) ->
-                _uiState.update { it.copy(lastUserPrompt = prompt, aiHudHeadline = aiHeadline) }
+                coordinator.aiHudHeadline,
+                coordinator.attachedContextLabel
+            ) { prompt, aiHeadline, attachLabel ->
+                Triple(prompt, aiHeadline, attachLabel)
+            }.collect { (prompt, aiHeadline, attachLabel) ->
+                _uiState.update {
+                    it.copy(
+                        lastUserPrompt = prompt,
+                        aiHudHeadline = aiHeadline,
+                        attachedContextLabel = attachLabel
+                    )
+                }
             }
         }
     }
@@ -593,6 +645,94 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun sendUserQuery(rawPrompt: String, fromVoice: Boolean = false) {
         coordinator.submitQuery(rawPrompt, fromVoice = fromVoice)
+    }
+
+    fun attachChatDocument(uri: Uri) {
+        viewModelScope.launch {
+            val (label, content) = withContext(Dispatchers.IO) {
+                extractSafAttachment(uri, isVisualMedia = false)
+            }
+            coordinator.attachFileOrMediaContext(label, content)
+            _uiState.update {
+                it.copy(snackbarMessage = "Attached \"$label\" — ask ZYRAX about it by voice, Rocky.")
+            }
+        }
+    }
+
+    fun attachChatMedia(uri: Uri) {
+        viewModelScope.launch {
+            val (label, content, imageBase64) = withContext(Dispatchers.IO) {
+                val (lbl, textMeta) = extractSafAttachment(uri, isVisualMedia = true)
+                val mime = app.contentResolver.getType(uri).orEmpty()
+                val encoded = if (mime.startsWith("image/") || mime.isBlank()) {
+                    NextGenCapabilitiesEngine.decodeAndEncodeImageUri(app, uri)
+                } else null
+                Triple(lbl, textMeta, encoded)
+            }
+            coordinator.attachFileOrMediaContext(label, content, imageBase64)
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = if (imageBase64 != null) {
+                        "Image \"$label\" ready for NVIDIA Vision — ask ZYRAX anything about it!"
+                    } else {
+                        "Attached media \"$label\" — ask ZYRAX about it anytime."
+                    }
+                )
+            }
+        }
+    }
+
+    fun clearAttachedContext() {
+        coordinator.clearAttachedContext()
+    }
+
+    private fun extractSafAttachment(uri: Uri, isVisualMedia: Boolean): Pair<String, String> {
+        var displayName = if (isVisualMedia) "Selected Media" else "Selected Document"
+        var sizeBytes = -1L
+        runCatching {
+            app.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) {
+                        c.getString(nameIdx)?.trim()?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                    }
+                    if (sizeIdx >= 0) sizeBytes = c.getLong(sizeIdx)
+                }
+            }
+        }
+        val mime = app.contentResolver.getType(uri).orEmpty()
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        val isTextLike = mime.startsWith("text/") ||
+            mime.contains("json") ||
+            mime.contains("csv") ||
+            mime.contains("xml") ||
+            ext in setOf("txt", "md", "csv", "json", "log", "kt", "java", "py", "pine", "js", "ts", "yaml", "yml", "xml", "html", "sql")
+
+        if (isTextLike && !isVisualMedia) {
+            val preview = runCatching {
+                app.contentResolver.openInputStream(uri)?.use { stream ->
+                    stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        val buf = CharArray(3500)
+                        val count = reader.read(buf)
+                        if (count > 0) String(buf, 0, count) else ""
+                    }
+                }
+            }.getOrNull().orEmpty().trim()
+            if (preview.isNotBlank()) {
+                return displayName to "MIME: ${mime.ifBlank { "text/plain" }}\nContent:\n$preview"
+            }
+        }
+
+        val sizeText = if (sizeBytes > 0L) "${(sizeBytes / 1024L).coerceAtLeast(1L)} KB" else "Unknown size"
+        val meta = "Filename: $displayName | Type: ${mime.ifBlank { if (isVisualMedia) "media/*" else "application/octet-stream" }} | Size: $sizeText | Source URI: $uri"
+        return displayName to meta
     }
 
     fun openWebsiteInChrome(urlOrSite: String) {
@@ -1063,6 +1203,97 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(snackbarMessage = "Removed offline voice recognition model from device.") }
     }
 
+    fun downloadStarterNeuralCore() {
+        offlineModelManager.downloadStarterNeuralCore()
+        _uiState.update {
+            it.copy(snackbarMessage = "Installing 772MB+ Offline Neural Core (LFM2.5 1.2B + Vosk STT)...")
+        }
+    }
+
+    fun downloadExtraPack(packId: String) {
+        val spec = OfflineModelManager.EXTRA_GGUF_PACKS.firstOrNull { it.id == packId } ?: return
+        offlineModelManager.downloadExtraPack(packId)
+        _uiState.update { it.copy(snackbarMessage = "Downloading ${spec.displayName}...") }
+    }
+
+    fun cancelExtraPack(packId: String) {
+        offlineModelManager.cancelExtraPack(packId)
+        _uiState.update { it.copy(snackbarMessage = "Paused neural pack download.") }
+    }
+
+    fun deleteExtraPack(packId: String) {
+        viewModelScope.launch {
+            localLfmEngine.unloadModel()
+            offlineModelManager.deleteExtraPack(packId)
+            _uiState.update { it.copy(snackbarMessage = "Removed neural pack from device.") }
+        }
+    }
+
+    fun setActiveOfflineBrain(packId: String) = viewModelScope.launch {
+        localLfmEngine.unloadModel()
+        prefsRepo.setActiveOfflineBrainId(packId)
+        _uiState.update { it.copy(snackbarMessage = "Active local neural brain updated, Rocky.") }
+    }
+
+    fun setCognitiveMode(mode: ZyraxCognitiveMode) = viewModelScope.launch {
+        prefsRepo.setCognitiveModeId(mode.id)
+        _uiState.update { it.copy(snackbarMessage = "Copilot switched to ${mode.label}, Rocky.") }
+    }
+
+    fun refreshHardwareTelemetry() {
+        coordinator.refreshHardwareTelemetry()
+    }
+
+    fun toggleFlashlight(mode: String = "toggle") {
+        coordinator.toggleFlashlightDirect(mode)
+    }
+
+    fun analyzeVisionCapture(bitmap: Bitmap, prompt: String) {
+        coordinator.analyzeCameraVisionCapture(bitmap, prompt)
+    }
+
+    fun analyzeVisionImageUri(uri: Uri, prompt: String) {
+        viewModelScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                app.contentResolver.openInputStream(uri)?.use { stream ->
+                    android.graphics.BitmapFactory.decodeStream(stream)
+                }
+            }
+            if (bmp != null) {
+                coordinator.analyzeCameraVisionCapture(bmp, prompt)
+            } else {
+                _uiState.update { it.copy(snackbarMessage = "Couldn't decode that photo, Rocky.") }
+            }
+        }
+    }
+
+    fun saveVoiceMacro(trigger: String, steps: String) {
+        val cleanTrigger = trigger.trim()
+        val cleanSteps = steps.trim()
+        if (cleanTrigger.length < 2 || cleanSteps.isBlank()) return
+        credentialStore.saveVoiceMacro(cleanTrigger, cleanSteps)
+        _uiState.update {
+            it.copy(
+                savedVoiceMacros = credentialStore.getVoiceMacros(),
+                snackbarMessage = "Saved routine \"$cleanTrigger\", Rocky."
+            )
+        }
+    }
+
+    fun deleteVoiceMacro(idOrTrigger: String) {
+        credentialStore.deleteVoiceMacro(idOrTrigger)
+        _uiState.update {
+            it.copy(
+                savedVoiceMacros = credentialStore.getVoiceMacros(),
+                snackbarMessage = "Removed voice routine."
+            )
+        }
+    }
+
+    fun runVoiceMacro(macro: SecureCredentialStore.VoiceMacroEntry) {
+        coordinator.submitQuery(macro.triggerPhrase, fromVoice = false)
+    }
+
     fun previewJarvisVoice() {
         val current = settings.value
         voiceEngine.configureVoice(
@@ -1180,6 +1411,44 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun quickTogglePlugin(plugin: PluginDefinition) {
+        if (pluginRepo.isConnected(plugin.id)) {
+            disconnectPlugin(plugin.id)
+        } else {
+            pluginRepo.quickConnectPlugin(plugin, com.example.plugins.PluginConnectionMode.INSTANT_PUBLIC)
+            viewModelScope.launch {
+                localRepo.logAiActivity("PLUGIN_CONNECT", "1-tap connected ${plugin.name}")
+            }
+            _uiState.update {
+                it.copy(
+                    activePluginConnectTarget = null,
+                    pluginVerifyStatus = null,
+                    isVerifyingPlugin = false,
+                    snackbarMessage = "${plugin.name} connected in 1 tap, Rocky."
+                )
+            }
+        }
+    }
+
+    fun connectPluginViaAppBridge(plugin: PluginDefinition) {
+        pluginRepo.quickConnectPlugin(
+            plugin = plugin,
+            mode = com.example.plugins.PluginConnectionMode.APP_BRIDGE,
+            accountLabel = "Phone App Bridge"
+        )
+        viewModelScope.launch {
+            localRepo.logAiActivity("PLUGIN_CONNECT", "Connected ${plugin.name} via Phone App Bridge")
+        }
+        _uiState.update {
+            it.copy(
+                activePluginConnectTarget = null,
+                pluginVerifyStatus = null,
+                isVerifyingPlugin = false,
+                snackbarMessage = "${plugin.name} connected via Phone App Bridge — ready by voice, Rocky."
+            )
+        }
+    }
+
     fun connectPlugin(
         plugin: PluginDefinition,
         accountLabel: String,
@@ -1194,8 +1463,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val cleanToken = apiToken.trim()
         val cleanEndpoint = endpointUrl.trim().ifBlank { plugin.defaultEndpointUrl }
         if (cleanToken.isBlank() && cleanEndpoint.isBlank()) {
-            _uiState.update { it.copy(snackbarMessage = "Enter a token or endpoint URL for ${plugin.name}, Sir.") }
+            _uiState.update { it.copy(snackbarMessage = "Enter a token or tap Connect via Phone App for ${plugin.name}.") }
             return
+        }
+        val mode = when (plugin.connectionMode) {
+            com.example.plugins.PluginConnectionMode.INSTANT_PUBLIC,
+            com.example.plugins.PluginConnectionMode.APP_BRIDGE -> com.example.plugins.PluginConnectionMode.TOKEN_OR_KEY
+            else -> plugin.connectionMode
         }
         pluginRepo.saveConnection(
             ConnectedPluginConfig(
@@ -1207,18 +1481,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 authHeaderName = authHeaderName.trim().ifBlank { plugin.defaultAuthHeaderName },
                 authPrefix = authPrefix.trim(),
                 customHeadersJson = customHeadersJson.trim(),
-                bodyTemplate = bodyTemplate.trim()
+                bodyTemplate = bodyTemplate.trim(),
+                connectionMode = mode
             )
         )
         viewModelScope.launch {
-            localRepo.logAiActivity("PLUGIN_CONNECT", "Connected ${plugin.name} plugin")
+            localRepo.logAiActivity("PLUGIN_CONNECT", "Connected ${plugin.name} connector")
         }
         _uiState.update {
             it.copy(
                 activePluginConnectTarget = null,
                 pluginVerifyStatus = null,
                 isVerifyingPlugin = false,
-                snackbarMessage = "${plugin.name} plugin connected & encrypted in Keystore, Sir."
+                snackbarMessage = "${plugin.name} connected & encrypted in Keystore, Rocky."
             )
         }
     }
@@ -1230,7 +1505,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 activePluginConnectTarget = null,
                 pluginVerifyStatus = null,
-                snackbarMessage = "Disconnected $name plugin, Sir."
+                snackbarMessage = "Disconnected $name connector."
             )
         }
     }

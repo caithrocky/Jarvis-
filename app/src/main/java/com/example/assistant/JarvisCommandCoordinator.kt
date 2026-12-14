@@ -2,9 +2,11 @@ package com.example.assistant
 
 import android.Manifest
 import android.app.KeyguardManager
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -30,6 +32,7 @@ import com.example.domain.model.TaskStage
 import com.example.plugins.ConnectedPluginConfig
 import com.example.plugins.PendingPluginActionDraft
 import com.example.plugins.PluginCatalog
+import com.example.plugins.PluginConnectionMode
 import com.example.plugins.PluginDefinition
 import com.example.plugins.PluginExecutionEngine
 import com.example.plugins.PluginRepository
@@ -78,7 +81,13 @@ private data class ContextFetchBundle(
     val webResult: com.example.data.remote.WebSearchResult?,
     val history: List<com.example.data.local.ConversationMessageEntity>,
     val memories: List<com.example.data.local.MemoryFactEntity>,
-    val rollingSummary: String?
+    val rollingSummary: String?,
+    val installedAppsSummary: String?,
+    val osAssistContextSummary: String?,
+    val attachedDocumentSummary: String?,
+    val savedMacrosSummary: String?,
+    val attachedImageBase64: String? = null,
+    val hardwareTelemetry: HardwareTelemetrySnapshot? = null
 )
 
 private enum class MessageStage {
@@ -196,6 +205,24 @@ class JarvisCommandCoordinator(
     @Volatile
     private var cachedActiveAutomationsCount: Int = 0
 
+    @Volatile
+    private var osAssistUrl: String? = null
+
+    @Volatile
+    private var osAssistScreenText: String? = null
+
+    @Volatile
+    private var osAssistCapturedAtMs: Long = 0L
+
+    @Volatile
+    private var pendingAttachedContext: String? = null
+
+    @Volatile
+    private var pendingAttachedImageBase64: String? = null
+
+    @Volatile
+    private var executingMacroDepth: Int = 0
+
     private var taskResetJob: Job? = null
     private var activeCommandJob: Job? = null
     private var hudHeadlineClearJob: Job? = null
@@ -225,7 +252,23 @@ class JarvisCommandCoordinator(
     val pendingConfirmationSummary: StateFlow<String?> = _pendingConfirmationSummary.asStateFlow()
 
     private val _rollingSummary = MutableStateFlow("")
+    val _rollingSummaryState get() = _rollingSummary
     val rollingSummary: StateFlow<String> = _rollingSummary.asStateFlow()
+
+    private val _attachedContextLabel = MutableStateFlow<String?>(null)
+    val attachedContextLabel: StateFlow<String?> = _attachedContextLabel.asStateFlow()
+
+    private val _hardwareTelemetry = MutableStateFlow(HardwareTelemetrySnapshot())
+    val hardwareTelemetry: StateFlow<HardwareTelemetrySnapshot> = _hardwareTelemetry.asStateFlow()
+
+    private val _torchEnabled = MutableStateFlow(false)
+    val torchEnabled: StateFlow<Boolean> = _torchEnabled.asStateFlow()
+
+    private val _visionAnalysisResult = MutableStateFlow<String?>(null)
+    val visionAnalysisResult: StateFlow<String?> = _visionAnalysisResult.asStateFlow()
+
+    private val _isAnalyzingVision = MutableStateFlow(false)
+    val isAnalyzingVision: StateFlow<Boolean> = _isAnalyzingVision.asStateFlow()
 
     private val _taskProgress = MutableStateFlow(TaskExecutionProgress())
     val taskProgress: StateFlow<TaskExecutionProgress> = _taskProgress.asStateFlow()
@@ -257,6 +300,7 @@ class JarvisCommandCoordinator(
                     object : CameraManager.TorchCallback() {
                         override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
                             torchEnabledState = enabled
+                            _torchEnabled.value = enabled
                         }
                     },
                     android.os.Handler(android.os.Looper.getMainLooper())
@@ -335,11 +379,60 @@ class JarvisCommandCoordinator(
         }
     }
 
+    fun updateOsAssistContext(webUrl: String?, screenText: String?) {
+        osAssistUrl = webUrl?.trim()?.takeIf { it.isNotBlank() }
+        osAssistScreenText = screenText?.trim()?.takeIf { it.isNotBlank() }
+        osAssistCapturedAtMs = System.currentTimeMillis()
+    }
+
+    fun getRecentOsAssistContext(): Pair<String?, String?>? {
+        if (System.currentTimeMillis() - osAssistCapturedAtMs > 180_000L) return null
+        if (osAssistUrl.isNullOrBlank() && osAssistScreenText.isNullOrBlank()) return null
+        return osAssistUrl to osAssistScreenText
+    }
+
+    fun attachFileOrMediaContext(label: String, extractedContent: String, imageBase64: String? = null) {
+        val cleanLabel = label.trim().ifBlank { "Attached Item" }
+        val cleanContent = extractedContent.trim().take(4000)
+        pendingAttachedContext = "[$cleanLabel]\n$cleanContent"
+        pendingAttachedImageBase64 = imageBase64?.takeIf { it.isNotBlank() }
+        _attachedContextLabel.value = cleanLabel
+    }
+
+    fun clearAttachedContext() {
+        pendingAttachedContext = null
+        pendingAttachedImageBase64 = null
+        _attachedContextLabel.value = null
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun wakeScreenForVoiceActivation() {
+        val wokeViaA11y = runCatching {
+            if (JarvisAccessibilityClient.ensureConnected(context)) {
+                JarvisAccessibilityClient.wakeScreenBriefly(context, 18_000L)
+            } else false
+        }.getOrDefault(false)
+        if (!wokeViaA11y) {
+            runCatching {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                if (!pm.isInteractive) {
+                    pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                            PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                            PowerManager.ON_AFTER_RELEASE,
+                        "JarvisAI::WakeWordDisplay"
+                    ).acquire(15_000L)
+                }
+            }
+        }
+    }
+
     fun attachVoiceEngineCallbacks() {
         voiceEngine.setCallbacks(
             onWake = { remainder ->
                 scope.launch {
                     localRepo.logAiActivity("WAKE_WORD", "Activated via contextual \"Hey ZYRAX\"")
+                    wakeScreenForVoiceActivation()
                     orbLifecycle.triggerWakePulse()
                     val settings = prefsRepo.settingsFlow.first()
                     val decision = sessionManager.decideWakeTransition(
@@ -647,8 +740,24 @@ class JarvisCommandCoordinator(
                 return@launch
             }
 
+            // 1a. Saved Voice Macro / Routine fast dispatch
+            if (executingMacroDepth == 0) {
+                val matchedMacro = credentialStore.findMatchingVoiceMacro(prompt)
+                if (matchedMacro != null) {
+                    val macroOutcome = executeVoiceMacro(matchedMacro, currentSettings, fromVoice)
+                    updateTaskProgress(
+                        if (macroOutcome.success) TaskStage.COMPLETED else TaskStage.FAILED,
+                        macroOutcome.label,
+                        macroOutcome.reply.take(64),
+                        autoClear = true
+                    )
+                    finishDirectReply(macroOutcome.reply, macroOutcome.label, currentSettings, fromVoice)
+                    return@launch
+                }
+            }
+
             // 1b. Smart Plugin Hub routing (checks connected plugins or offers 1-tap connect for Gmail, GitHub, etc.)
-            val pluginOutcome = tryHandlePluginIntent(prompt)
+            val pluginOutcome = tryHandlePluginIntent(prompt, currentSettings)
             if (pluginOutcome != null) {
                 updateTaskProgress(
                     if (pluginOutcome.success) TaskStage.COMPLETED else TaskStage.FAILED,
@@ -714,10 +823,24 @@ class JarvisCommandCoordinator(
                 }
                 val historyJob = async(Dispatchers.IO) { localRepo.getRecentMessages(12) }
                 val memJob = async(Dispatchers.IO) {
-                    if (currentSettings.memoryEnabled) localRepo.getAllMemoriesSnapshot().take(24) else emptyList()
+                    if (currentSettings.memoryEnabled) {
+                        val allMem = localRepo.getAllMemoriesSnapshot()
+                        NextGenCapabilitiesEngine.rankRelevantMemories(prompt, allMem, topK = 24)
+                    } else emptyList()
                 }
                 val summaryJob = async(Dispatchers.IO) {
                     localRepo.getLatestConversationSummary()?.summary?.takeIf { it.isNotBlank() }
+                }
+                val installedAppsJob = async(Dispatchers.IO) {
+                    val apps = JarvisSystemAssistant.listInstalledLauncherApps(context)
+                    if (apps.isEmpty()) null else apps.take(45).joinToString(", ") { it.appName }
+                }
+                val macrosJob = async(Dispatchers.IO) {
+                    val macros = credentialStore.getVoiceMacros()
+                    if (macros.isEmpty()) null else macros.take(10).joinToString("; ") { "\"${it.triggerPhrase}\" -> ${it.stepsPrompt}" }
+                }
+                val telemetryJob = async(Dispatchers.IO) {
+                    runCatching { NextGenCapabilitiesEngine.sampleHardwareTelemetry(context) }.getOrNull()
                 }
                 val diag = diagJob?.await()
                 val connectedNow = a11yFastConnected ||
@@ -744,6 +867,24 @@ class JarvisCommandCoordinator(
                 } else {
                     null
                 }
+                val assistPair = getRecentOsAssistContext()
+                val osAssistSummary = assistPair?.let { (url, text) ->
+                    buildString {
+                        if (!url.isNullOrBlank()) append("URL: $url. ")
+                        if (!text.isNullOrBlank()) append("Text: ${text.take(900)}")
+                    }.trim().takeIf { it.isNotBlank() }
+                }
+                val attachedDoc = pendingAttachedContext?.also {
+                    pendingAttachedContext = null
+                    _attachedContextLabel.value = null
+                }
+                val attachedImg = pendingAttachedImageBase64?.also {
+                    pendingAttachedImageBase64 = null
+                }
+                val sampledTelemetry = telemetryJob.await()
+                if (sampledTelemetry != null) {
+                    _hardwareTelemetry.value = sampledTelemetry
+                }
                 ContextFetchBundle(
                     indexedMap = rawMap,
                     screenSummary = summary,
@@ -751,7 +892,13 @@ class JarvisCommandCoordinator(
                     webResult = webJob.await(),
                     history = historyJob.await(),
                     memories = memJob.await(),
-                    rollingSummary = summaryJob.await()
+                    rollingSummary = summaryJob.await(),
+                    installedAppsSummary = installedAppsJob.await(),
+                    osAssistContextSummary = osAssistSummary,
+                    attachedDocumentSummary = attachedDoc,
+                    savedMacrosSummary = macrosJob.await(),
+                    attachedImageBase64 = attachedImg,
+                    hardwareTelemetry = sampledTelemetry
                 )
             }
 
@@ -785,6 +932,7 @@ class JarvisCommandCoordinator(
                 return@launch
             }
 
+            val cognitiveMode = ZyraxCognitiveMode.fromId(currentSettings.cognitiveModeId)
             val snapshot = NvidiaNimClient.LiveContextSnapshot(
                 primaryActivity = currentSettings.primaryActivity,
                 activeScreenSummary = screenSummary,
@@ -794,13 +942,19 @@ class JarvisCommandCoordinator(
                 connectedPluginSummary = buildConnectedPluginsPromptSummary(),
                 rollingConversationSummary = rollingSummary,
                 appFlowGuideContext = appFlowGuide,
-                customNicknames = currentSettings.customNicknames
+                customNicknames = currentSettings.customNicknames,
+                installedAppsSummary = contextBundle.installedAppsSummary,
+                osAssistContextSummary = contextBundle.osAssistContextSummary,
+                attachedDocumentSummary = contextBundle.attachedDocumentSummary,
+                savedMacrosSummary = contextBundle.savedMacrosSummary,
+                cognitiveModeDirective = cognitiveMode.systemDirective,
+                hardwareTelemetrySummary = contextBundle.hardwareTelemetry?.toCompactPromptLine()
             )
 
             // Prepare sentence-by-sentence streaming voice pipeline for non-task conversational replies;
             // device-task prompts must execute & verify real results BEFORE ZYRAX speaks confirmation.
             val allowStreamingVoice = currentSettings.voiceOutputEnabled && !voiceEngine.isMuted.value
-            val allowStreamingProse = isOnline && allowStreamingVoice && !looksLikeTask
+            val allowStreamingProse = isOnline && allowStreamingVoice && !looksLikeTask && contextBundle.attachedImageBase64 == null
             val looksLikeDeepRequest = Regex(
                 "\\b(explain|detailed|detail|step by step|guide|compare|analyze|analysis|write|essay|code|summarize|summary|list all|why)\\b",
                 RegexOption.IGNORE_CASE
@@ -810,17 +964,26 @@ class JarvisCommandCoordinator(
             var streamedSentenceCursor = 0
             var sawBracketInStream = false
 
-            val primaryResult: JarvisAiResult = if (!isOnline && canUseLfmOffline) {
-                updateTaskProgress(TaskStage.PLANNING, "LFM2.5 1.2B Offline", "Thinking on device (offline auto-switch)...")
-                _streamingReply.value = "Running LFM2.5 1.2B offline..."
+            val primaryResult: JarvisAiResult = if (contextBundle.attachedImageBase64 != null && isOnline) {
+                updateTaskProgress(TaskStage.PLANNING, "ZYRAX Vision Eyes", "Analyzing attached visual media...")
+                nimClient.analyzeImageWithVision(
+                    userPrompt = prompt,
+                    imageBase64Jpeg = contextBundle.attachedImageBase64,
+                    memories = memories,
+                    cognitiveDirective = cognitiveMode.systemDirective
+                )
+            } else if (!isOnline && canUseLfmOffline) {
+                updateTaskProgress(TaskStage.PLANNING, "On-Device Neural Brain", "Thinking locally (offline auto-switch)...")
+                _streamingReply.value = "Running local neural brain offline..."
                 withTimeoutOrNull(22_000L) {
                     localLfmEngine!!.generateReply(
                         userPrompt = prompt,
                         history = history,
                         memories = memories,
-                        snapshot = snapshot
+                        snapshot = snapshot,
+                        preferredPackId = currentSettings.activeOfflineBrainId
                     )
-                } ?: JarvisAiResult.Error("On-device LFM2.5 model took too long, Sir.")
+                } ?: JarvisAiResult.Error("On-device neural model took too long, Sir.")
             } else {
                 callNimWithFastFallback(
                     userPrompt = prompt,
@@ -882,7 +1045,8 @@ class JarvisCommandCoordinator(
                             userPrompt = prompt,
                             history = history,
                             memories = memories,
-                            snapshot = snapshot
+                            snapshot = snapshot,
+                            preferredPackId = currentSettings.activeOfflineBrainId
                         )
                     }
                     if (lfmAttempt is JarvisAiResult.Success) lfmAttempt else primaryResult
@@ -1154,11 +1318,12 @@ class JarvisCommandCoordinator(
 
         val hasSubstantiveAiAnswer = cleanedReply.isNotBlank() &&
             !cleanedReply.equals("Right away, Sir.", ignoreCase = true) &&
+            !cleanedReply.equals("Right away, Rocky.", ignoreCase = true) &&
             !isUncertainOrMissingKnowledgeReply(cleanedReply) &&
+            !isProsePromisingDeviceAction(cleanedReply) &&
             cleanedReply.length >= 24
-        val blockScreenHelperFallback = willLookupOnline ||
-            webContext != null ||
-            isOnlineOrKnowledgeQuery(prompt) ||
+        val blockScreenHelperFallback = (isOnlineOrKnowledgeQuery(prompt) && !looksLikeTask) ||
+            (willLookupOnline && !looksLikeTask) ||
             hasSubstantiveAiAnswer
 
         if (actionsToRun.isEmpty() && looksLikeTask && !blockScreenHelperFallback && !OfflineAssistantEngine.isConversationalGreeting(prompt)) {
@@ -1449,6 +1614,60 @@ class JarvisCommandCoordinator(
                         localRepo.logAiActivity("SYSTEM_ACTION", "PIN Entry: ${outcome.message}")
                         if (outcome.success && hasMoreSteps) delay(320L)
                     }
+                }
+                SystemIntentKind.SCREEN_INTEL -> {
+                    val res = handleScreenIntel(cmd.primaryArg, cmd.secondaryArg, currentSettings)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.CLIPBOARD_ACTION -> {
+                    val res = handleClipboardAction(cmd.primaryArg, cmd.secondaryArg, currentSettings)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.SAVE_MACRO -> {
+                    val res = handleSaveMacro(cmd.primaryArg, cmd.secondaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.RUN_MACRO -> {
+                    val res = handleRunMacro(cmd.primaryArg, currentSettings, fromVoice)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.LIST_MACROS -> {
+                    val res = handleListMacros()
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.VISION_SCAN -> {
+                    val res = handleVisionScan(cmd.primaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.FLASHLIGHT_CONTROL -> {
+                    val res = handleFlashlightControl(cmd.primaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.COGNITIVE_MODE -> {
+                    val res = handleCognitiveModeSwitch(cmd.primaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.SYSTEM_DIAGNOSTICS -> {
+                    val res = handleSystemDiagnostics()
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
                 }
                 else -> {
                     if ((cmd.kind == SystemIntentKind.SIGNIN_ASSIST || cmd.kind == SystemIntentKind.SIGNUP_ASSIST) &&
@@ -2516,7 +2735,8 @@ class JarvisCommandCoordinator(
                         history = emptyList(),
                         memories = emptyList(),
                         snapshot = snapshot,
-                        maxTokens = 160
+                        maxTokens = 160,
+                        preferredPackId = settings.activeOfflineBrainId
                     )
                 } ?: JarvisAiResult.Error("On-device step planner took too long, Sir.")
             } else {
@@ -2541,7 +2761,8 @@ class JarvisCommandCoordinator(
                             history = emptyList(),
                             memories = emptyList(),
                             snapshot = snapshot,
-                            maxTokens = 160
+                            maxTokens = 160,
+                            preferredPackId = settings.activeOfflineBrainId
                         )
                     } ?: nimRes
                 } else {
@@ -2726,6 +2947,16 @@ class JarvisCommandCoordinator(
         if (commands.isEmpty()) {
             if (OfflineAssistantEngine.isConversationalGreeting(prompt)) {
                 return DirectCommandOutcome(buildFreshGreetingBrief(), "Daily Greeting & Brief", true)
+            }
+            if (!looksLikeDeviceTaskRequest(prompt)) {
+                val mathEval = NextGenCapabilitiesEngine.tryEvaluateMathOrConversion(prompt)
+                if (mathEval != null) {
+                    return DirectCommandOutcome(
+                        reply = "${mathEval.spokenAnswer} Step-by-step: ${mathEval.formulaSteps}",
+                        label = "Instant Quant & Math",
+                        success = true
+                    )
+                }
             }
             if (OfflineAssistantEngine.isFastSocialBanter(prompt)) {
                 val (banterReply, banterTag) = OfflineAssistantEngine.answerOffline(
@@ -3038,6 +3269,15 @@ class JarvisCommandCoordinator(
                 SystemIntentKind.CANCEL_AUTOMATION -> handleCancelAutomation(parsed.primaryArg)
                 SystemIntentKind.DEVICE_SETTING_CONTROL -> handleDeviceSettingControl(parsed.primaryArg, parsed.secondaryArg)
                 SystemIntentKind.DELEGATE_CAPABILITY -> handleDelegateCapability(parsed.primaryArg, parsed.secondaryArg, currentSettings)
+                SystemIntentKind.SCREEN_INTEL -> handleScreenIntel(parsed.primaryArg, parsed.secondaryArg, currentSettings)
+                SystemIntentKind.CLIPBOARD_ACTION -> handleClipboardAction(parsed.primaryArg, parsed.secondaryArg, currentSettings)
+                SystemIntentKind.SAVE_MACRO -> handleSaveMacro(parsed.primaryArg, parsed.secondaryArg)
+                SystemIntentKind.RUN_MACRO -> handleRunMacro(parsed.primaryArg, currentSettings, fromVoice)
+                SystemIntentKind.LIST_MACROS -> handleListMacros()
+                SystemIntentKind.VISION_SCAN -> handleVisionScan(parsed.primaryArg)
+                SystemIntentKind.FLASHLIGHT_CONTROL -> handleFlashlightControl(parsed.primaryArg)
+                SystemIntentKind.COGNITIVE_MODE -> handleCognitiveModeSwitch(parsed.primaryArg)
+                SystemIntentKind.SYSTEM_DIAGNOSTICS -> handleSystemDiagnostics()
                 else -> {
                     val a11yConnected = JarvisAccessibilityClient.ensureConnected(context)
                     val beforePkg = if (a11yConnected) JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty() else ""
@@ -3358,7 +3598,10 @@ class JarvisCommandCoordinator(
         return if (names.isEmpty()) null else "Connected plugins (${names.size}): ${names.joinToString(", ")}"
     }
 
-    private suspend fun tryHandlePluginIntent(prompt: String): DirectCommandOutcome? {
+    private suspend fun tryHandlePluginIntent(
+        prompt: String,
+        currentSettings: JarvisUserSettings = JarvisUserSettings()
+    ): DirectCommandOutcome? {
         val repo = pluginRepository ?: return null
         val engine = pluginExecutionEngine ?: return null
         val allPlugins = repo.allPlugins.value
@@ -3367,7 +3610,17 @@ class JarvisCommandCoordinator(
         val lower = prompt.lowercase(Locale.US)
         val wantsConnectDirectly = Regex("\\b(connect|set up|setup|link|configure|authorize)\\b").containsMatchIn(lower)
         val config = repo.getConnection(matchedPlugin.id)
-        if (config == null || (config.apiToken.isBlank() && config.endpointUrl.isBlank())) {
+        val isZeroKeyMode = config?.connectionMode == PluginConnectionMode.INSTANT_PUBLIC ||
+            config?.connectionMode == PluginConnectionMode.APP_BRIDGE
+        if (config == null || !config.enabled || (!isZeroKeyMode && config.apiToken.isBlank() && config.endpointUrl.isBlank())) {
+            if (matchedPlugin.connectionMode == PluginConnectionMode.INSTANT_PUBLIC) {
+                repo.quickConnectPlugin(matchedPlugin, PluginConnectionMode.INSTANT_PUBLIC)
+                val quickCfg = repo.getConnection(matchedPlugin.id)!!
+                updateTaskProgress(TaskStage.EXECUTING, "${matchedPlugin.name} Plugin", "Connected in 1 tap...")
+                val outcome = engine.executePrompt(matchedPlugin, quickCfg, prompt)
+                localRepo.logAiActivity("PLUGIN_${matchedPlugin.id.uppercase(Locale.US)}", "${outcome.actionLabel}: ${outcome.replyText.take(120)}")
+                return DirectCommandOutcome(outcome.replyText, outcome.actionLabel, outcome.success)
+            }
             pendingPluginConnectSession = matchedPlugin to System.currentTimeMillis()
             _pendingConfirmationSummary.value = "Connect ${matchedPlugin.name} plugin?"
             return if (wantsConnectDirectly) {
@@ -3376,13 +3629,13 @@ class JarvisCommandCoordinator(
                 _navigationEvents.tryEmit("settings")
                 _pluginConnectRequests.tryEmit(matchedPlugin)
                 DirectCommandOutcome(
-                    "Opening ${matchedPlugin.name} plugin setup in Settings now, Sir. Enter your ${matchedPlugin.authType.credentialLabel} and tap Save & Connect.",
+                    "Opening ${matchedPlugin.name} plugin setup in Settings now, Rocky — just tap Connect in 1 tap.",
                     "${matchedPlugin.name} Plugin",
                     true
                 )
             } else {
                 DirectCommandOutcome(
-                    "Your ${matchedPlugin.name} plugin isn't connected yet, Sir — it lets me ${matchedPlugin.description.replaceFirstChar { it.lowercase(Locale.US) }}. Want me to open ${matchedPlugin.name} plugin setup so you can connect it right now?",
+                    "Your ${matchedPlugin.name} connector isn't connected yet, Rocky — want me to open it so you can connect in 1 tap via Phone App or Token?",
                     "${matchedPlugin.name} Plugin Needed",
                     true
                 )
@@ -3391,6 +3644,9 @@ class JarvisCommandCoordinator(
 
         updateTaskProgress(TaskStage.EXECUTING, "${matchedPlugin.name} Plugin", "Running via connected plugin...")
         val outcome = engine.executePrompt(matchedPlugin, config, prompt)
+        if (outcome.requiresAppBridge) {
+            return executePluginAppBridge(matchedPlugin, prompt, currentSettings)
+        }
         if (outcome.requiresConfirmation && outcome.pendingDraft != null) {
             pendingPluginActionDraft = outcome.pendingDraft
             _pendingConfirmationSummary.value = outcome.pendingDraft.actionSummary
@@ -3400,6 +3656,59 @@ class JarvisCommandCoordinator(
             "${outcome.actionLabel}: ${outcome.replyText.take(120)}"
         )
         return DirectCommandOutcome(outcome.replyText, outcome.actionLabel, outcome.success)
+    }
+
+    private suspend fun executePluginAppBridge(
+        plugin: PluginDefinition,
+        prompt: String,
+        currentSettings: JarvisUserSettings
+    ): DirectCommandOutcome {
+        val installedPkg = plugin.companionPackages.firstOrNull { isPackageInstalled(it) }
+        val launchRes = if (installedPkg != null) {
+            val intent = context.packageManager.getLaunchIntentForPackage(installedPkg)
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                val ok = runCatching {
+                    context.startActivity(intent)
+                    true
+                }.getOrDefault(false)
+                if (ok) {
+                    DirectCommandOutcome("Opened ${plugin.name} on your phone, Rocky.", "${plugin.name} App Bridge", true)
+                } else {
+                    val sys = JarvisSystemAssistant.execute(context, ParsedSystemCommand(SystemIntentKind.OPEN_APP, plugin.name))
+                    DirectCommandOutcome(sys.replyText, sys.actionLabel, sys.launchedTarget)
+                }
+            } else {
+                val sys = JarvisSystemAssistant.execute(context, ParsedSystemCommand(SystemIntentKind.OPEN_APP, plugin.name))
+                DirectCommandOutcome(sys.replyText, sys.actionLabel, sys.launchedTarget)
+            }
+        } else {
+            val sys = JarvisSystemAssistant.execute(context, ParsedSystemCommand(SystemIntentKind.OPEN_APP, plugin.name))
+            DirectCommandOutcome(sys.replyText, sys.actionLabel, sys.launchedTarget)
+        }
+
+        if (!launchRes.success) return launchRes
+
+        val entered = waitForAppForeground(installedPkg ?: plugin.name, 3_600L)
+        delay(380L)
+        val bareOpen = Regex("^(?:please\\s+)?(?:open|launch|start)\\s+${Regex.escape(plugin.name)}$", RegexOption.IGNORE_CASE)
+            .matches(prompt.trim())
+        if (entered && !bareOpen && JarvisAccessibilityClient.ensureConnected(context)) {
+            val (autoOk, autoReply) = runAutonomousUiTask("Inside ${plugin.name}: $prompt", currentSettings)
+            localRepo.logAiActivity("PLUGIN_BRIDGE_${plugin.id.uppercase(Locale.US)}", autoReply.take(120))
+            return DirectCommandOutcome(autoReply, "${plugin.name} App Bridge", autoOk)
+        }
+        return DirectCommandOutcome(
+            "Opened ${plugin.name} for you, Rocky.",
+            "${plugin.name} App Bridge",
+            true
+        )
+    }
+
+    private fun isPackageInstalled(pkg: String): Boolean {
+        return runCatching {
+            context.packageManager.getLaunchIntentForPackage(pkg) != null
+        }.getOrDefault(false)
     }
 
     private suspend fun handlePendingPluginActionDraft(
@@ -3706,6 +4015,7 @@ class JarvisCommandCoordinator(
                 }.getOrDefault(false)
                 if (torchOk) {
                     torchEnabledState = targetOn
+                    _torchEnabled.value = targetOn
                     localRepo.logAiActivity("FLASHLIGHT", "Torch turned ${if (targetOn) "on" else "off"}")
                     return DirectCommandOutcome(
                         "Turned ${if (targetOn) "on" else "off"} your flashlight, Sir.",
@@ -4134,23 +4444,268 @@ class JarvisCommandCoordinator(
         }
 
         val cfg = repo.getConnection(matched.id)
-        if (cfg == null || (cfg.apiToken.isBlank() && cfg.endpointUrl.isBlank())) {
+        val isZeroKeyMode = cfg?.connectionMode == PluginConnectionMode.INSTANT_PUBLIC ||
+            cfg?.connectionMode == PluginConnectionMode.APP_BRIDGE
+        if (cfg == null || !cfg.enabled || (!isZeroKeyMode && cfg.apiToken.isBlank() && cfg.endpointUrl.isBlank())) {
             pendingPluginConnectSession = matched to System.currentTimeMillis()
             _pendingConfirmationSummary.value = "Connect ${matched.name} plugin?"
             return DirectCommandOutcome(
-                "${matched.name} isn't connected yet, Sir. Would you like me to open its configuration screen now?",
+                "${matched.name} isn't connected yet, Sir. Would you like me to open its 1-tap connect screen now?",
                 "${matched.name} Setup Needed",
                 false
             )
         }
 
         val outcome = engine.executePrompt(matched, cfg, payloadPrompt)
+        if (outcome.requiresAppBridge) {
+            val currentSettings = prefsRepo.settingsFlow.first()
+            return executePluginAppBridge(matched, payloadPrompt, currentSettings)
+        }
         if (outcome.requiresConfirmation && outcome.pendingDraft != null) {
             pendingPluginActionDraft = outcome.pendingDraft
             _pendingConfirmationSummary.value = outcome.pendingDraft.actionSummary
         }
         localRepo.logAiActivity("PLUGIN_${matched.id.uppercase(Locale.US)}", "${outcome.actionLabel}: ${outcome.replyText.take(120)}")
         return DirectCommandOutcome(outcome.replyText, outcome.actionLabel, outcome.success)
+    }
+
+    private suspend fun handleScreenIntel(
+        mode: String,
+        detail: String,
+        currentSettings: JarvisUserSettings
+    ): DirectCommandOutcome {
+        val a11yConnected = JarvisAccessibilityClient.ensureConnected(context)
+        val liveText = if (a11yConnected) {
+            JarvisAccessibilityClient.readRichScreenMap(context, maxNodes = 64).takeIf { it.isNotBlank() }
+                ?: JarvisAccessibilityClient.readScreenSummary(context)
+        } else null
+        val osAssist = getRecentOsAssistContext()
+        val assistText = osAssist?.let { (url, text) ->
+            listOfNotNull(url?.let { "Page URL: $it" }, text).joinToString("\n").takeIf { it.isNotBlank() }
+        }
+        val screenPayload = liveText ?: assistText
+        if (screenPayload.isNullOrBlank()) {
+            return DirectCommandOutcome(
+                screenHelperUnavailableMessage("read and analyze what's on your screen right now"),
+                "Screen Helper Needed",
+                false
+            )
+        }
+
+        val instruction = when (mode.lowercase(Locale.US)) {
+            "translate" -> "Translate the key readable content from this screen into ${detail.ifBlank { "English" }}. Keep it crisp and natural for voice."
+            "extract" -> "Extract the key structured facts, numbers, dates, phone numbers, prices, or links from this screen concisely."
+            "draft_reply" -> "Draft a natural, concise reply to the message or email visible on this screen. Give 1 ready-to-send reply option."
+            else -> "Summarize what is on Rocky's screen right now in 2-4 crisp natural sentences."
+        }
+
+        val isOnline = OfflineAssistantEngine.isNetworkConnected(context)
+        val reply = if (isOnline) {
+            val res = withTimeoutOrNull(14_000L) {
+                nimClient.chatWithStreaming(
+                    userPrompt = "$instruction\n\nScreen content:\n${screenPayload.take(3200)}",
+                    modelId = AiModelOption.normalizeModelId(currentSettings.selectedModelId),
+                    history = emptyList(),
+                    memories = emptyList(),
+                    snapshot = NvidiaNimClient.LiveContextSnapshot(
+                        primaryActivity = currentSettings.primaryActivity,
+                        customNicknames = currentSettings.customNicknames
+                    ),
+                    maxTokens = 350,
+                    compactPrompt = true,
+                    fastConversational = true,
+                    onPartialToken = {}
+                )
+            }
+            (res as? JarvisAiResult.Success)?.replyText
+                ?.let { JarvisSystemAssistant.extractAndStripAiActions(it).first }
+                ?.let { VoiceNaturalnessSanitizer.stripAiBoilerplateKeepStructure(it) }
+                ?.takeIf { it.isNotBlank() }
+        } else null
+
+        val finalReply = reply ?: "On your screen right now, Rocky: ${screenPayload.take(320)}"
+        val label = when (mode.lowercase(Locale.US)) {
+            "translate" -> "Screen Translate"
+            "extract" -> "Screen Extract"
+            "draft_reply" -> "Draft Reply"
+            else -> "Screen Summary"
+        }
+        localRepo.logAiActivity("SCREEN_INTEL", "$label: ${finalReply.take(100)}")
+        return DirectCommandOutcome(finalReply, label, true)
+    }
+
+    private suspend fun readClipboardTextSafe(): String? = withContext(Dispatchers.Main.immediate) {
+        runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runCatching null
+            val clip = cm.primaryClip ?: return@runCatching null
+            if (clip.itemCount <= 0) return@runCatching null
+            clip.getItemAt(0).coerceToText(context)?.toString()?.trim()?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    private suspend fun handleClipboardAction(
+        mode: String,
+        detail: String,
+        currentSettings: JarvisUserSettings
+    ): DirectCommandOutcome {
+        val clipText = readClipboardTextSafe()
+            ?: return DirectCommandOutcome(
+                "Your clipboard is empty right now, Rocky.",
+                "Clipboard Empty",
+                false
+            )
+        return when (mode.lowercase(Locale.US)) {
+            "open_url" -> {
+                val urlMatch = Regex("https?://\\S+|\\b[a-z0-9-]+\\.[a-z]{2,}(?:/\\S*)?", RegexOption.IGNORE_CASE)
+                    .find(clipText)?.value
+                val resolved = urlMatch?.let { JarvisSystemAssistant.extractDirectUrlOrDomain(it) }
+                if (resolved != null) {
+                    val openRes = JarvisSystemAssistant.openWebsiteInChrome(context, resolved)
+                    DirectCommandOutcome(openRes.replyText, openRes.actionLabel, openRes.launchedTarget)
+                } else {
+                    DirectCommandOutcome(
+                        "I checked your clipboard, Rocky, but didn't spot a web link in it: \"${clipText.take(120)}\"",
+                        "Clipboard Check",
+                        false
+                    )
+                }
+            }
+            "save" -> {
+                localRepo.saveMemory("note", clipText.take(500))
+                localRepo.logAiActivity("CLIPBOARD_SAVE", "Saved clipboard snippet to memory")
+                DirectCommandOutcome(
+                    "Saved your clipboard item to long-term memory, Rocky.",
+                    "Clipboard Saved",
+                    true
+                )
+            }
+            "summarize", "translate" -> {
+                val taskPrompt = if (mode.equals("translate", ignoreCase = true)) {
+                    "Translate this clipboard text cleanly into ${detail.ifBlank { "English" }}:\n$clipText"
+                } else {
+                    "Summarize this clipboard text in 2 concise sentences:\n$clipText"
+                }
+                val isOnline = OfflineAssistantEngine.isNetworkConnected(context)
+                val aiReply = if (isOnline) {
+                    val res = withTimeoutOrNull(12_000L) {
+                        nimClient.chatWithStreaming(
+                            userPrompt = taskPrompt,
+                            modelId = AiModelOption.normalizeModelId(currentSettings.selectedModelId),
+                            history = emptyList(),
+                            memories = emptyList(),
+                            snapshot = NvidiaNimClient.LiveContextSnapshot(
+                                primaryActivity = currentSettings.primaryActivity,
+                                customNicknames = currentSettings.customNicknames
+                            ),
+                            maxTokens = 320,
+                            compactPrompt = true,
+                            fastConversational = true,
+                            onPartialToken = {}
+                        )
+                    }
+                    (res as? JarvisAiResult.Success)?.replyText
+                        ?.let { VoiceNaturalnessSanitizer.stripAiBoilerplateKeepStructure(it) }
+                        ?.takeIf { it.isNotBlank() }
+                } else null
+                DirectCommandOutcome(
+                    aiReply ?: "Clipboard content: ${clipText.take(320)}",
+                    if (mode.equals("translate", ignoreCase = true)) "Clipboard Translate" else "Clipboard Summary",
+                    true
+                )
+            }
+            else -> DirectCommandOutcome(
+                "On your clipboard right now, Rocky: ${clipText.take(360)}",
+                "Clipboard Read",
+                true
+            )
+        }
+    }
+
+    private fun handleSaveMacro(trigger: String, steps: String): DirectCommandOutcome {
+        val cleanTrigger = trigger.trim()
+        val cleanSteps = steps.trim()
+        if (cleanTrigger.length < 2 || cleanSteps.isBlank()) {
+            return DirectCommandOutcome(
+                "Tell me both the trigger phrase and what steps to run, Rocky — for example: \"Save routine Work Mode to turn off Bluetooth and open Gmail.\"",
+                "Routine Format",
+                false
+            )
+        }
+        val entry = credentialStore.saveVoiceMacro(cleanTrigger, cleanSteps)
+        localRepo.logAiActivitySyncSafe("MACRO_SAVED", "\"${entry.triggerPhrase}\" -> ${entry.stepsPrompt}")
+        return DirectCommandOutcome(
+            "Saved your routine \"${entry.triggerPhrase}\", Rocky. Just say \"${entry.triggerPhrase}\" anytime and I'll run: ${entry.stepsPrompt}.",
+            "Routine Saved",
+            true
+        )
+    }
+
+    private suspend fun handleRunMacro(
+        trigger: String,
+        currentSettings: JarvisUserSettings,
+        fromVoice: Boolean
+    ): DirectCommandOutcome {
+        val macro = credentialStore.findMatchingVoiceMacro(trigger)
+            ?: return DirectCommandOutcome(
+                "I couldn't find a saved routine called \"$trigger\", Rocky.",
+                "Routine Not Found",
+                false
+            )
+        return executeVoiceMacro(macro, currentSettings, fromVoice)
+    }
+
+    private suspend fun executeVoiceMacro(
+        macro: SecureCredentialStore.VoiceMacroEntry,
+        currentSettings: JarvisUserSettings,
+        fromVoice: Boolean
+    ): DirectCommandOutcome {
+        if (executingMacroDepth >= 2) {
+            return DirectCommandOutcome(
+                "Stopped routine recursion for \"${macro.triggerPhrase}\", Rocky.",
+                "Routine Guard",
+                false
+            )
+        }
+        executingMacroDepth++
+        return try {
+            _aiHudHeadline.value = "Routine: ${macro.triggerPhrase}"
+            localRepo.logAiActivity("MACRO_RUN", "Running routine \"${macro.triggerPhrase}\": ${macro.stepsPrompt}")
+            val outcome = tryHandleDirectCommand(macro.stepsPrompt, currentSettings, fromVoice)
+            if (outcome != null) {
+                outcome.copy(
+                    reply = "Ran routine \"${macro.triggerPhrase}\", Rocky — ${outcome.reply}",
+                    label = "Routine: ${macro.triggerPhrase}"
+                )
+            } else if (JarvisAccessibilityClient.ensureConnected(context)) {
+                val (ok, autoMsg) = runAutonomousUiTask(macro.stepsPrompt, currentSettings)
+                DirectCommandOutcome(autoMsg, "Routine: ${macro.triggerPhrase}", ok)
+            } else {
+                DirectCommandOutcome(
+                    "Triggered routine \"${macro.triggerPhrase}\" (${macro.stepsPrompt}), Rocky.",
+                    "Routine: ${macro.triggerPhrase}",
+                    true
+                )
+            }
+        } finally {
+            executingMacroDepth = (executingMacroDepth - 1).coerceAtLeast(0)
+        }
+    }
+
+    private fun handleListMacros(): DirectCommandOutcome {
+        val macros = credentialStore.getVoiceMacros()
+        if (macros.isEmpty()) {
+            return DirectCommandOutcome(
+                "You haven't saved any voice routines yet, Rocky. Say \"Save routine Morning Mode to read my notifications and open Chrome\" to create one.",
+                "No Routines",
+                true
+            )
+        }
+        val summary = macros.take(6).joinToString("; ") { "\"${it.triggerPhrase}\" → ${it.stepsPrompt}" }
+        return DirectCommandOutcome(
+            "You have ${macros.size} saved routine${if (macros.size == 1) "" else "s"}, Rocky: $summary.",
+            "Saved Routines",
+            true
+        )
     }
 
     private fun consolidateMemoryAndRollingSummaryAsync(
@@ -4753,6 +5308,128 @@ class JarvisCommandCoordinator(
         return DirectCommandOutcome(exec.replyText, exec.actionLabel, true)
     }
 
+    private fun handleVisionScan(queryHint: String): DirectCommandOutcome {
+        _navigationEvents.tryEmit("vision")
+        _aiHudHeadline.value = "ZYRAX Vision Eyes"
+        localRepo.logAiActivitySyncSafe("VISION_SCAN", "Opened Live AR Vision Scanner ($queryHint)")
+        return DirectCommandOutcome(
+            "Opening ZYRAX Vision Eyes now, Rocky. Point your camera at anything and tap Scan or ask me by voice.",
+            "ZYRAX Vision Eyes",
+            true
+        )
+    }
+
+    private suspend fun handleFlashlightControl(mode: String): DirectCommandOutcome {
+        val (ok, msg) = NextGenCapabilitiesEngine.controlFlashlight(context, mode, torchEnabledState)
+        if (ok) {
+            torchEnabledState = when (mode.lowercase(Locale.US)) {
+                "on", "enable", "start" -> true
+                "off", "disable", "stop", "sos" -> false
+                else -> !torchEnabledState
+            }
+            _torchEnabled.value = torchEnabledState
+            localRepo.logAiActivity("FLASHLIGHT", msg)
+        }
+        return DirectCommandOutcome(msg, "Torch Control", ok)
+    }
+
+    fun toggleFlashlightDirect(mode: String = "toggle") {
+        scope.launch {
+            handleFlashlightControl(mode)
+        }
+    }
+
+    private suspend fun handleCognitiveModeSwitch(modeId: String): DirectCommandOutcome {
+        val mode = ZyraxCognitiveMode.fromId(modeId)
+        prefsRepo.setCognitiveModeId(mode.id)
+        _aiHudHeadline.value = "Mode: ${mode.label}"
+        localRepo.logAiActivity("COGNITIVE_MODE", "Switched to ${mode.label}")
+        return DirectCommandOutcome(
+            "Switched to ${mode.label} mode, Rocky — ${mode.description}",
+            mode.label,
+            true
+        )
+    }
+
+    private suspend fun handleSystemDiagnostics(): DirectCommandOutcome {
+        val telemetry = NextGenCapabilitiesEngine.sampleHardwareTelemetry(context)
+        _hardwareTelemetry.value = telemetry
+        val offlineState = offlineModelManager?.state?.value
+        val footprintStr = offlineState?.let { OfflineModelManager.formatMb(it.totalFootprintBytes) } ?: "24 MB"
+        val modelListStr = offlineState?.let { st ->
+            buildList {
+                if (st.lfmModel.stage == ModelInstallStage.INSTALLED) add("LFM2.5 1.2B")
+                if (st.voskSttModel.stage == ModelInstallStage.INSTALLED) add("Vosk STT")
+                st.extraPacks.forEach { (id, item) ->
+                    if (item.stage == ModelInstallStage.INSTALLED) {
+                        add(OfflineModelManager.EXTRA_GGUF_PACKS.firstOrNull { it.id == id }?.displayName ?: id)
+                    }
+                }
+            }.joinToString(", ").ifBlank { "none installed yet" }
+        } ?: "cloud-first"
+        localRepo.logAiActivity("DIAGNOSTICS", "Telemetry: ${telemetry.toCompactPromptLine()} | Neural footprint: $footprintStr")
+        return DirectCommandOutcome(
+            "Full system diagnostics ready, Rocky: ${telemetry.toCompactPromptLine()}. ZYRAX total neural footprint on device is $footprintStr ($modelListStr).",
+            "System Diagnostics",
+            true
+        )
+    }
+
+    fun refreshHardwareTelemetry() {
+        scope.launch {
+            _hardwareTelemetry.value = NextGenCapabilitiesEngine.sampleHardwareTelemetry(context)
+        }
+    }
+
+    fun analyzeCameraVisionCapture(bitmap: Bitmap, prompt: String) {
+        scope.launch {
+            val cleanPrompt = prompt.trim().ifBlank { "Identify what you see in front of me, read any text, and summarize concisely." }
+            _isAnalyzingVision.value = true
+            _visionAnalysisResult.value = "Analyzing visual frame with NVIDIA Vision AI..."
+            _aiHudHeadline.value = "Analyzing Frame..."
+            updateTaskProgress(TaskStage.PLANNING, "ZYRAX Vision Eyes", cleanPrompt.take(44))
+
+            val settings = prefsRepo.settingsFlow.first()
+            val memories = if (settings.memoryEnabled) {
+                NextGenCapabilitiesEngine.rankRelevantMemories(cleanPrompt, localRepo.getAllMemoriesSnapshot(), topK = 10)
+            } else emptyList()
+
+            val base64Jpeg = withContext(Dispatchers.IO) {
+                NextGenCapabilitiesEngine.encodeBitmapToJpegBase64(bitmap)
+            }
+            val result = nimClient.analyzeImageWithVision(
+                userPrompt = cleanPrompt,
+                imageBase64Jpeg = base64Jpeg,
+                memories = memories,
+                cognitiveDirective = ZyraxCognitiveMode.fromId(settings.cognitiveModeId).systemDirective
+            )
+            _isAnalyzingVision.value = false
+            when (result) {
+                is JarvisAiResult.Success -> {
+                    val clean = VoiceNaturalnessSanitizer.stripAiBoilerplateKeepStructure(result.replyText)
+                    _visionAnalysisResult.value = clean
+                    _lastAssistantReply.value = clean
+                    localRepo.saveMessage("user", "[Camera Vision] $cleanPrompt", modelUsed = result.modelUsed, isVoice = false)
+                    localRepo.saveMessage("assistant", clean, modelUsed = result.modelUsed, isVoice = true, toolSummary = "ZYRAX Vision Eyes")
+                    localRepo.logAiActivity("VISION_ANALYSIS", clean.take(120))
+                    updateTaskProgress(TaskStage.COMPLETED, "Vision Ready", clean.take(64), autoClear = true)
+                    if (settings.voiceOutputEnabled && !voiceEngine.isMuted.value) {
+                        voiceEngine.speak(VoiceNaturalnessSanitizer.cleanForVoice(clean).ifBlank { clean }, followUpListen = false)
+                    }
+                }
+                is JarvisAiResult.ConfigurationRequired -> {
+                    _visionAnalysisResult.value = result.message
+                    updateTaskProgress(TaskStage.FAILED, "NIM Key Needed", result.message.take(64), autoClear = true)
+                }
+                is JarvisAiResult.Error -> {
+                    _visionAnalysisResult.value = result.message
+                    updateTaskProgress(TaskStage.FAILED, "Vision Snag", result.message.take(64), autoClear = true)
+                }
+            }
+            scheduleHudHeadlineClear()
+        }
+    }
+
     companion object {
         internal fun computeMaxStepsForGoal(goal: String): Int {
             val lower = goal.lowercase(Locale.US).trim()
@@ -4783,7 +5460,8 @@ class JarvisCommandCoordinator(
             val wordCount = lower.split(Regex("\\s+")).size
             if (wordCount < 2) return false
 
-            if (Regex(
+            val screenOrClipboardRef = lower.contains("screen") || lower.contains("clipboard")
+            if (!screenOrClipboardRef && Regex(
                     "\\b(translate|translation|how do you say|what does .* mean in|did you understand|do you understand|can you understand|what did i say)\\b"
                 ).containsMatchIn(lower)
             ) {
@@ -4791,20 +5469,32 @@ class JarvisCommandCoordinator(
             }
 
             val explicitUiGestureOrScreenVerb = Regex(
-                """\b(tap|tapp|click|press|triple|highlight|drag|fling|flick|scrub|slide|swipe|zoom|pinch|scroll|pan|screenshot|screen shot|capture screen|snap screen|split screen|quick settings|flashlight|torch|lock screen|unlock|shut down|shutdown|restart|reboot|make the device sleep|go back|go home|take a selfie|take a photo|sign me in|fill my|check my notifications|read my notifications|open the app|open app|launch app|enter pin|input pin|type pin|do this on my phone|finish this|adjust the|change the)\b"""
+                """\b(tap|tapp|click|press|triple|highlight|drag|fling|flick|scrub|slide|swipe|zoom|pinch|scroll|pan|screenshot|screen shot|capture screen|snap screen|split screen|quick settings|flashlight|torch|lock screen|unlock|shut down|shutdown|restart|reboot|make the device sleep|go back|go home|take a selfie|take a photo|sign me in|fill my|check my notifications|read my notifications|open the app|open app|launch app|enter pin|input pin|type pin|do this on my phone|finish this|adjust the|change the|summarize .*screen|translate .*screen|extract .*screen|draft .*reply|clipboard|save routine|create routine|make routine|save macro|my routines)\b"""
+            ).containsMatchIn(lower)
+
+            val paraphrasedNaturalTask = Regex(
+                """\b(don'?t oversleep|dont oversleep|wake me up|alarm|remind me|quiet my phone|silence my phone|eyes hurt|too bright|screen is bright|dim the screen|can'?t hear|cant hear|no sound|low battery|save battery)\b"""
             ).containsMatchIn(lower)
 
             val explicitLeadAppLaunch = Regex(
-                "^(?:please\\s+|can you\\s+|could you\\s+)?(?:open|launch|close|shut)\\s+(?!the question|your mind)[a-z0-9\\s]{2,24}$"
+                "^(?:please\\s+|can you\\s+|could you\\s+)?(?:open|launch|close|shut)\\s+(?!the question|your mind)[a-z0-9\\s]{2,28}$"
             ).containsMatchIn(lower) && !isOnlineOrKnowledgeQuery(lower)
 
-            if (isOnlineOrKnowledgeQuery(lower) && !explicitUiGestureOrScreenVerb && !explicitLeadAppLaunch) {
+            if (isOnlineOrKnowledgeQuery(lower) && !explicitUiGestureOrScreenVerb && !explicitLeadAppLaunch && !paraphrasedNaturalTask) {
                 return false
             }
 
-            return explicitUiGestureOrScreenVerb || explicitLeadAppLaunch || Regex(
+            return explicitUiGestureOrScreenVerb || explicitLeadAppLaunch || paraphrasedNaturalTask || Regex(
                 """\b(open|launch|send a message|text someone|dm |mute mic|unmute|turn on|turn off|toggle|install app|download app|set an alarm|set a timer|create an account|vibrate|silent mode|open trading|open marketing)\b"""
             ).containsMatchIn(lower)
+        }
+
+        internal fun isProsePromisingDeviceAction(reply: String): Boolean {
+            val lower = reply.lowercase(Locale.US).trim()
+            if (lower.isBlank()) return false
+            return Regex(
+                "\\b(i['’]?ll (?:open|tap|click|set|turn|enable|disable|send|check|scroll|swipe)|let me (?:open|tap|click|set|turn|scroll)|opening |turning (?:on|off)|setting (?:an? )?(?:alarm|timer)|sure, tapping|clicking |right away)\\b"
+            ).containsMatchIn(lower) && lower.length < 180
         }
 
         internal fun isSearchPromiseWithoutResults(reply: String): Boolean {

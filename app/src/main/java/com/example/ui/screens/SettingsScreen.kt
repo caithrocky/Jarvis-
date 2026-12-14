@@ -146,6 +146,11 @@ fun SettingsScreen(
     onDownloadVoskModel: () -> Unit,
     onCancelVoskDownload: () -> Unit,
     onDeleteVoskModel: () -> Unit,
+    onDownloadStarterNeuralCore: () -> Unit = {},
+    onDownloadExtraPack: (String) -> Unit = {},
+    onCancelExtraPack: (String) -> Unit = {},
+    onDeleteExtraPack: (String) -> Unit = {},
+    onSelectActiveOfflineBrain: (String) -> Unit = {},
     onAddQuickSettingsTile: () -> Unit = {},
     onOpenPluginConnect: (PluginDefinition) -> Unit = {},
     onDismissPluginConnect: () -> Unit = {},
@@ -154,6 +159,8 @@ fun SettingsScreen(
     onDisconnectPlugin: (String) -> Unit = {},
     onAddCustomPlugin: (String, String, String, String, String, PluginAuthType, String, String, String, String, String) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
     onRemoveCustomPlugin: (String) -> Unit = {},
+    onQuickTogglePlugin: (PluginDefinition) -> Unit = {},
+    onConnectPluginAppBridge: (PluginDefinition) -> Unit = {},
     onAddCustomNickname: (String) -> Unit = {},
     onUpdateCustomNickname: (String, String) -> Unit = { _, _ -> },
     onRemoveCustomNickname: (String) -> Unit = {},
@@ -284,9 +291,32 @@ fun SettingsScreen(
                     },
                     testTag = "add_quick_tile_btn"
                 )
+                PermissionHealthRow(
+                    label = "Default Digital Assistant (Closed-App & Screen-Off Wake)",
+                    granted = uiState.isDefaultDigitalAssistant,
+                    actionLabel = if (uiState.isDefaultDigitalAssistant) "Default" else "Set Default",
+                    onAction = {
+                        val launched = runCatching {
+                            context.startActivity(
+                                com.example.voice.ZyraxVoiceInteractionService.buildRequestDefaultAssistantIntent(context)
+                            )
+                            true
+                        }.getOrDefault(false)
+                        if (!launched) {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
+                        }
+                    },
+                    statusText = if (uiState.isDefaultDigitalAssistant) {
+                        "OS Assistant bound • Closed-app wake, lock-screen trigger & Android Assist context active"
+                    } else {
+                        "Set ZYRAX as Digital Assistant for full closed-app voice wake & hardware triggers"
+                    },
+                    statusColor = if (uiState.isDefaultDigitalAssistant) ProfitEmerald else ArcCyan,
+                    testTag = "default_assistant_health_btn"
+                )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Built-In Plugin & Quick Settings Tile: Keeps \"Hey ZYRAX\" and calling ZYRAX by name active even when the app is off or after a reboot.",
+                    text = "Built-In Plugin, Default Assistant & Quick Tile: Keeps \"Hey ZYRAX\" and calling ZYRAX by name active even when the app is off or after a reboot.",
                     style = MaterialTheme.typography.bodySmall,
                     color = jc.mutedSlate
                 )
@@ -300,7 +330,8 @@ fun SettingsScreen(
                 connectedPlugins = uiState.connectedPlugins,
                 onOpenPluginConnect = onOpenPluginConnect,
                 onOpenFullCatalog = { showAllPluginsBrowser = true },
-                onOpenAddCustomPlugin = { showAddCustomPluginDialog = true }
+                onOpenAddCustomPlugin = { showAddCustomPluginDialog = true },
+                onQuickTogglePlugin = onQuickTogglePlugin
             )
         }
 
@@ -397,15 +428,27 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                        val launched = runCatching {
+                            context.startActivity(
+                                com.example.voice.ZyraxVoiceInteractionService.buildRequestDefaultAssistantIntent(context)
+                            )
+                            true
+                        }.getOrDefault(false)
+                        if (!launched) {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
                         }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("default_assistant_settings_btn")
                 ) {
-                    Text("Set ZYRAX as Default Digital Assistant")
+                    Text(
+                        if (uiState.isDefaultDigitalAssistant) {
+                            "ZYRAX is Default Digital Assistant ✓"
+                        } else {
+                            "Set ZYRAX as Default Digital Assistant"
+                        }
+                    )
                 }
             }
         }
@@ -536,13 +579,14 @@ fun SettingsScreen(
             }
         }
 
-        // Offline AI (LFM2.5 1.2B) & Offline Speech Recognition (Vosk)
+        // Offline AI Neural Core (>=500MB Multi-Brain Suite) & Offline Speech Recognition (Vosk)
         item {
-            val lfmItem = uiState.offlineModelsState.lfmModel
-            val voskItem = uiState.offlineModelsState.voskSttModel
+            val offlineState = uiState.offlineModelsState
+            val lfmItem = offlineState.lfmModel
+            val voskItem = offlineState.voskSttModel
             val activeEngineBadge = when {
                 uiState.isOnline -> "ONLINE: NIM"
-                settings.autoOfflineSwitchEnabled && uiState.isLfmOfflineReady -> "AUTO-OFFLINE: LFM2.5"
+                settings.autoOfflineSwitchEnabled && uiState.isLfmOfflineReady -> "AUTO-OFFLINE: READY"
                 else -> "OFFLINE: CORE"
             }
             val activeEngineColor = when {
@@ -550,6 +594,7 @@ fun SettingsScreen(
                 settings.autoOfflineSwitchEnabled && uiState.isLfmOfflineReady -> ProfitEmerald
                 else -> WarningAmber
             }
+            val targetProgress = (offlineState.totalFootprintBytes.toFloat() / (500f * 1024f * 1024f)).coerceIn(0.04f, 1f)
 
             HudGlassCard(borderColor = ProfitEmerald.copy(alpha = 0.35f)) {
                 Row(
@@ -558,7 +603,7 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "OFFLINE AI & OFFLINE VOICE",
+                        "OFFLINE NEURAL CORE (500MB+)",
                         style = MaterialTheme.typography.titleMedium,
                         color = ArcCyan,
                         modifier = Modifier.weight(1f)
@@ -567,22 +612,62 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Automatically switches from NVIDIA NIM to local Liquid AI LFM2.5 1.2B + Vosk offline speech recognition whenever your device loses network connectivity.",
+                    text = "Footprint: ${OfflineModelManager.formatMb(offlineState.totalFootprintBytes)} / 500 MB Target " +
+                        "(App ${OfflineModelManager.formatMb(offlineState.appBinaryBytes)} + Weights ${OfflineModelManager.formatMb(offlineState.installedNeuralBytes)})",
                     style = MaterialTheme.typography.bodySmall,
-                    color = jc.mutedSlate
+                    color = if (offlineState.meets500MbCoreTarget) ProfitEmerald else jc.mutedSlate
                 )
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = { targetProgress },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = if (offlineState.meets500MbCoreTarget) ProfitEmerald else ArcCyan
+                )
+                if (!offlineState.meets500MbCoreTarget) {
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = onDownloadStarterNeuralCore,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_install_starter_core_btn")
+                    ) {
+                        Text("Install 772MB+ Offline Neural Core (LFM2.5 + Vosk)")
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 SettingToggleRow(
-                    title = "Auto-Switch to LFM2.5 1.2B Offline",
-                    subtitle = "Use downloaded on-device LFM2.5 1.2B whenever internet is offline or cloud NIM is unavailable",
+                    title = "Auto-Switch to Local Neural Brain",
+                    subtitle = "Automatically runs your active on-device GGUF brain whenever internet is offline or NIM is unavailable",
                     checked = settings.autoOfflineSwitchEnabled,
                     onCheckedChange = onToggleAutoOfflineSwitch,
                     testTag = "toggle_auto_offline_switch"
                 )
 
+                Text("Active Local Brain", style = MaterialTheme.typography.labelLarge, color = ArcCyan)
+                Spacer(Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val brainChoices = buildList {
+                        add(OfflineModelManager.PACK_LFM25 to "LFM2.5 1.2B")
+                        OfflineModelManager.EXTRA_GGUF_PACKS.forEach { spec ->
+                            add(spec.id to spec.displayName.substringBefore(" ("))
+                        }
+                    }
+                    brainChoices.forEach { (id, label) ->
+                        FilterChip(
+                            selected = settings.activeOfflineBrainId == id,
+                            onClick = { onSelectActiveOfflineBrain(id) },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+
                 OfflineModelRow(
                     title = "LFM2.5 1.2B Instruct (GGUF Q4_K_M)",
-                    subtitle = "On-device AI brain (~731 MB, arm64) • Resumable download",
+                    subtitle = "Balanced autonomous device & reasoning brain (~731 MB, arm64)",
                     item = lfmItem,
                     downloadButtonTag = "download_lfm_model_btn",
                     cancelButtonTag = "cancel_lfm_model_btn",
@@ -591,6 +676,22 @@ fun SettingsScreen(
                     onCancel = onCancelLfmDownload,
                     onDelete = onDeleteLfmModel
                 )
+                OfflineModelManager.EXTRA_GGUF_PACKS.forEach { spec ->
+                    Spacer(Modifier.height(10.dp))
+                    val extraItem = offlineState.extraPacks[spec.id]
+                        ?: com.example.assistant.OfflineModelItemState(totalBytes = spec.approxBytes)
+                    OfflineModelRow(
+                        title = spec.displayName,
+                        subtitle = spec.roleSummary,
+                        item = extraItem,
+                        downloadButtonTag = "download_${spec.id}_btn",
+                        cancelButtonTag = "cancel_${spec.id}_btn",
+                        deleteButtonTag = "delete_${spec.id}_btn",
+                        onDownload = { onDownloadExtraPack(spec.id) },
+                        onCancel = { onCancelExtraPack(spec.id) },
+                        onDelete = { onDeleteExtraPack(spec.id) }
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
                 OfflineModelRow(
                     title = "Vosk Offline Speech Recognition (EN-US)",
@@ -1197,7 +1298,8 @@ fun SettingsScreen(
                 showAllPluginsBrowser = false
                 showAddCustomPluginDialog = true
             },
-            onRemoveCustomPlugin = onRemoveCustomPlugin
+            onRemoveCustomPlugin = onRemoveCustomPlugin,
+            onQuickTogglePlugin = onQuickTogglePlugin
         )
     }
 
@@ -1234,7 +1336,9 @@ fun SettingsScreen(
                     bodyTpl
                 )
             },
-            onDisconnect = { onDisconnectPlugin(targetPlugin.id) }
+            onDisconnect = { onDisconnectPlugin(targetPlugin.id) },
+            onConnectAppBridge = { onConnectPluginAppBridge(targetPlugin) },
+            onQuickConnectInstant = { onQuickTogglePlugin(targetPlugin) }
         )
     }
 

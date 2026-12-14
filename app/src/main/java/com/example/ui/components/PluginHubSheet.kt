@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
@@ -29,22 +31,27 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -70,6 +77,7 @@ import com.example.plugins.ConnectedPluginConfig
 import com.example.plugins.PluginAuthType
 import com.example.plugins.PluginCatalog
 import com.example.plugins.PluginCategory
+import com.example.plugins.PluginConnectionMode
 import com.example.plugins.PluginDefinition
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.ElectricBlue
@@ -86,7 +94,8 @@ fun PluginsHubSettingsCard(
     connectedPlugins: Map<String, ConnectedPluginConfig>,
     onOpenPluginConnect: (PluginDefinition) -> Unit,
     onOpenFullCatalog: () -> Unit,
-    onOpenAddCustomPlugin: () -> Unit
+    onOpenAddCustomPlugin: () -> Unit,
+    onQuickTogglePlugin: (PluginDefinition) -> Unit = onOpenPluginConnect
 ) {
     val jc = LocalJarvisColors.current
     var quickQuery by remember { mutableStateOf("") }
@@ -96,7 +105,7 @@ fun PluginsHubSettingsCard(
         if (quickQuery.isNotBlank()) {
             PluginCatalog.search(allPlugins, quickQuery, PluginCategory.ALL, connectedIds).take(6)
         } else {
-            val priorityIds = listOf("gmail", "github", "google_calendar", "notion", "slack")
+            val priorityIds = listOf("gmail", "github", "wikipedia", "coingecko", "open_meteo", "notion", "slack")
             val connectedList = allPlugins.filter { it.id in connectedIds }
             val priorityList = priorityIds.mapNotNull { id -> allPlugins.firstOrNull { it.id == id && it.id !in connectedIds } }
             (connectedList + priorityList).take(6)
@@ -115,13 +124,13 @@ fun PluginsHubSettingsCard(
             ) {
                 Icon(
                     imageVector = Icons.Filled.Extension,
-                    contentDescription = "AI Plugins Hub",
+                    contentDescription = "AI Connectors Hub",
                     tint = ArcCyan,
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "AI PLUGINS & INTEGRATIONS HUB",
+                    "ONE-TAP CONNECTORS HUB",
                     style = MaterialTheme.typography.titleMedium,
                     color = ArcCyan
                 )
@@ -134,7 +143,7 @@ fun PluginsHubSettingsCard(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Connect Gmail, GitHub, Google Workspace, Slack, Notion, MCP servers, Trading & Smart Home APIs, or add unlimited custom plugins. Just ask ZYRAX in voice/chat and it automatically connects or executes on your behalf.",
+            text = "Connect apps & services like ChatGPT in 1 tap: toggle instant connectors on, link your Phone Apps without API keys, or paste any token/MCP endpoint.",
             style = MaterialTheme.typography.bodySmall,
             color = jc.mutedSlate
         )
@@ -162,8 +171,8 @@ fun PluginsHubSettingsCard(
         OutlinedTextField(
             value = quickQuery,
             onValueChange = { quickQuery = it },
-            placeholder = { Text("Search ${allPlugins.size}+ plugins (Gmail, GitHub, Notion...)") },
-            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search plugins") },
+            placeholder = { Text("Search ${allPlugins.size}+ connectors (Gmail, GitHub, CoinGecko...)") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search connectors") },
             trailingIcon = {
                 if (quickQuery.isNotEmpty()) {
                     IconButton(onClick = { quickQuery = "" }) {
@@ -185,6 +194,9 @@ fun PluginsHubSettingsCard(
                 isConnected = isConnected,
                 accountLabel = connectedPlugins[plugin.id]?.accountLabel.orEmpty(),
                 onClick = { onOpenPluginConnect(plugin) },
+                onQuickToggle = if (plugin.connectionMode == PluginConnectionMode.INSTANT_PUBLIC) {
+                    { onQuickTogglePlugin(plugin) }
+                } else null,
                 onDeleteCustom = null
             )
             Spacer(Modifier.height(6.dp))
@@ -199,7 +211,7 @@ fun PluginsHubSettingsCard(
                     .minimumInteractiveComponentSize()
                     .testTag("browse_all_plugins_btn")
             ) {
-                Text("All ${allPlugins.size}+ Plugins")
+                Text("All ${allPlugins.size}+ Connectors")
             }
             OutlinedButton(
                 onClick = onOpenAddCustomPlugin,
@@ -210,7 +222,7 @@ fun PluginsHubSettingsCard(
             ) {
                 Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Custom Plugin")
+                Text("Custom API")
             }
         }
     }
@@ -222,9 +234,11 @@ private fun PluginCompactRow(
     isConnected: Boolean,
     accountLabel: String,
     onClick: () -> Unit,
-    onDeleteCustom: (() -> Unit)?
+    onQuickToggle: (() -> Unit)? = null,
+    onDeleteCustom: (() -> Unit)? = null
 ) {
     val jc = LocalJarvisColors.current
+    val isInstant = plugin.connectionMode == PluginConnectionMode.INSTANT_PUBLIC
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -235,7 +249,9 @@ private fun PluginCompactRow(
                 color = if (isConnected) ProfitEmerald.copy(alpha = 0.45f) else ArcCyan.copy(alpha = 0.22f),
                 shape = RoundedCornerShape(12.dp)
             )
-            .clickable(onClick = onClick)
+            .clickable(onClick = {
+                if (isInstant && onQuickToggle != null) onQuickToggle() else onClick()
+            })
             .padding(horizontal = 12.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -247,18 +263,23 @@ private fun PluginCompactRow(
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(Modifier.width(6.dp))
                 StatusBadge(
-                    text = if (isConnected) "CONNECTED" else plugin.category.label.uppercase(),
-                    color = if (isConnected) ProfitEmerald else jc.mutedSlate
+                    text = if (isConnected) "CONNECTED" else plugin.connectionMode.badgeLabel.uppercase(),
+                    color = when {
+                        isConnected -> ProfitEmerald
+                        isInstant -> ArcCyan
+                        else -> jc.mutedSlate
+                    }
                 )
             }
             Spacer(Modifier.height(2.dp))
             Text(
                 text = if (isConnected && accountLabel.isNotBlank()) {
-                    "Connected as $accountLabel • ${plugin.description}"
+                    "Active ($accountLabel) • ${plugin.description}"
                 } else {
                     plugin.description
                 },
@@ -278,13 +299,21 @@ private fun PluginCompactRow(
                 )
             }
         }
-        OutlinedButton(
-            onClick = onClick,
-            modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .testTag("plugin_action_${plugin.id}")
-        ) {
-            Text(if (isConnected) "Manage" else "Connect")
+        if (isInstant && onQuickToggle != null) {
+            Switch(
+                checked = isConnected,
+                onCheckedChange = { onQuickToggle() },
+                modifier = Modifier.testTag("plugin_action_${plugin.id}")
+            )
+        } else {
+            OutlinedButton(
+                onClick = onClick,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("plugin_action_${plugin.id}")
+            ) {
+                Text(if (isConnected) "Manage" else "Connect")
+            }
         }
     }
 }
@@ -296,7 +325,8 @@ fun PluginBrowserDialog(
     onDismiss: () -> Unit,
     onSelectPlugin: (PluginDefinition) -> Unit,
     onAddCustomPlugin: () -> Unit,
-    onRemoveCustomPlugin: (String) -> Unit
+    onRemoveCustomPlugin: (String) -> Unit,
+    onQuickTogglePlugin: (PluginDefinition) -> Unit = onSelectPlugin
 ) {
     var query by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf(PluginCategory.ALL) }
@@ -338,12 +368,12 @@ fun PluginBrowserDialog(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "UNIVERSAL PLUGINS (${allPlugins.size}+)",
+                                "CONNECTORS (${allPlugins.size}+)",
                                 style = MaterialTheme.typography.titleLarge,
                                 color = ArcCyan
                             )
                             Text(
-                                "${connectedPlugins.size} active • Unlimited custom APIs supported",
+                                "${connectedPlugins.size} active • 1-tap instant, Phone App Bridge & API sync",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = LocalJarvisColors.current.mutedSlate
                             )
@@ -352,7 +382,7 @@ fun PluginBrowserDialog(
                             onClick = onDismiss,
                             modifier = Modifier.testTag("close_plugin_browser_btn")
                         ) {
-                            Icon(Icons.Filled.Close, contentDescription = "Close Plugins Catalog", tint = Color.White)
+                            Icon(Icons.Filled.Close, contentDescription = "Close Connectors Catalog", tint = Color.White)
                         }
                     }
 
@@ -364,7 +394,7 @@ fun PluginBrowserDialog(
                         OutlinedTextField(
                             value = query,
                             onValueChange = { query = it },
-                            placeholder = { Text("Search plugins, platforms, APIs...") },
+                            placeholder = { Text("Search apps, services, APIs...") },
                             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                             singleLine = true,
                             modifier = Modifier
@@ -377,7 +407,7 @@ fun PluginBrowserDialog(
                                 .minimumInteractiveComponentSize()
                                 .testTag("browser_add_custom_plugin_btn")
                         ) {
-                            Icon(Icons.Filled.Add, contentDescription = "Add Custom Plugin")
+                            Icon(Icons.Filled.Add, contentDescription = "Add Custom Connector")
                         }
                     }
 
@@ -402,13 +432,13 @@ fun PluginBrowserDialog(
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
-                                    "No built-in plugin matched \"$query\"",
+                                    "No built-in connector matched \"$query\"",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = LocalJarvisColors.current.mutedSlate
                                 )
                                 Spacer(Modifier.height(8.dp))
                                 Button(onClick = onAddCustomPlugin) {
-                                    Text("Add \"$query\" as Custom Plugin")
+                                    Text("Add \"$query\" as Custom API")
                                 }
                             }
                         }
@@ -425,6 +455,9 @@ fun PluginBrowserDialog(
                                     isConnected = isConn,
                                     accountLabel = connectedPlugins[plugin.id]?.accountLabel.orEmpty(),
                                     onClick = { onSelectPlugin(plugin) },
+                                    onQuickToggle = if (plugin.connectionMode == PluginConnectionMode.INSTANT_PUBLIC) {
+                                        { onQuickTogglePlugin(plugin) }
+                                    } else null,
                                     onDeleteCustom = if (plugin.isCustom) {
                                         { onRemoveCustomPlugin(plugin.id) }
                                     } else null
@@ -466,7 +499,9 @@ fun ConnectPluginDialog(
         customHeadersJson: String,
         bodyTemplate: String
     ) -> Unit,
-    onDisconnect: () -> Unit
+    onDisconnect: () -> Unit,
+    onConnectAppBridge: () -> Unit = {},
+    onQuickConnectInstant: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var accountLabel by remember(plugin.id) { mutableStateOf(existingConfig?.accountLabel.orEmpty()) }
@@ -489,19 +524,24 @@ fun ConnectPluginDialog(
     var bodyTemplate by remember(plugin.id) {
         mutableStateOf(existingConfig?.bodyTemplate?.ifBlank { plugin.defaultBodyTemplate } ?: plugin.defaultBodyTemplate)
     }
-    var showAdvancedConfig by remember(plugin.id) {
+    var showDeveloperOptions by remember(plugin.id) {
         mutableStateOf(
             plugin.isCustom ||
-                plugin.authType == PluginAuthType.API_ENDPOINT_AND_KEY ||
-                !existingConfig?.customHeadersJson.isNullOrBlank() ||
-                !existingConfig?.bodyTemplate.isNullOrBlank()
+                plugin.connectionMode == PluginConnectionMode.CUSTOM_ENDPOINT
         )
     }
+    var showTokenDrawer by remember(plugin.id) {
+        mutableStateOf(
+            existingConfig?.apiToken?.isNotBlank() == true ||
+                plugin.isCustom ||
+                plugin.connectionMode == PluginConnectionMode.CUSTOM_ENDPOINT
+        )
+    }
+    var clipboardHint by remember(plugin.id) { mutableStateOf<String?>(null) }
     var showSecret by remember { mutableStateOf(false) }
 
-    val needsEndpointField = plugin.authType.requiresEndpoint ||
-        plugin.defaultEndpointUrl.isNotBlank() ||
-        plugin.isCustom
+    val isInstant = plugin.connectionMode == PluginConnectionMode.INSTANT_PUBLIC
+    val isCustomApi = plugin.isCustom || plugin.connectionMode == PluginConnectionMode.CUSTOM_ENDPOINT
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -513,8 +553,8 @@ fun ConnectPluginDialog(
             ) {
                 Text(plugin.name, modifier = Modifier.weight(1f))
                 StatusBadge(
-                    text = if (existingConfig != null) "CONNECTED" else "DISCONNECTED",
-                    color = if (existingConfig != null) ProfitEmerald else WarningAmber
+                    text = if (existingConfig != null) "CONNECTED" else plugin.connectionMode.badgeLabel.uppercase(),
+                    color = if (existingConfig != null) ProfitEmerald else ArcCyan
                 )
             }
         },
@@ -523,125 +563,267 @@ fun ConnectPluginDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(plugin.description, style = MaterialTheme.typography.bodyMedium)
                 if (plugin.capabilities.isNotEmpty()) {
                     Text(
-                        "Capabilities: ${plugin.capabilities.joinToString(" • ")}",
+                        "ZYRAX can: ${plugin.capabilities.joinToString(" • ")}",
                         style = MaterialTheme.typography.bodySmall,
                         color = ArcCyan
                     )
                 }
 
-                if (plugin.docsUrl.isNotBlank()) {
-                    OutlinedButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(plugin.docsUrl)))
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Filled.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Open ${plugin.name} Token / Docs")
-                    }
-                }
-
-                OutlinedTextField(
-                    value = accountLabel,
-                    onValueChange = { accountLabel = it },
-                    label = { Text("Account / Channel Label (optional)") },
-                    placeholder = { Text("e.g. me@gmail.com, #general, main-repo") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                if (needsEndpointField || showAdvancedConfig) {
-                    OutlinedTextField(
-                        value = endpointUrl,
-                        onValueChange = { endpointUrl = it },
-                        label = { Text("API Endpoint / Webhook URL") },
-                        placeholder = { Text("https://api.example.com/v1/run?q={{query}}") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                if (plugin.authType != PluginAuthType.WEBHOOK_URL) {
-                    OutlinedTextField(
-                        value = apiToken,
-                        onValueChange = { apiToken = it },
-                        label = { Text(plugin.authType.credentialLabel) },
-                        placeholder = { Text(plugin.authType.credentialHint) },
-                        singleLine = true,
-                        visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { showSecret = !showSecret }) {
-                                Icon(
-                                    imageVector = if (showSecret) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                    contentDescription = if (showSecret) "Hide token" else "Show token"
-                                )
-                            }
-                        },
+                if (isInstant) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("plugin_token_input")
-                    )
-                }
-
-                TextButton(
-                    onClick = { showAdvancedConfig = !showAdvancedConfig },
-                    modifier = Modifier.testTag("toggle_advanced_api_btn")
-                ) {
-                    Text(if (showAdvancedConfig) "Hide Private API Headers & Method" else "Configure Method, Headers & Payload")
-                }
-
-                if (showAdvancedConfig) {
-                    Text("HTTP Method", style = MaterialTheme.typography.labelSmall, color = ArcCyan)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("GET", "POST", "PUT", "PATCH", "DELETE").forEach { method ->
-                            FilterChip(
-                                selected = httpMethod.equals(method, ignoreCase = true),
-                                onClick = { httpMethod = method },
-                                label = { Text(method) }
-                            )
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x3D0B2A26))
+                            .border(1.dp, ProfitEmerald.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "Zero-Setup Instant Connector",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = ProfitEmerald
+                        )
+                        Text(
+                            "No account login or API token needed. Turn it on in one tap and ask ZYRAX anytime.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LocalJarvisColors.current.mutedSlate
+                        )
+                        Button(
+                            onClick = if (existingConfig != null) onDisconnect else onQuickConnectInstant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("plugin_instant_connect_btn")
+                        ) {
+                            Icon(Icons.Filled.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (existingConfig != null) "Disconnect ${plugin.name}" else "Enable ${plugin.name} in 1 Tap")
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = authHeaderName,
-                            onValueChange = { authHeaderName = it },
-                            label = { Text("Auth Header") },
-                            placeholder = { Text("Authorization / X-API-Key") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1.2f)
+                } else {
+                    if (!isCustomApi) {
+                        // ChatGPT-style Primary 1-Tap Phone App Bridge (zero keys needed)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0x440A203E))
+                                .border(1.dp, ArcCyan.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "1-Tap Phone App Bridge (Fastest)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = ArcCyan
+                            )
+                            Text(
+                                "Connect directly through the ${plugin.name} app on your phone—no API keys or developer tokens required.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = LocalJarvisColors.current.mutedSlate
+                            )
+                            Button(
+                                onClick = onConnectAppBridge,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("plugin_app_bridge_btn")
+                            ) {
+                                Icon(Icons.Filled.PhoneAndroid, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    if (existingConfig?.connectionMode == PluginConnectionMode.APP_BRIDGE) {
+                                        "Connected via Phone App ✓"
+                                    } else {
+                                        "Connect via Phone App (1-Tap)"
+                                    }
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = ArcCyan.copy(alpha = 0.18f))
+
+                        // Fast Paste & Authorize Row
+                        Text(
+                            "Or Link Direct Account / API Token",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = ElectricBlue
                         )
-                        OutlinedTextField(
-                            value = authPrefix,
-                            onValueChange = { authPrefix = it },
-                            label = { Text("Prefix") },
-                            placeholder = { Text("Bearer or empty") },
-                            singleLine = true,
-                            modifier = Modifier.weight(0.8f)
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (plugin.docsUrl.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        showTokenDrawer = true
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(plugin.docsUrl)))
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                ) {
+                                    Icon(Icons.Filled.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Authorize")
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                                    if (clipText.isNotBlank()) {
+                                        if (clipText.startsWith("http", ignoreCase = true) && plugin.authType == PluginAuthType.WEBHOOK_URL) {
+                                            endpointUrl = clipText
+                                        } else {
+                                            apiToken = clipText
+                                        }
+                                        clipboardHint = null
+                                        onSaveConnect(
+                                            accountLabel.ifBlank { plugin.name },
+                                            if (clipText.startsWith("http", ignoreCase = true) && plugin.authType == PluginAuthType.WEBHOOK_URL) apiToken else clipText,
+                                            if (clipText.startsWith("http", ignoreCase = true) && plugin.authType == PluginAuthType.WEBHOOK_URL) clipText else endpointUrl,
+                                            httpMethod,
+                                            authHeaderName,
+                                            authPrefix,
+                                            customHeadersJson,
+                                            bodyTemplate
+                                        )
+                                    } else {
+                                        showTokenDrawer = true
+                                        clipboardHint = "Clipboard is empty — tap Authorize or paste your token below."
+                                    }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("plugin_paste_connect_btn")
+                            ) {
+                                Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Paste & Connect")
+                            }
+                        }
+
+                        clipboardHint?.let { hint ->
+                            Text(hint, style = MaterialTheme.typography.bodySmall, color = WarningAmber)
+                        }
+
+                        if (!showTokenDrawer) {
+                            TextButton(
+                                onClick = { showTokenDrawer = true },
+                                modifier = Modifier.testTag("plugin_show_manual_token_btn")
+                            ) {
+                                Text("Enter token manually instead")
+                            }
+                        }
                     }
-                    OutlinedTextField(
-                        value = customHeadersJson,
-                        onValueChange = { customHeadersJson = it },
-                        label = { Text("Custom Headers JSON (optional)") },
-                        placeholder = { Text("""{"X-Client":"zyrax"}""") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (!httpMethod.equals("GET", ignoreCase = true)) {
-                        OutlinedTextField(
-                            value = bodyTemplate,
-                            onValueChange = { bodyTemplate = it },
-                            label = { Text("JSON Body Template ({{prompt}})") },
-                            placeholder = { Text("""{"prompt":"{{prompt}}"}""") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+
+                    if (showTokenDrawer || isCustomApi) {
+                        if (plugin.authType.requiresEndpoint || isCustomApi) {
+                            OutlinedTextField(
+                                value = endpointUrl,
+                                onValueChange = { endpointUrl = it },
+                                label = { Text("Endpoint / Webhook URL") },
+                                placeholder = { Text("https://api.example.com/v1/run") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        if (plugin.authType != PluginAuthType.WEBHOOK_URL) {
+                            OutlinedTextField(
+                                value = apiToken,
+                                onValueChange = { apiToken = it },
+                                label = { Text(plugin.authType.credentialLabel) },
+                                placeholder = { Text(plugin.authType.credentialHint) },
+                                singleLine = true,
+                                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { showSecret = !showSecret }) {
+                                        Icon(
+                                            imageVector = if (showSecret) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                            contentDescription = if (showSecret) "Hide token" else "Show token"
+                                        )
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("plugin_token_input")
+                            )
+                        }
+
+                        TextButton(
+                            onClick = { showDeveloperOptions = !showDeveloperOptions },
+                            modifier = Modifier.testTag("toggle_advanced_api_btn")
+                        ) {
+                            Text(if (showDeveloperOptions) "Hide Developer HTTP Options" else "Developer HTTP Options (Headers / Method)")
+                        }
+
+                        if (showDeveloperOptions) {
+                            OutlinedTextField(
+                                value = accountLabel,
+                                onValueChange = { accountLabel = it },
+                                label = { Text("Account / Channel Label (optional)") },
+                                placeholder = { Text("e.g. me@gmail.com, #general") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = endpointUrl,
+                                onValueChange = { endpointUrl = it },
+                                label = { Text("Custom Base URL") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text("HTTP Method", style = MaterialTheme.typography.labelSmall, color = ArcCyan)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("GET", "POST", "PUT", "PATCH", "DELETE").forEach { method ->
+                                    FilterChip(
+                                        selected = httpMethod.equals(method, ignoreCase = true),
+                                        onClick = { httpMethod = method },
+                                        label = { Text(method) }
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = authHeaderName,
+                                    onValueChange = { authHeaderName = it },
+                                    label = { Text("Auth Header") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.2f)
+                                )
+                                OutlinedTextField(
+                                    value = authPrefix,
+                                    onValueChange = { authPrefix = it },
+                                    label = { Text("Prefix") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(0.8f)
+                                )
+                            }
+                            OutlinedTextField(
+                                value = customHeadersJson,
+                                onValueChange = { customHeadersJson = it },
+                                label = { Text("Custom Headers JSON (optional)") },
+                                placeholder = { Text("""{"X-Client":"zyrax"}""") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (!httpMethod.equals("GET", ignoreCase = true)) {
+                                OutlinedTextField(
+                                    value = bodyTemplate,
+                                    onValueChange = { bodyTemplate = it },
+                                    label = { Text("JSON Body Template ({{prompt}})") },
+                                    placeholder = { Text("""{"prompt":"{{prompt}}"}""") },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -649,7 +831,10 @@ fun ConnectPluginDialog(
                     Text(
                         text = status,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (status.contains("Connected", ignoreCase = true) || status.contains("Saved", ignoreCase = true)) {
+                        color = if (status.contains("Connected", ignoreCase = true) ||
+                            status.contains("ready", ignoreCase = true) ||
+                            status.contains("Saved", ignoreCase = true)
+                        ) {
                             ProfitEmerald
                         } else {
                             WarningAmber
@@ -659,42 +844,44 @@ fun ConnectPluginDialog(
             }
         },
         confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = {
-                        onVerify(
-                            accountLabel,
-                            apiToken,
-                            endpointUrl,
-                            httpMethod,
-                            authHeaderName,
-                            authPrefix,
-                            customHeadersJson,
-                            bodyTemplate
-                        )
-                    },
-                    enabled = !isVerifying && (apiToken.isNotBlank() || endpointUrl.isNotBlank()),
-                    modifier = Modifier.testTag("plugin_verify_btn")
-                ) {
-                    Text(if (isVerifying) "Testing..." else "Verify")
-                }
-                Button(
-                    onClick = {
-                        onSaveConnect(
-                            accountLabel,
-                            apiToken,
-                            endpointUrl,
-                            httpMethod,
-                            authHeaderName,
-                            authPrefix,
-                            customHeadersJson,
-                            bodyTemplate
-                        )
-                    },
-                    enabled = apiToken.isNotBlank() || endpointUrl.isNotBlank(),
-                    modifier = Modifier.testTag("plugin_save_connect_btn")
-                ) {
-                    Text("Save & Connect")
+            if (!isInstant && (showTokenDrawer || isCustomApi)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            onVerify(
+                                accountLabel,
+                                apiToken,
+                                endpointUrl,
+                                httpMethod,
+                                authHeaderName,
+                                authPrefix,
+                                customHeadersJson,
+                                bodyTemplate
+                            )
+                        },
+                        enabled = !isVerifying && (apiToken.isNotBlank() || endpointUrl.isNotBlank()),
+                        modifier = Modifier.testTag("plugin_verify_btn")
+                    ) {
+                        Text(if (isVerifying) "Testing..." else "Verify")
+                    }
+                    Button(
+                        onClick = {
+                            onSaveConnect(
+                                accountLabel,
+                                apiToken,
+                                endpointUrl,
+                                httpMethod,
+                                authHeaderName,
+                                authPrefix,
+                                customHeadersJson,
+                                bodyTemplate
+                            )
+                        },
+                        enabled = apiToken.isNotBlank() || endpointUrl.isNotBlank(),
+                        modifier = Modifier.testTag("plugin_save_connect_btn")
+                    ) {
+                        Text("Save & Connect")
+                    }
                 }
             }
         },
@@ -745,10 +932,11 @@ fun AddCustomPluginDialog(
     var authPrefix by remember { mutableStateOf("Bearer") }
     var customHeadersJson by remember { mutableStateOf("") }
     var bodyTemplate by remember { mutableStateOf("") }
+    var showAdvancedCustom by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add Private / Custom API Endpoint") },
+        title = { Text("Add Custom API or MCP") },
         text = {
             Column(
                 modifier = Modifier
@@ -757,52 +945,20 @@ fun AddCustomPluginDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    "Connect any private REST/GraphQL endpoint, trading webhook, internal server, or MCP — no plugin limit.",
+                    "Connect any private REST/GraphQL endpoint, webhook, or MCP server.",
                     style = MaterialTheme.typography.bodySmall,
                     color = LocalJarvisColors.current.mutedSlate
                 )
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Endpoint / Plugin Name") },
+                    label = { Text("Connector Name") },
                     placeholder = { Text("e.g. My Signal Server, Desk OMS, Private MCP") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("custom_plugin_name_input")
                 )
-                OutlinedTextField(
-                    value = description,
-                    onValueChange = { description = it },
-                    label = { Text("What it does") },
-                    placeholder = { Text("Fetch portfolio risk, trigger proprietary order check...") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        PluginAuthType.API_ENDPOINT_AND_KEY to "REST / MCP",
-                        PluginAuthType.WEBHOOK_URL to "Webhook",
-                        PluginAuthType.OAUTH_BEARER to "OAuth2",
-                        PluginAuthType.BOT_TOKEN to "Bot Token"
-                    ).forEach { (type, label) ->
-                        FilterChip(
-                            selected = authType == type,
-                            onClick = { authType = type },
-                            label = { Text(label) }
-                        )
-                    }
-                }
-                Text("HTTP Method", style = MaterialTheme.typography.labelSmall, color = ArcCyan)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("GET", "POST", "PUT", "PATCH", "DELETE").forEach { method ->
-                        FilterChip(
-                            selected = httpMethod == method,
-                            onClick = { httpMethod = method },
-                            label = { Text(method) }
-                        )
-                    }
-                }
                 OutlinedTextField(
                     value = endpointUrl,
                     onValueChange = { endpointUrl = it },
@@ -813,20 +969,52 @@ fun AddCustomPluginDialog(
                         .fillMaxWidth()
                         .testTag("custom_plugin_url_input")
                 )
-                if (authType != PluginAuthType.WEBHOOK_URL) {
+                OutlinedTextField(
+                    value = apiToken,
+                    onValueChange = { apiToken = it },
+                    label = { Text("API Key / Token (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                TextButton(onClick = { showAdvancedCustom = !showAdvancedCustom }) {
+                    Text(if (showAdvancedCustom) "Hide Advanced HTTP Options" else "Advanced HTTP Options (Method, Headers, Body)")
+                }
+                if (showAdvancedCustom) {
                     OutlinedTextField(
-                        value = apiToken,
-                        onValueChange = { apiToken = it },
-                        label = { Text("API Key / Secret (optional)") },
+                        value = description,
+                        onValueChange = { description = it },
+                        label = { Text("What it does") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            PluginAuthType.API_ENDPOINT_AND_KEY to "REST / MCP",
+                            PluginAuthType.WEBHOOK_URL to "Webhook",
+                            PluginAuthType.OAUTH_BEARER to "OAuth2",
+                            PluginAuthType.BOT_TOKEN to "Bot Token"
+                        ).forEach { (type, label) ->
+                            FilterChip(
+                                selected = authType == type,
+                                onClick = { authType = type },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("GET", "POST", "PUT", "PATCH", "DELETE").forEach { method ->
+                            FilterChip(
+                                selected = httpMethod == method,
+                                onClick = { httpMethod = method },
+                                label = { Text(method) }
+                            )
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = authHeaderName,
                             onValueChange = { authHeaderName = it },
                             label = { Text("Auth Header") },
-                            placeholder = { Text("Authorization / X-API-Key") },
                             singleLine = true,
                             modifier = Modifier.weight(1.2f)
                         )
@@ -834,35 +1022,32 @@ fun AddCustomPluginDialog(
                             value = authPrefix,
                             onValueChange = { authPrefix = it },
                             label = { Text("Prefix") },
-                            placeholder = { Text("Bearer or empty") },
                             singleLine = true,
                             modifier = Modifier.weight(0.8f)
                         )
                     }
-                }
-                OutlinedTextField(
-                    value = customHeadersJson,
-                    onValueChange = { customHeadersJson = it },
-                    label = { Text("Custom Headers JSON (optional)") },
-                    placeholder = { Text("""{"X-Env":"prod"}""") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (httpMethod != "GET") {
                     OutlinedTextField(
-                        value = bodyTemplate,
-                        onValueChange = { bodyTemplate = it },
-                        label = { Text("Body JSON Template ({{prompt}})") },
-                        placeholder = { Text("""{"query":"{{prompt}}"}""") },
+                        value = customHeadersJson,
+                        onValueChange = { customHeadersJson = it },
+                        label = { Text("Custom Headers JSON (optional)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (httpMethod != "GET") {
+                        OutlinedTextField(
+                            value = bodyTemplate,
+                            onValueChange = { bodyTemplate = it },
+                            label = { Text("Body JSON Template ({{prompt}})") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    OutlinedTextField(
+                        value = accountLabel,
+                        onValueChange = { accountLabel = it },
+                        label = { Text("Account / Label (optional)") },
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-                OutlinedTextField(
-                    value = accountLabel,
-                    onValueChange = { accountLabel = it },
-                    label = { Text("Account / Label (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
             }
         },
         confirmButton = {

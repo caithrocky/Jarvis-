@@ -15,8 +15,29 @@ object PluginCatalog {
         docs: String = "https://integrate.api.nvidia.com",
         endpoint: String = "",
         read: Boolean = true,
-        write: Boolean = true
-    ) = PluginDefinition(id, name, cat, desc, caps, triggers, auth, docs, endpoint, read, write)
+        write: Boolean = true,
+        mode: PluginConnectionMode = when (auth) {
+            PluginAuthType.OAUTH_BEARER -> PluginConnectionMode.OAUTH_WEB
+            PluginAuthType.WEBHOOK_URL,
+            PluginAuthType.API_ENDPOINT_AND_KEY -> PluginConnectionMode.CUSTOM_ENDPOINT
+            else -> PluginConnectionMode.TOKEN_OR_KEY
+        },
+        packages: List<String> = emptyList()
+    ) = PluginDefinition(
+        id = id,
+        name = name,
+        category = cat,
+        description = desc,
+        capabilities = caps,
+        triggerKeywords = triggers,
+        authType = auth,
+        docsUrl = docs,
+        defaultEndpointUrl = endpoint,
+        supportsRead = read,
+        supportsWrite = write,
+        connectionMode = mode,
+        companionPackages = packages
+    )
 
     private fun batch(
         cat: PluginCategory,
@@ -42,22 +63,26 @@ object PluginCatalog {
             "Read unread emails, summarize threads & reply on your behalf",
             listOf("Read inbox updates", "Summarize unread threads", "Draft & send replies"),
             listOf("gmail", "my email", "my emails", "unread mail", "check inbox", "email from", "reply email", "reply to email", "send email"),
-            PluginAuthType.OAUTH_BEARER, "https://developers.google.com/oauthplayground", "https://gmail.googleapis.com/gmail/v1/users/me"))
+            PluginAuthType.OAUTH_BEARER, "https://developers.google.com/oauthplayground", "https://gmail.googleapis.com/gmail/v1/users/me",
+            packages = listOf("com.google.android.gm")))
         add(p("google_calendar", "Google Calendar", PluginCategory.GOOGLE_WORKSPACE,
             "Inspect schedule, upcoming meetings, reminders & create events",
             listOf("List events", "Create calendar invites", "Check free slots"),
             listOf("google calendar", "my schedule", "my meetings", "upcoming events", "calendar event"),
-            PluginAuthType.OAUTH_BEARER, "https://developers.google.com/oauthplayground", "https://www.googleapis.com/calendar/v3"))
+            PluginAuthType.OAUTH_BEARER, "https://developers.google.com/oauthplayground", "https://www.googleapis.com/calendar/v3",
+            packages = listOf("com.google.android.calendar")))
         add(p("google_drive", "Google Drive", PluginCategory.GOOGLE_WORKSPACE,
             "Search Drive files, folders & summarize cloud documents",
             listOf("Search Drive files", "List recent docs", "Share permissions"),
             listOf("google drive", "my drive", "drive files", "drive folder"),
-            PluginAuthType.OAUTH_BEARER, "https://developers.google.com/oauthplayground", "https://www.googleapis.com/drive/v3"))
+            PluginAuthType.OAUTH_BEARER, "https://developers.google.com/oauthplayground", "https://www.googleapis.com/drive/v3",
+            packages = listOf("com.google.android.apps.docs")))
         add(p("google_docs", "Google Docs", PluginCategory.GOOGLE_WORKSPACE,
             "Read, draft & append notes to Google Docs",
             listOf("Read Docs", "Append text", "Summarize documents"),
             listOf("google docs", "google doc"),
-            PluginAuthType.OAUTH_BEARER, "https://developers.google.com/oauthplayground", "https://docs.googleapis.com/v1"))
+            PluginAuthType.OAUTH_BEARER, "https://developers.google.com/oauthplayground", "https://docs.googleapis.com/v1",
+            packages = listOf("com.google.android.apps.docs.editors.docs")))
         add(p("google_sheets", "Google Sheets", PluginCategory.GOOGLE_WORKSPACE,
             "Read rows, update cells & append AI logs to spreadsheets",
             listOf("Read ranges", "Append spreadsheet rows"),
@@ -100,7 +125,8 @@ object PluginCatalog {
             "Inspect repos, commits, notifications, PRs, Actions & open/comment issues",
             listOf("Read repos & commits", "Check GitHub notifications", "Create issues & PR comments"),
             listOf("github", "my repo", "my repos", "pull request", "github issue", "github notification", "commit history", "workflow status"),
-            PluginAuthType.API_TOKEN, "https://github.com/settings/tokens", "https://api.github.com"))
+            PluginAuthType.API_TOKEN, "https://github.com/settings/tokens", "https://api.github.com",
+            packages = listOf("com.github.android")))
         add(p("gitlab", "GitLab", PluginCategory.DEVOPS_CODE,
             "Check GitLab repos, merge requests, pipelines & issues",
             listOf("List projects", "Pipeline status", "Create issues"),
@@ -142,15 +168,18 @@ object PluginCatalog {
         add(p("slack", "Slack", PluginCategory.MESSAGING,
             "Read channel updates, DMs & post replies in Slack workspaces",
             listOf("Read Slack channels", "Post messages", "Search conversations"),
-            listOf("slack"), PluginAuthType.OAUTH_BEARER, "https://api.slack.com/apps", "https://slack.com/api"))
+            listOf("slack"), PluginAuthType.OAUTH_BEARER, "https://api.slack.com/apps", "https://slack.com/api",
+            packages = listOf("com.Slack")))
         add(p("discord", "Discord Webhook / Bot", PluginCategory.MESSAGING,
             "Read Discord server activity & post webhook/bot messages",
             listOf("Post to Discord channel", "Read guild messages"),
-            listOf("discord"), PluginAuthType.WEBHOOK_URL, "https://discord.com/developers/applications"))
+            listOf("discord"), PluginAuthType.WEBHOOK_URL, "https://discord.com/developers/applications",
+            packages = listOf("com.discord")))
         add(p("telegram_bot", "Telegram Bot API", PluginCategory.MESSAGING,
             "Send automated Telegram bot updates, alerts & read bot updates",
             listOf("Read bot updates", "Send Telegram messages"),
-            listOf("telegram bot"), PluginAuthType.BOT_TOKEN, "https://t.me/BotFather", "https://api.telegram.org"))
+            listOf("telegram bot"), PluginAuthType.BOT_TOKEN, "https://t.me/BotFather", "https://api.telegram.org",
+            packages = listOf("org.telegram.messenger", "org.telegram.messenger.web")))
         addAll(batch(PluginCategory.MESSAGING, PluginAuthType.API_TOKEN, "https://developers.facebook.com", listOf(
             Triple("whatsapp_cloud", "WhatsApp Business Cloud API", "Send templates & sync official business chats"),
             Triple("ms_teams", "Microsoft Teams", "Team chats, channels & meeting messages"),
@@ -169,7 +198,31 @@ object PluginCatalog {
             Triple("one_signal", "OneSignal", "App push & audience messaging")
         )))
 
-        // 4. AI Models, Search & MCP (24)
+        // 4. AI Models, Search & MCP (Instant Zero-Key + Enterprise APIs)
+        add(p("wikipedia", "Wikipedia Instant Knowledge", PluginCategory.AI_AND_MCP,
+            "Instant 1-tap encyclopedia & factual summaries (no API key needed)",
+            listOf("Instant Wikipedia articles", "Fact verification & biographies"),
+            listOf("wikipedia plugin", "wiki connector"),
+            PluginAuthType.API_TOKEN, "https://en.wikipedia.org", "https://en.wikipedia.org/api/rest_v1",
+            read = true, write = false, mode = PluginConnectionMode.INSTANT_PUBLIC))
+        add(p("hacker_news", "Hacker News Live", PluginCategory.AI_AND_MCP,
+            "Instant 1-tap top tech, startup & engineering stories (no key needed)",
+            listOf("Top HN stories", "Tech launch news"),
+            listOf("hacker news", "hackernews", "hn top stories"),
+            PluginAuthType.API_TOKEN, "https://news.ycombinator.com", "https://hacker-news.firebaseio.com/v0",
+            read = true, write = false, mode = PluginConnectionMode.INSTANT_PUBLIC))
+        add(p("rest_countries", "World Countries & Timezones", PluginCategory.AI_AND_MCP,
+            "Instant 1-tap country facts, capitals, currencies & languages (no key needed)",
+            listOf("Country lookup", "Currencies & capitals"),
+            listOf("country info", "rest countries", "country currency"),
+            PluginAuthType.API_TOKEN, "https://restcountries.com", "https://restcountries.com/v3.1",
+            read = true, write = false, mode = PluginConnectionMode.INSTANT_PUBLIC))
+        add(p("nasa_apod", "NASA Space & APOD", PluginCategory.AI_AND_MCP,
+            "Instant 1-tap NASA astronomy picture & space briefs (no key needed)",
+            listOf("Astronomy picture of the day", "Space briefs"),
+            listOf("nasa", "astronomy picture", "space briefing"),
+            PluginAuthType.API_TOKEN, "https://api.nasa.gov", "https://api.nasa.gov/planetary/apod",
+            read = true, write = false, mode = PluginConnectionMode.INSTANT_PUBLIC))
         addAll(batch(PluginCategory.AI_AND_MCP, PluginAuthType.API_ENDPOINT_AND_KEY, "https://modelcontextprotocol.io", listOf(
             Triple("mcp_server", "Model Context Protocol (MCP)", "Connect any remote HTTP/SSE MCP server tools"),
             Triple("openai_api", "OpenAI GPT", "GPT models, Assistants & Whisper/Vision APIs"),
@@ -201,11 +254,13 @@ object PluginCatalog {
         add(p("notion", "Notion", PluginCategory.PRODUCTIVITY,
             "Search Notion pages, databases & create/append structured notes",
             listOf("Search Notion workspace", "Read & add database items"),
-            listOf("notion"), PluginAuthType.API_TOKEN, "https://www.notion.so/my-integrations", "https://api.notion.com/v1"))
+            listOf("notion"), PluginAuthType.API_TOKEN, "https://www.notion.so/my-integrations", "https://api.notion.com/v1",
+            packages = listOf("notion.id")))
         add(p("todoist", "Todoist", PluginCategory.PRODUCTIVITY,
             "Read daily tasks, projects & add/complete to-dos",
             listOf("List due tasks", "Create & complete tasks"),
-            listOf("todoist"), PluginAuthType.API_TOKEN, "https://app.todoist.com/app/settings/integrations/developer", "https://api.todoist.com/rest/v2"))
+            listOf("todoist"), PluginAuthType.API_TOKEN, "https://app.todoist.com/app/settings/integrations/developer", "https://api.todoist.com/rest/v2",
+            packages = listOf("com.todoist")))
         addAll(batch(PluginCategory.PRODUCTIVITY, PluginAuthType.API_TOKEN, "https://www.notion.so/my-integrations", listOf(
             Triple("trello", "Trello", "Inspect boards, cards & create checklists"),
             Triple("asana", "Asana", "Tasks, milestones & team projects"),
@@ -260,7 +315,6 @@ object PluginCatalog {
             Triple("finnhub", "Finnhub Market Data", "Real-time stocks, FX & economic calendar"),
             Triple("alpha_vantage", "Alpha Vantage", "Equities, technical indicators & forex rates"),
             Triple("polygon_io", "Polygon.io", "Institutional stocks, options & crypto ticks"),
-            Triple("coingecko", "CoinGecko", "Global token prices, market caps & trending coins"),
             Triple("stripe", "Stripe", "Payments, MRR, invoices & customer lookup"),
             Triple("paypal", "PayPal", "Balances, transactions & payout status"),
             Triple("wise", "Wise Multi-Currency", "FX rates & international balance checks"),
@@ -268,6 +322,12 @@ object PluginCatalog {
             Triple("quickbooks", "QuickBooks Online", "Invoices, expenses & P&L summaries"),
             Triple("xero", "Xero Accounting", "Invoices, cashflow & reconciliations")
         )))
+        add(p("coingecko", "CoinGecko Crypto", PluginCategory.FINANCE_TRADING,
+            "Instant 1-tap live crypto prices, market caps & trending coins (no key needed)",
+            listOf("Live crypto prices", "Trending market coins"),
+            listOf("coingecko", "crypto price", "bitcoin price", "trending crypto"),
+            PluginAuthType.API_TOKEN, "https://www.coingecko.com", "https://api.coingecko.com/api/v3",
+            read = true, write = false, mode = PluginConnectionMode.INSTANT_PUBLIC))
 
         // 8. Smart Home, Automation & Workflow (15)
         addAll(batch(PluginCategory.SMART_HOME_AUTO, PluginAuthType.API_ENDPOINT_AND_KEY, "https://www.home-assistant.io/docs/authentication/", listOf(
@@ -289,10 +349,27 @@ object PluginCatalog {
         )))
 
         // 9. Commerce, Travel, News & Media (16)
+        add(p("open_meteo", "Open-Meteo Weather", PluginCategory.COMMERCE_TRAVEL,
+            "Instant 1-tap live weather & forecast for any city worldwide (no key needed)",
+            listOf("Live city weather", "Hourly & daily forecast"),
+            listOf("open-meteo", "open meteo"),
+            PluginAuthType.API_TOKEN, "https://open-meteo.com", "https://api.open-meteo.com/v1/forecast",
+            read = true, write = false, mode = PluginConnectionMode.INSTANT_PUBLIC))
+        add(p("arxiv_scholar", "arXiv Research Papers", PluginCategory.COMMERCE_TRAVEL,
+            "Instant 1-tap AI, science & finance preprints from arXiv (no key needed)",
+            listOf("Search arXiv papers", "Latest AI research"),
+            listOf("arxiv", "research paper", "academic papers"),
+            PluginAuthType.API_TOKEN, "https://arxiv.org", "https://export.arxiv.org/api/query",
+            read = true, write = false, mode = PluginConnectionMode.INSTANT_PUBLIC))
+        add(p("spotify_web", "Spotify", PluginCategory.COMMERCE_TRAVEL,
+            "Play tracks, control queue & search playlists via Spotify Web or Phone App",
+            listOf("Play songs & playlists", "Search music"),
+            listOf("spotify"),
+            PluginAuthType.OAUTH_BEARER, "https://developer.spotify.com/dashboard", "https://api.spotify.com/v1",
+            packages = listOf("com.spotify.music")))
         addAll(batch(PluginCategory.COMMERCE_TRAVEL, PluginAuthType.API_TOKEN, "https://openweathermap.org/api", listOf(
             Triple("openweather", "OpenWeatherMap", "Live local weather, forecasts & storm alerts"),
             Triple("weather_api", "WeatherAPI", "Hourly forecasts, air quality & astronomy"),
-            Triple("spotify_web", "Spotify Web API", "Playlists, currently playing, queue & recommendations"),
             Triple("apple_music_api", "Apple Music API", "Library search & curated playlists"),
             Triple("soundcloud", "SoundCloud", "Tracks, likes & mix search"),
             Triple("plex_media", "Plex Media Server", "Search movies, music & server libraries"),
@@ -304,7 +381,6 @@ object PluginCatalog {
             Triple("uber_trips", "Uber Rides", "Ride estimates & trip receipts"),
             Triple("flightaware", "FlightAware / AviationStack", "Live flight tracking, gates & delays"),
             Triple("newsapi", "NewsAPI Live Headlines", "Global breaking news across 80,000+ sources"),
-            Triple("arxiv_scholar", "arXiv & Semantic Scholar", "Latest AI & science research papers"),
             Triple("eventbrite", "Eventbrite", "Local events, tickets & schedules")
         )))
 
