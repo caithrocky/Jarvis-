@@ -87,6 +87,13 @@ object SpeechHypothesisRanker {
         "youtube", "tradingview", "spotify", "instagram", "tiktok", "github", "gmail"
     )
 
+    private val properBrandPrefixes = listOf(
+        "WhatsApp", "YouTube", "TradingView", "Thinkorswim", "Telegram",
+        "Instagram", "TikTok", "GitHub", "IBKR", "OpenAI", "ChatGPT",
+        "DeepSeek", "Pine Script", "Chrome", "Spotify", "EUR/USD", "GBP/USD",
+        "USD/JPY", "XAU/USD", "BTC/USDT"
+    )
+
     fun repairTranscript(raw: String): String {
         var text = raw.trim().replace(Regex("\\s+"), " ")
         if (text.isBlank()) return ""
@@ -99,7 +106,17 @@ object SpeechHypothesisRanker {
             }
             text = text.replace(pattern, replacement)
         }
-        return text.trim().replace(Regex("\\s+"), " ")
+        val originallyLowerLead = text.firstOrNull()?.isLowerCase() == true
+        val reliabilityRepaired = com.example.assistant.ZyraxReliabilityCore.repairVoiceCommand(text).repaired.ifBlank { text }
+        val expanded = com.example.assistant.ZyraxConversationBrain.expandCommandHeadOnly(reliabilityRepaired)
+            .trim()
+            .replace(Regex("\\s+"), " ")
+        val keepUpper = !originallyLowerLead ||
+            expanded.startsWith("I ") ||
+            expanded.startsWith("I'") ||
+            (expanded.length >= 2 && expanded[0].isUpperCase() && expanded[1].isUpperCase()) ||
+            properBrandPrefixes.any { expanded.startsWith(it) }
+        return if (keepUpper) expanded else expanded.replaceFirstChar { it.lowercase(Locale.US) }
     }
 
     fun pickBestCandidate(
@@ -164,24 +181,16 @@ object SpeechHypothesisRanker {
 }
 
 /**
- * Discovers, ranks, and formats ALL installed human-like Android neural TTS voices
- * alongside ZYRAX's NVIDIA Magpie neural cloud voices.
+ * Exposes ONLY 100% human neural voices:
+ * - NVIDIA Magpie TTS (VoicePersonality)
+ * - ALL 54 Kokoro-82M Studio free voices
+ * - ALL 38 Instant Cloud Neural MP3 free voices
+ * Never returns robotic on-device Android TTS voices.
  */
 object VoiceEngineCatalog {
 
-    fun discoverBestLocalVoices(tts: TextToSpeech?): List<InstalledVoiceOption> {
-        val rawVoices = runCatching { tts?.voices.orEmpty() }.getOrDefault(emptyList())
-        if (rawVoices.isEmpty()) return emptyList()
-
-        return rawVoices
-            .filter { v ->
-                val lang = v.locale?.language.orEmpty().lowercase(Locale.US)
-                lang == "en"
-            }
-            .map { v -> toVoiceOption(v) }
-            .sortedByDescending { it.qualityScore }
-            .distinctBy { it.id }
-            .take(40)
+    fun discoverBestLocalVoices(@Suppress("UNUSED_PARAMETER") tts: TextToSpeech?): List<InstalledVoiceOption> {
+        return NeuralVoiceCatalog.toInstalledVoiceOptions()
     }
 
     private fun toVoiceOption(v: Voice): InstalledVoiceOption {

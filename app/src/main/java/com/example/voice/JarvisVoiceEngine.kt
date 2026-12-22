@@ -88,8 +88,15 @@ class JarvisVoiceEngine(
     private var voiceTonePreset: VoiceTonePreset = VoiceTonePreset.NATURAL
     @Volatile
     private var preferLocalNeuralVoice: Boolean = false
-    private val _availableLocalVoices = MutableStateFlow<List<InstalledVoiceOption>>(emptyList())
+    private val _availableLocalVoices = MutableStateFlow(NeuralVoiceCatalog.toInstalledVoiceOptions())
     val availableLocalVoices: StateFlow<List<InstalledVoiceOption>> = _availableLocalVoices.asStateFlow()
+    private val neuralMp3 = NeuralMp3Synthesizer(
+        context = context.applicationContext,
+        httpClient = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    )
     @Volatile
     private var earconMutedSystem = false
     @Volatile
@@ -338,47 +345,34 @@ class JarvisVoiceEngine(
         currentPersonality = personality
         currentSpeed = speed
         useNeuralNimTts = useNvidiaMagpie
-        allowRoboticLocalFallback = allowRoboticFallback
+        // Robotic Android device TTS is completely disabled — only human neural engines are allowed
+        allowRoboticLocalFallback = false
         selectedLocalVoiceId = localVoiceId
         voiceTonePreset = tonePreset
         preferLocalNeuralVoice = preferLocalVoice
-        if (!allowRoboticFallback && !preferLocalVoice && localTts != null) {
-            runCatching { localTts?.stop() }
-        }
-        if (preferLocalVoice || allowRoboticFallback) {
-            ensureLocalTts()
+        runCatching { localTts?.stop() }
+        if (_availableLocalVoices.value.isEmpty()) {
+            _availableLocalVoices.value = NeuralVoiceCatalog.toInstalledVoiceOptions()
         }
     }
 
     fun refreshLocalVoices() {
-        ensureLocalTts()
-        val tts = localTts ?: return
-        if (!localTtsReady) return
-        val discovered = runCatching { VoiceEngineCatalog.discoverBestLocalVoices(tts) }.getOrDefault(emptyList())
-        _availableLocalVoices.value = discovered
+        _availableLocalVoices.value = NeuralVoiceCatalog.toInstalledVoiceOptions()
     }
 
-    fun previewSpecificLocalVoice(voiceId: String, sampleText: String = "Hey Rocky, I'm Zyrax. Your voice engine is online and ready.") {
-        engineScope.launch {
-            ensureLocalTts()
-            var waited = 0L
-            while (!localTtsReady && waited < 1500L) {
-                delay(60L)
-                waited += 60L
-            }
-            val tts = localTts ?: return@launch
-            if (!localTtsReady) return@launch
-            val token = speechGeneration.incrementAndGet()
-            activeNeuralJob?.cancel()
-            stopAudioTrack()
-            _phase.value = VoicePipelinePhase.SPEAKING_RESPONSE
-            _statusDetail.value = "Previewing voice..."
+    fun previewSpecificLocalVoice(
+        voiceId: String,
+        sampleText: String = "Hey Rocky, I'm Zyrax. Your free human neural voice is online and ready."
+    ) {
+        val token = speechGeneration.incrementAndGet()
+        activeNeuralJob?.cancel()
+        stopAudioTrack()
+        _phase.value = VoicePipelinePhase.SPEAKING_RESPONSE
+        val profile = NeuralVoiceCatalog.findProfile(voiceId)
+        _statusDetail.value = "Previewing ${profile?.displayName ?: voiceId}..."
+        activeNeuralJob = engineScope.launch {
             try {
-                speakWithLocalTtsSuspend(
-                    cleanText = sampleText,
-                    token = token,
-                    overrideVoiceId = voiceId
-                )
+                speakWithNeuralMp3ChunksSuspend(sampleText, token, overrideVoiceId = voiceId)
             } finally {
                 if (speechGeneration.get() == token) {
                     _rmsLevel.value = 0f
@@ -388,6 +382,27 @@ class JarvisVoiceEngine(
                         VoicePipelinePhase.STOPPED
                     }
                     _statusDetail.value = "Voice preview finished"
+                }
+            }
+        }
+    }
+
+    fun speakInterpreterNeuralPhrase(text: String, localeTag: String) {
+        val clean = sanitizeSpeechInput(text)
+        if (clean.isBlank()) return
+        val token = speechGeneration.incrementAndGet()
+        activeNeuralJob?.cancel()
+        stopAudioTrack()
+        _phase.value = VoicePipelinePhase.SPEAKING_RESPONSE
+        _statusDetail.value = "Speaking translation ($localeTag)..."
+        activeNeuralJob = engineScope.launch {
+            try {
+                speakWithNeuralMp3ChunksSuspend(clean, token, overrideVoiceId = "mp3:$localeTag", overrideLangTag = localeTag)
+            } finally {
+                withContext(NonCancellable) {
+                    if (speechGeneration.get() == token) {
+                        onSpeechCompleted(followUpListen = false)
+                    }
                 }
             }
         }
@@ -486,17 +501,25 @@ class JarvisVoiceEngine(
         followUpExpiresAtMs = 0L
         sessionChimePlayed = false
         _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
-        _statusDetail.value = if (shouldUseVoskOfflineStt()) {
-            "Offline Voice (Vosk) • Listening for \"Hey ZYRAX\""
-        } else {
-            "Always listening for \"Hey ZYRAX\""
-        }
+        _statusDetail.value = standbyStatusLabel()
         startAlwaysOnWatchdog()
         if (!alreadyWarm) {
             mainHandler.post { ensureSpeechRecognizer() }
             startContinuousStandbyMonitor()
         }
         JarvisQuickListenTileService.syncTileState(context)
+    }
+
+    private fun standbyStatusLabel(): String {
+        if (shouldUseVoskOfflineStt()) {
+            return "Offline Voice (Vosk) • Listening for \"Hey ZYRAX\""
+        }
+        val bgReady = JarvisVoiceService.hasBackgroundMicFgsExemption(context)
+        return if (bgReady) {
+            "Closed-app wake ready • Say \"Hey ZYRAX\""
+        } else {
+            "Listening • Set Default Assistant for closed-app wake"
+        }
     }
 
     fun startSingleCommandCapture(keepConversationLoop: Boolean = true, playChime: Boolean = false) {
@@ -775,16 +798,16 @@ class JarvisVoiceEngine(
         val ch = Channel<StreamingChunk>(Channel.UNLIMITED)
         streamingSpeechChannel = ch
         streamingSpeechToken = token
-        val canUseMagpie = useNeuralNimTts &&
+        val canUseMagpie = !preferLocalNeuralVoice &&
+            useNeuralNimTts &&
             magpieTtsClient != null &&
             SecretsConfig.hasNvidiaNim &&
             isNetworkConnected()
         _phase.value = VoicePipelinePhase.SPEAKING_RESPONSE
         _statusDetail.value = when {
             canUseMagpie -> "Preparing voice (${currentPersonality.label})..."
-            allowRoboticLocalFallback -> "Preparing voice (On-device)..."
-            !isNetworkConnected() -> "Offline — neural voice paused"
-            else -> "Neural voice paused — reply on screen"
+            !isNetworkConnected() -> "Offline — checking neural voice cache..."
+            else -> "Preparing free neural voice..."
         }
         startBargeInWatch(token)
 
@@ -794,7 +817,7 @@ class JarvisVoiceEngine(
             try {
                 // Allow any short pre-search effect ("Let me check that...") to finish while chunks prefetch in parallel
                 if (waitBeforeSpeakJob != null) {
-                    withTimeoutOrNull(900L) { waitBeforeSpeakJob.join() }
+                    withTimeoutOrNull(700L) { waitBeforeSpeakJob.join() }
                 }
                 withTimeoutOrNull(180_000L) {
                     var chunkIdx = 0
@@ -815,36 +838,20 @@ class JarvisVoiceEngine(
                         val isFirst = (chunkIdx == 0)
                         chunkIdx += 1
 
-                        if (useNeuralNimTts && magpieTtsClient != null && SecretsConfig.hasNvidiaNim && isNetworkConnected()) {
+                        if (canUseMagpie) {
                             val synth = chunk.synthDeferred?.await()
                                 ?: synthesizeWithMagpieRetry(cleanSentence, token, isFirstChunk = isFirst)
                             if (!isActive || speechGeneration.get() != token) break
                             if (synth != null && synth.pcmBytes.isNotEmpty()) {
                                 sessionPlayer.writeChunk(synth)
-                            } else if (allowRoboticLocalFallback) {
-                                sessionPlayer.drainAndClose()
-                                _statusDetail.value = "Speaking (On-device voice)"
-                                withTimeoutOrNull(24_000L) {
-                                    speakWithLocalTtsSuspend(cleanSentence, token)
-                                }
                             } else {
-                                _statusDetail.value = "Neural voice (${currentPersonality.label}) unreachable — reply on screen"
-                                break
-                            }
-                        } else if (allowRoboticLocalFallback) {
-                            chunk.synthDeferred?.cancel()
-                            _statusDetail.value = "Speaking (On-device voice)"
-                            withTimeoutOrNull(24_000L) {
-                                speakWithLocalTtsSuspend(cleanSentence, token)
+                                // Seamless backup to Kokoro-82M / Instant Cloud Neural MP3 (ZERO robotic TTS!)
+                                sessionPlayer.drainAndClose()
+                                speakWithNeuralMp3ChunksSuspend(cleanSentence, token)
                             }
                         } else {
                             chunk.synthDeferred?.cancel()
-                            _statusDetail.value = if (!isNetworkConnected()) {
-                                "Offline — neural voice paused (reply on screen)"
-                            } else {
-                                "Neural voice (${currentPersonality.label}) paused — reply on screen"
-                            }
-                            break
+                            speakWithNeuralMp3ChunksSuspend(cleanSentence, token)
                         }
                     }
                 }
@@ -923,33 +930,24 @@ class JarvisVoiceEngine(
             magpieTtsClient != null &&
             SecretsConfig.hasNvidiaNim &&
             isNetworkConnected()
-        val canUseLocalVoice = preferLocalNeuralVoice || allowRoboticLocalFallback
 
         _phase.value = VoicePipelinePhase.SPEAKING_RESPONSE
         _statusDetail.value = when {
             canUseMagpie -> "Preparing voice (${currentPersonality.label})..."
-            preferLocalNeuralVoice -> "Speaking (${voiceTonePreset.label} neural voice)"
-            allowRoboticLocalFallback -> "Speaking (On-device voice)"
-            !isNetworkConnected() -> "Offline — neural voice paused"
-            else -> "Neural voice unavailable — reply on screen"
+            !isNetworkConnected() -> "Offline — checking neural voice cache..."
+            else -> "Preparing free neural voice..."
         }
         startBargeInWatch(token)
 
         if (!canUseMagpie) {
-            if (!canUseLocalVoice) {
-                onSpeechCompleted(followUpListen)
-                return
-            }
             activeNeuralJob = engineScope.launch {
                 try {
-                    val spokeLocal = withTimeoutOrNull(45_000L) {
-                        speakWithLocalTtsSuspend(clean, token)
-                    } == true
-                    if (!spokeLocal && speechGeneration.get() == token) {
+                    val spoke = speakWithNeuralMp3ChunksSuspend(clean, token)
+                    if (!spoke && speechGeneration.get() == token) {
                         _statusDetail.value = if (!isNetworkConnected()) {
-                            "Offline mode — response shown on screen"
+                            "Offline (uncached phrase) — reply shown on screen"
                         } else {
-                            "Voice engine unavailable — response shown on screen"
+                            "Neural voice unavailable — reply shown on screen"
                         }
                     }
                 } finally {
@@ -981,9 +979,7 @@ class JarvisVoiceEngine(
             try {
                 withTimeoutOrNull(totalSpeakBudgetMs) {
                     for (idx in chunks.indices) {
-                        if (!isActive || speechGeneration.get() != token) {
-                            break
-                        }
+                        if (!isActive || speechGeneration.get() != token) break
                         val audio = prefetchQueue.removeFirstOrNull()?.await()
                         if (!isActive || speechGeneration.get() != token) break
 
@@ -998,18 +994,12 @@ class JarvisVoiceEngine(
                         if (audio != null && audio.pcmBytes.isNotEmpty()) {
                             sessionPlayer.writeChunk(audio)
                         } else {
+                            // Seamless fallback to Kokoro-82M Studio / Instant Cloud Neural MP3 (ZERO robotic TTS!)
                             sessionPlayer.drainAndClose()
-                            if (allowRoboticLocalFallback) {
-                                _statusDetail.value = "Speaking (On-device voice)"
-                                val remaining = chunks.drop(idx).joinToString(" ")
-                                val spokeLocal = withTimeoutOrNull(30_000L) {
-                                    speakWithLocalTtsSuspend(remaining, token)
-                                } == true
-                                if (!spokeLocal) {
-                                    _statusDetail.value = "Voice unreachable — response shown on screen"
-                                }
-                            } else {
-                                _statusDetail.value = "Neural voice (${currentPersonality.label}) unreachable — reply on screen"
+                            val remaining = chunks.drop(idx).joinToString(" ")
+                            val spokeBackup = speakWithNeuralMp3ChunksSuspend(remaining, token)
+                            if (!spokeBackup && speechGeneration.get() == token) {
+                                _statusDetail.value = "Neural voices unreachable — reply shown on screen"
                             }
                             break
                         }
@@ -1079,93 +1069,73 @@ class JarvisVoiceEngine(
         }
     }
 
-    private suspend fun speakWithLocalTtsSuspend(
+    /**
+     * Plays human neural audio via Kokoro-82M Studio (if selected & endpoint reachable) or
+     * Instant Cloud Neural MP3 using automated sentence chunking + 3-ahead parallel prefetch
+     * + local LRU disk cache for offline replay. NEVER uses robotic Android TextToSpeech.
+     */
+    private suspend fun speakWithNeuralMp3ChunksSuspend(
         cleanText: String,
         token: Int,
-        overrideVoiceId: String? = null
+        overrideVoiceId: String? = null,
+        overrideLangTag: String? = null
     ): Boolean {
-        if (cleanText.isBlank() || speechGeneration.get() != token) return false
-        ensureLocalTts()
-        var waited = 0L
-        while (!localTtsReady && waited < 900L && speechGeneration.get() == token) {
-            delay(50L)
-            waited += 50L
-        }
-        val tts = localTts
-        if (!localTtsReady || tts == null || speechGeneration.get() != token) return false
+        val chunks = NeuralVoiceCatalog.chunkTextForNeuralMp3(cleanText, maxChars = 175, firstChunkMaxChars = 90)
+        if (chunks.isEmpty() || speechGeneration.get() != token) return false
 
-        requestAudioFocus()
-        val basePitch = when (currentPersonality) {
-            VoicePersonality.JARVIS_CLASSIC -> 0.94f
-            VoicePersonality.LEO_CALM -> 0.90f
-            VoicePersonality.LEO_HAPPY -> 0.96f
-            VoicePersonality.ANALYST_CRISP -> 0.98f
-            VoicePersonality.JASON_CALM -> 0.95f
-            VoicePersonality.JASON_HAPPY -> 1.00f
-            VoicePersonality.CALM_MENTOR -> 1.00f
-            VoicePersonality.ARIA_CALM -> 1.01f
-            VoicePersonality.SOFIA_WARM -> 1.02f
-            VoicePersonality.MIA_BRIGHT -> 1.05f
-        }
-        val targetVoiceId = overrideVoiceId?.takeIf { it.isNotBlank() } ?: selectedLocalVoiceId
-        runCatching {
-            val resolved = VoiceEngineCatalog.resolveBestVoiceObject(tts, targetVoiceId, currentPersonality)
-            if (resolved != null) {
-                tts.voice = resolved
-            }
-            val effectivePitch = (basePitch * voiceTonePreset.pitchMultiplier).coerceIn(0.75f, 1.35f)
-            val effectiveRate = (currentSpeed * voiceTonePreset.rateMultiplier * 1.02f).coerceIn(0.75f, 1.65f)
-            tts.setSpeechRate(effectiveRate)
-            tts.setPitch(effectivePitch)
+        val voiceId = overrideVoiceId?.takeIf { it.isNotBlank() }
+            ?: selectedLocalVoiceId.takeIf { it.isNotBlank() }
+            ?: "mp3:en-US"
+        val profile = NeuralVoiceCatalog.findProfile(voiceId)
+        val langTag = overrideLangTag?.takeIf { it.isNotBlank() }
+            ?: profile?.languageTag
+            ?: "en-US"
+        val engineLabel = profile?.displayName ?: "Cloud Neural MP3"
+        val online = isNetworkConnected()
+
+        val prefetch = ArrayDeque<Deferred<java.io.File?>>()
+        val preload = minOf(chunks.size, 3)
+        for (i in 0 until preload) {
+            val part = chunks[i]
+            prefetch.addLast(
+                engineScope.async(Dispatchers.IO) {
+                    neuralMp3.fetchChunkMp3File(part, voiceId, langTag, isOnline = online, speed = currentSpeed)
+                }
+            )
         }
 
-        val utteranceId = "zyrax_tts_${token}_${System.nanoTime()}"
-        _rmsLevel.value = 0.44f
-        return suspendCancellableCoroutine { cont ->
-            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(id: String?) {
-                    if (id == utteranceId && speechGeneration.get() == token) {
-                        _rmsLevel.value = 0.56f
-                    }
+        var playedAny = false
+        try {
+            requestAudioFocus()
+            val effectiveSpeed = (currentSpeed * voiceTonePreset.rateMultiplier).coerceIn(0.82f, 1.35f)
+            for (idx in chunks.indices) {
+                if (speechGeneration.get() != token) break
+                val mp3File = prefetch.removeFirstOrNull()?.await()
+                val nextIdx = idx + preload
+                if (nextIdx < chunks.size && speechGeneration.get() == token) {
+                    val nextPart = chunks[nextIdx]
+                    prefetch.addLast(
+                        engineScope.async(Dispatchers.IO) {
+                            neuralMp3.fetchChunkMp3File(nextPart, voiceId, langTag, isOnline = online, speed = currentSpeed)
+                        }
+                    )
                 }
-
-                override fun onDone(id: String?) {
-                    if (id == utteranceId && cont.isActive) {
-                        _rmsLevel.value = 0f
-                        cont.resume(true)
-                    }
-                }
-
-                @Deprecated("Deprecated in Java")
-                override fun onError(id: String?) {
-                    if (id == utteranceId && cont.isActive) {
-                        _rmsLevel.value = 0f
-                        cont.resume(false)
-                    }
-                }
-
-                override fun onError(id: String?, errorCode: Int) {
-                    if (id == utteranceId && cont.isActive) {
-                        _rmsLevel.value = 0f
-                        cont.resume(false)
-                    }
-                }
-            })
-            cont.invokeOnCancellation {
-                runCatching { tts.stop() }
-                _rmsLevel.value = 0f
+                if (mp3File == null || speechGeneration.get() != token) break
+                _statusDetail.value = "Speaking ($engineLabel)"
+                val ok = neuralMp3.playMp3FileSuspend(
+                    file = mp3File,
+                    playbackRate = effectiveSpeed,
+                    onStart = { _rmsLevel.value = 0.56f },
+                    isStillValid = { speechGeneration.get() == token }
+                )
+                if (ok) playedAny = true else break
             }
-            val params = Bundle().apply {
-                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
-            }
-            val queued = runCatching {
-                tts.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-            }.getOrDefault(TextToSpeech.ERROR)
-            if (queued != TextToSpeech.SUCCESS && cont.isActive) {
-                _rmsLevel.value = 0f
-                cont.resume(false)
-            }
+        } finally {
+            _rmsLevel.value = 0f
+            prefetch.forEach { it.cancel() }
+            prefetch.clear()
         }
+        return playedAny
     }
 
     private suspend fun synthesizeWithMagpieRetry(
@@ -1457,6 +1427,7 @@ class JarvisVoiceEngine(
             runCatching { track.stop() }
             runCatching { track.release() }
         }
+        neuralMp3.stopPlayback()
         runCatching { localTts?.stop() }
     }
 
@@ -1572,18 +1543,26 @@ class JarvisVoiceEngine(
                         if (wasFollowUpSilence) {
                             continuousSession = false
                         }
-                        if (error == SpeechRecognizer.ERROR_CLIENT ||
+                        val needsHalCooldown = error == SpeechRecognizer.ERROR_CLIENT ||
                             error == SpeechRecognizer.ERROR_AUDIO ||
                             error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                        ) {
+                        if (needsHalCooldown) {
                             runCatching { speechRecognizer?.cancel() }
                             runCatching { speechRecognizer?.destroy() }
                             speechRecognizer = null
                         }
-                        // Return to continuous silent AudioRecord standby instead of looping SpeechRecognizer during silence
+                        // Return to continuous silent AudioRecord standby with a brief HAL cooldown after audio/busy errors
                         _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
-                        _statusDetail.value = "Always listening for \"Hey ZYRAX\""
-                        startContinuousStandbyMonitor()
+                        _statusDetail.value = standbyStatusLabel()
+                        if (needsHalCooldown) {
+                            mainHandler.postDelayed({
+                                if (alwaysOnEnabled && !_isMuted.value && _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY) {
+                                    startContinuousStandbyMonitor()
+                                }
+                            }, 320L)
+                        } else {
+                            startContinuousStandbyMonitor()
+                        }
                     } else if (!alwaysOnEnabled) {
                         followUpDirectTryActive = false
                         continuousSession = false
@@ -1605,13 +1584,17 @@ class JarvisVoiceEngine(
                     val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                     val inStandby = _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY
                     val text = if (inStandby && candidates.isNotEmpty()) {
-                        val wakePicked = ContextualWakeDetector.evaluateCandidates(candidates, inActiveConversation = false).first
-                        SpeechHypothesisRanker.pickBestCandidate(
-                            candidates = listOf(wakePicked) + candidates,
-                            confidenceScores = confidences,
-                            installedAppNames = installedAppVocabulary,
-                            inStandby = true
-                        )
+                        val (wakePicked, wakeEval) = ContextualWakeDetector.evaluateCandidates(candidates, inActiveConversation = false)
+                        if (wakeEval.intent == WakeIntent.DIRECT_WAKE && wakePicked.isNotBlank()) {
+                            SpeechHypothesisRanker.repairTranscript(wakePicked)
+                        } else {
+                            SpeechHypothesisRanker.pickBestCandidate(
+                                candidates = candidates,
+                                confidenceScores = confidences,
+                                installedAppNames = installedAppVocabulary,
+                                inStandby = true
+                            )
+                        }
                     } else {
                         SpeechHypothesisRanker.pickBestCandidate(
                             candidates = candidates,
@@ -1752,6 +1735,8 @@ class JarvisVoiceEngine(
                             isPipeSessionActive = false
                             pipeAudioSupported = false
                         }
+                        // Brief backoff prevents tight spin-loop when a call or OS policy briefly holds the mic
+                        kotlinx.coroutines.delay(350L)
                         break
                     }
 
@@ -1878,7 +1863,12 @@ class JarvisVoiceEngine(
                         }
                     }
 
-                    if (vad.isSpeechOverThreshold(rawRms, peak)) {
+                    val triggered = if (_phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY) {
+                        vad.isStandbyWakeOverThreshold(rawRms, peak)
+                    } else {
+                        vad.isSpeechOverThreshold(rawRms, peak)
+                    }
+                    if (triggered) {
                         hotFrames++
                         if (hotFrames >= 2) {
                             hotFrames = 0
@@ -1966,16 +1956,16 @@ class JarvisVoiceEngine(
             if (useOfflineOnly) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L)
-            // Keep standby responsive while giving active multi-step commands room for natural pauses
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+            // Snappy end-of-speech silence windows reduce answer delay dramatically
             val inStandby = _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                if (inStandby) 1300L else 1800L
+                if (inStandby) 700L else 950L
             )
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                if (inStandby) 1900L else 2800L
+                if (inStandby) 1050L else 1450L
             )
             if (readFd != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
@@ -2383,12 +2373,12 @@ class JarvisVoiceEngine(
                     }
                 }
                 val stalledRecognizer = isRecognizerListening &&
-                    (now - lastRecognizerActivityMs > 25_000L)
+                    (now - lastRecognizerActivityMs > 8_500L)
                 val stuckActivePhase = _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE &&
                     !isRecognizerListening &&
                     !isPipeSessionActive &&
                     voskDirectJob?.isActive != true &&
-                    (now - lastActiveCommandEnteredAtMs > 18_000L)
+                    (now - lastActiveCommandEnteredAtMs > 15_000L)
 
                 when {
                     stalledRecognizer -> mainHandler.post {
@@ -2399,15 +2389,16 @@ class JarvisVoiceEngine(
                         runCatching { speechRecognizer?.destroy() }
                         speechRecognizer = null
                         _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
-                        startContinuousStandbyMonitor()
+                        _statusDetail.value = standbyStatusLabel()
+                        mainHandler.postDelayed({
+                            if (alwaysOnEnabled && !_isMuted.value && _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY) {
+                                startContinuousStandbyMonitor()
+                            }
+                        }, 280L)
                     }
                     stuckActivePhase -> {
                         _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
-                        _statusDetail.value = if (shouldUseVoskOfflineStt()) {
-                            "Offline Voice (Vosk) • Listening for \"Hey ZYRAX\""
-                        } else {
-                            "Always listening for \"Hey ZYRAX\""
-                        }
+                        _statusDetail.value = standbyStatusLabel()
                         startContinuousStandbyMonitor()
                     }
                     _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY &&

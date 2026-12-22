@@ -457,6 +457,15 @@ class VoiceActivityDetector {
         return rms >= threshold && peak >= 420
     }
 
+    /**
+     * More forgiving trigger threshold used while idling in closed-app/screen-off standby
+     * so quieter, pocket, or across-the-room "Hey ZYRAX" phrases still open recognition.
+     */
+    fun isStandbyWakeOverThreshold(rms: Float, peak: Int = 1000): Boolean {
+        val threshold = (adaptiveNoiseFloor * 1.9f).coerceIn(0.0075f, 0.048f)
+        return rms >= threshold && peak >= 260
+    }
+
     fun startBargeInMonitor(
         scope: CoroutineScope,
         hasMicPermission: Boolean,

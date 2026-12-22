@@ -375,7 +375,20 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                 onRunAutomationNow = viewModel::runAutomationNow,
                                 onDeleteAutomation = viewModel::deleteAutomation,
                                 onOpenScreenHelperDialog = { showScreenHelperDisclosure = true },
-                                onToggleTorch = { viewModel.toggleFlashlight("toggle") }
+                                onToggleTorch = { viewModel.toggleFlashlight("toggle") },
+                                onSetupClosedAppWake = {
+                                    val opened = runCatching {
+                                        context.startActivity(
+                                            com.example.voice.ZyraxVoiceInteractionService.buildRequestDefaultAssistantIntent(context)
+                                        )
+                                        true
+                                    }.getOrDefault(false)
+                                    if (!opened) {
+                                        runCatching {
+                                            context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                                        }
+                                    }
+                                }
                             )
                         } else {
                             Column(

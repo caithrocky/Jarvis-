@@ -190,11 +190,11 @@ fun HyperLabScreen(
                         ttsReady = ttsReady,
                         onTranslate = onInterpretPhrase,
                         onSpeakTarget = { text, locale ->
-                            if (ttsReady && text.isNotBlank()) {
-                                tts.language = locale
-                                tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "zyrax_interp_${System.currentTimeMillis()}")
+                            val app = context.applicationContext as? com.example.JarvisApplication
+                            if (text.isNotBlank() && app != null) {
+                                app.voiceEngine.speakInterpreterNeuralPhrase(text, locale.toLanguageTag())
                             } else {
-                                onShowMessage("Voice synthesizer warming up...")
+                                onShowMessage("Nothing to speak yet.")
                             }
                         }
                     )

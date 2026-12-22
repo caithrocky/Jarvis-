@@ -811,20 +811,13 @@ fun SettingsScreen(
                     testTag = "toggle_keep_screen_awake"
                 )
                 SettingToggleRow(
-                    title = "Spoken Neural Responses",
-                    subtitle = "Speaks strictly with your chosen NVIDIA Magpie Neural Voice (never switches to unlisted voices)",
+                    title = "Spoken Human Neural Responses",
+                    subtitle = "Uses only NVIDIA Magpie, Kokoro-82M Studio (54 free voices), and Instant Cloud Neural MP3 with sentence chunking",
                     checked = settings.voiceOutputEnabled,
                     onCheckedChange = onToggleVoiceOutput
                 )
-                SettingToggleRow(
-                    title = "Offline Device Voice Fallback",
-                    subtitle = "OFF by default so ZYRAX never switches to the phone's robotic voice if Magpie is slow or offline",
-                    checked = settings.allowRoboticLocalTtsFallback,
-                    onCheckedChange = onToggleRoboticFallback,
-                    testTag = "toggle_robotic_tts_fallback"
-                )
                 Spacer(Modifier.height(8.dp))
-                Text("NVIDIA Magpie Voice (${VoicePersonality.entries.size} Voices)", style = MaterialTheme.typography.labelLarge)
+                Text("NVIDIA Magpie TTS Voices (${VoicePersonality.entries.size} Human Voices)", style = MaterialTheme.typography.labelLarge)
                 Spacer(Modifier.height(4.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     VoicePersonality.entries.forEach { vp ->
@@ -850,8 +843,8 @@ fun SettingsScreen(
                     testTag = "toggle_auto_track_history"
                 )
                 SettingToggleRow(
-                    title = "Use On-Device Human-Like Neural Voice",
-                    subtitle = "Switch directly to any installed HD/Neural TTS voice below (works offline with zero API latency)",
+                    title = "Use Free Kokoro-82M / Cloud Neural MP3 Primary",
+                    subtitle = "Speaks with your chosen free human voice below (automated sentence chunking + offline MP3 cache; zero robotic TTS)",
                     checked = settings.preferLocalNeuralVoice,
                     onCheckedChange = onTogglePreferLocalNeuralVoice,
                     testTag = "toggle_prefer_local_neural_voice"
@@ -879,7 +872,7 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "Installed Human-Like Voices (${uiState.availableLocalVoices.size})",
+                        "Kokoro-82M Studio (54) & Cloud Neural MP3 (${uiState.availableLocalVoices.size} Free Voices)",
                         style = MaterialTheme.typography.labelLarge,
                         color = ArcCyan
                     )
@@ -887,12 +880,12 @@ fun SettingsScreen(
                         onClick = onRefreshInstalledVoices,
                         modifier = Modifier.testTag("refresh_local_voices_btn")
                     ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh installed voices")
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh free neural voices")
                     }
                 }
                 if (uiState.availableLocalVoices.isEmpty()) {
                     Text(
-                        "Tap Refresh to scan all English neural & HD voices installed on your device.",
+                        "Tap Refresh to load all 54 Kokoro-82M Studio & 38 Instant Cloud Neural MP3 free voices.",
                         style = MaterialTheme.typography.bodySmall,
                         color = jc.mutedSlate
                     )

@@ -108,6 +108,8 @@ data class JarvisUiState(
     val accessibilityLastFailure: String? = null,
     val hasNotificationAccess: Boolean = false,
     val isDefaultDigitalAssistant: Boolean = false,
+    val isBackgroundWakeReady: Boolean = false,
+    val isVoiceServiceRunning: Boolean = false,
     val unreadNotificationCount: Int = 0,
     val activeUiMode: AssistantUiMode = AssistantUiMode.FULL_APP,
     val taskProgress: TaskExecutionProgress = TaskExecutionProgress(),
@@ -266,6 +268,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val patternLen = credentialStore.getDeviceUnlockPattern().size
         val pinLen = credentialStore.getDeviceUnlockPin().length
         val isAssistantDefault = com.example.voice.ZyraxVoiceInteractionService.isAssistantDefault(app)
+        val bgWakeReady = JarvisVoiceService.hasBackgroundMicFgsExemption(app)
+        val voiceServiceLive = JarvisVoiceService.isServiceRunning
         val onlineNow = OfflineAssistantEngine.isNetworkConnected(app)
         val savedMacros = credentialStore.getVoiceMacros()
         _uiState.update {
@@ -277,6 +281,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 accessibilityLastFailure = accSnapshot.lastFailure,
                 hasNotificationAccess = notifOk,
                 isDefaultDigitalAssistant = isAssistantDefault,
+                isBackgroundWakeReady = bgWakeReady,
+                isVoiceServiceRunning = voiceServiceLive,
                 signupProfile = profile,
                 savedCredentials = credentials,
                 hasRuntimeNvidiaKeyOverride = hasRuntimeKey,
@@ -723,12 +729,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             prefsRepo.setWakeWordEnabled(enabled)
             if (enabled) {
-                JarvisVoiceService.start(app)
+                JarvisVoiceService.suppressOrbAutoStart = false
+                JarvisVoiceService.start(app, allowFromResumedActivity = true)
+                voiceEngine.startAlwaysOnWakeWordLoop()
                 localRepo.logAiActivity("VOICE_SERVICE", "Always-on Hey ZYRAX listener enabled")
             } else {
                 JarvisVoiceService.stop(app)
                 voiceEngine.stopAllListening()
                 localRepo.logAiActivity("VOICE_SERVICE", "Always-on Hey ZYRAX listener stopped")
+            }
+            _uiState.update {
+                it.copy(
+                    isVoiceServiceRunning = JarvisVoiceService.isServiceRunning,
+                    isBackgroundWakeReady = JarvisVoiceService.hasBackgroundMicFgsExemption(app)
+                )
             }
             JarvisQuickListenTileService.syncTileState(app)
         }
@@ -738,9 +752,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (!hasMicPermission) return
         if (!settings.value.wakeWordEnabled) return
         if (voiceEngine.isMuted.value) return
-        if (voiceEngine.phase.value == VoicePipelinePhase.STOPPED) {
-            JarvisVoiceService.start(app)
+        val needsService = !JarvisVoiceService.isServiceRunning
+        val needsLoop = voiceEngine.phase.value == VoicePipelinePhase.STOPPED
+        if (needsService) {
+            JarvisVoiceService.suppressOrbAutoStart = false
+            JarvisVoiceService.start(app, allowFromResumedActivity = true)
+        }
+        if (needsLoop) {
             voiceEngine.startAlwaysOnWakeWordLoop()
+        }
+        _uiState.update {
+            it.copy(
+                isVoiceServiceRunning = JarvisVoiceService.isServiceRunning,
+                isBackgroundWakeReady = JarvisVoiceService.hasBackgroundMicFgsExemption(app)
+            )
         }
         JarvisQuickListenTileService.syncTileState(app)
     }

@@ -29,6 +29,7 @@ class JarvisVoiceService : Service() {
             AccessibilityDiagnostics.coroutineExceptionHandler("JarvisVoiceService", affectsAccessibilityHealth = false)
     )
     private var sleepAudioWakeLock: PowerManager.WakeLock? = null
+    private var muteObserverJob: kotlinx.coroutines.Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -59,10 +60,13 @@ class JarvisVoiceService : Service() {
             return START_NOT_STICKY
         }
 
-        val notification = JarvisNotificationHelper.buildVoiceForegroundNotification(
-            this,
-            "Say \"Hey ZYRAX\" anytime — active even on sleep"
-        )
+        val hasExemption = hasBackgroundMicFgsExemption(this)
+        val statusText = if (hasExemption) {
+            "Closed-app wake active — say \"Hey ZYRAX\" anytime"
+        } else {
+            "Say \"Hey ZYRAX\" • Set Default Assistant for closed-app wake"
+        }
+        val notification = JarvisNotificationHelper.buildVoiceForegroundNotification(this, statusText)
         val foregroundStarted = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
@@ -100,10 +104,12 @@ class JarvisVoiceService : Service() {
         syncSleepWakeLock(app)
         JarvisQuickListenTileService.syncTileState(this)
 
-        // Keep CPU audio loop alive while sleep-listening unless explicitly muted
-        serviceScope.launch {
-            app.voiceEngine.isMuted.collectLatest { muted ->
-                if (muted) releaseSleepWakeLock() else acquireSleepWakeLock()
+        // Keep a single mute observer active so repeated starts never stack duplicate collectors
+        if (muteObserverJob?.isActive != true) {
+            muteObserverJob = serviceScope.launch {
+                app.voiceEngine.isMuted.collectLatest { muted ->
+                    if (muted) releaseSleepWakeLock() else acquireSleepWakeLock()
+                }
             }
         }
 
@@ -169,7 +175,7 @@ class JarvisVoiceService : Service() {
             return
         }
 
-        val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val restartIntent = Intent(applicationContext, BootRecoveryReceiver::class.java).apply {
             action = BootRecoveryReceiver.ACTION_RESTART_LISTENER
         }
@@ -179,15 +185,32 @@ class JarvisVoiceService : Service() {
             restartIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        alarmManager?.set(
-            AlarmManager.ELAPSED_REALTIME_WAKEUP,
-            SystemClock.elapsedRealtime() + 550L,
-            pi
-        )
+        val triggerAt = SystemClock.elapsedRealtime() + 600L
+        runCatching {
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                    if (alarmManager.canScheduleExactAlarms()) {
+                        alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                    } else {
+                        alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                    }
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M -> {
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                }
+                else -> {
+                    alarmManager.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                }
+            }
+        }.onFailure {
+            runCatching { alarmManager.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi) }
+        }
     }
 
     override fun onDestroy() {
         isServiceRunning = false
+        muteObserverJob?.cancel()
+        muteObserverJob = null
         releaseSleepWakeLock()
         serviceScope.cancel()
         JarvisQuickListenTileService.syncTileState(this)

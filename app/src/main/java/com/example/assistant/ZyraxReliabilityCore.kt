@@ -113,6 +113,11 @@ object ZyraxReliabilityCore {
 
         // Homophone & garbled app/alarm repair
         for ((regex, rep) in phraseReplacements) {
+            if (rep.second == "app:whatsapp" &&
+                Regex("(?i)^(?:hey|yo|hi|ok|okay)?[\\s,]*(?:zyrax[\\s,]*)?what'?s\\s+up\\b").containsMatchIn(text)
+            ) {
+                continue
+            }
             if (regex.containsMatchIn(text)) {
                 text = regex.replace(text, rep.first)
                 corrections += rep.second

@@ -31,6 +31,7 @@ import com.example.voice.JarvisVoiceEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -171,6 +172,17 @@ class JarvisApplication : Application() {
                 .onFailure { AccessibilityDiagnostics.recordNonFatalError("scheduleDailyStudy", it, this@JarvisApplication, affectsAccessibilityHealth = false) }
             runCatching { deviceLearningEngine.studyIfDailyDue() }
                 .onFailure { AccessibilityDiagnostics.recordNonFatalError("studyIfDailyDue", it, this@JarvisApplication, affectsAccessibilityHealth = false) }
+            runCatching {
+                val settings = preferencesRepository.settingsFlow.first()
+                if (settings.wakeWordEnabled &&
+                    voiceEngine.hasMicPermission() &&
+                    !voiceEngine.isMuted.value &&
+                    !com.example.voice.JarvisVoiceService.isServiceRunning &&
+                    com.example.voice.JarvisVoiceService.hasBackgroundMicFgsExemption(this@JarvisApplication)
+                ) {
+                    com.example.voice.JarvisVoiceService.start(this@JarvisApplication)
+                }
+            }.onFailure { AccessibilityDiagnostics.recordNonFatalError("coldStartVoiceService", it, this@JarvisApplication, affectsAccessibilityHealth = false) }
         }
 
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {

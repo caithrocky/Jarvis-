@@ -1116,9 +1116,9 @@ class JarvisCommandCoordinator(
                     maxTokens = chatMaxTokens,
                     compactPrompt = false,
                     fastConversational = !looksLikeTask,
-                    primaryFirstTokenWaitMs = 16_000L,
-                    primaryTotalWaitMs = if (looksLikeTask) 30_000L else 26_000L,
-                    fallbackTotalWaitMs = 16_000L,
+                    primaryFirstTokenWaitMs = 4_500L,
+                    primaryTotalWaitMs = if (looksLikeTask) 14_000L else 12_000L,
+                    fallbackTotalWaitMs = 7_500L,
                     onFallbackTriggered = { fallbackModelName ->
                         streamSpeechToken = -1
                         streamedSentenceCursor = 0
@@ -2948,9 +2948,9 @@ class JarvisCommandCoordinator(
                     maxTokens = 260,
                     compactPrompt = true,
                     fastConversational = false,
-                    primaryFirstTokenWaitMs = 12_000L,
-                    primaryTotalWaitMs = 20_000L,
-                    fallbackTotalWaitMs = 12_000L,
+                    primaryFirstTokenWaitMs = 3_800L,
+                    primaryTotalWaitMs = 10_000L,
+                    fallbackTotalWaitMs = 7_000L,
                     onPartialToken = {}
                 )
                 if (nimRes !is JarvisAiResult.Success && canUseLfmOffline) {
@@ -3824,11 +3824,11 @@ class JarvisCommandCoordinator(
             onFallbackTriggered(fallbackLabel)
             val fallbackAttempt = withTimeoutOrNull(fallbackTotalWaitMs) {
                 nimClient.chatWithStreaming(
-                    userPrompt = userPrompt,
+                    userPrompt = safePrompt,
                     modelId = fallbackModelId,
                     history = history,
                     memories = memories,
-                    snapshot = snapshot,
+                    snapshot = safeSnapshot,
                     maxTokens = maxTokens,
                     compactPrompt = compactPrompt,
                     fastConversational = fastConversational,

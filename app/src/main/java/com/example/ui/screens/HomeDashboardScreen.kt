@@ -102,7 +102,8 @@ fun HomeDashboardScreen(
     onRunAutomationNow: (ScheduledAutomationEntity) -> Unit,
     onDeleteAutomation: (Long) -> Unit,
     onOpenScreenHelperDialog: () -> Unit = {},
-    onToggleTorch: () -> Unit = {}
+    onToggleTorch: () -> Unit = {},
+    onSetupClosedAppWake: () -> Unit = {}
 ) {
     val triggerVoice = {
         if (!hasMicPermission) onRequestMicPermission() else onOrbTap()
@@ -371,6 +372,43 @@ fun HomeDashboardScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+
+                    if (settings.wakeWordEnabled && hasMicPermission && !uiState.isMicMuted && !uiState.isBackgroundWakeReady) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(24.dp))
+                                .clickable(onClick = onSetupClosedAppWake)
+                                .testTag("home_closed_app_wake_setup_btn")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(Color(0x453B2A06))
+                                    .border(1.dp, WarningAmber.copy(alpha = 0.65f), RoundedCornerShape(18.dp))
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Warning,
+                                    contentDescription = "Closed-app wake setup needed",
+                                    tint = WarningAmber,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Tap to enable closed-app wake (Default Assistant)",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color(0xFFFFE1A6),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
 
                     // Live execution / reply card when actively conversing or running an action
