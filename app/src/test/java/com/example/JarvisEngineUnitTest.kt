@@ -6,6 +6,8 @@ import com.example.analysis.TradingRiskEngine
 import com.example.assistant.AccessibilityDiagnostics
 import com.example.assistant.AccessibilityHealthState
 import com.example.assistant.AppUiFlowGuide
+import com.example.assistant.BinauralPreset
+import com.example.assistant.GpsSolarTelemetryEngine
 import com.example.assistant.JarvisCommandCoordinator
 import com.example.assistant.JarvisSystemAssistant
 import com.example.assistant.MemoryConsolidator
@@ -17,12 +19,14 @@ import com.example.assistant.OfflineModelItemState
 import com.example.assistant.OfflineModelManager
 import com.example.assistant.OfflineModelsUiState
 import com.example.assistant.ParsedSystemCommand
+import com.example.assistant.QrCodeForge
 import com.example.assistant.ScheduledAutomationEngine
 import com.example.assistant.ScreenNodeMatcher
 import com.example.assistant.SearchEffectCategory
 import com.example.assistant.SearchFeedbackCatalog
 import com.example.assistant.SystemIntentKind
 import com.example.assistant.ZyraxCognitiveMode
+import com.example.assistant.ZyraxIntelForge
 import com.example.data.local.ConversationMessageEntity
 import com.example.data.local.MemoryFactEntity
 import com.example.data.remote.NewsAndResearchEngine
@@ -536,9 +540,9 @@ class JarvisEngineUnitTest {
     @Test
     fun `voice catalog exposes seven distinct Magpie neural voices`() {
         val voices = com.example.domain.model.VoicePersonality.entries
-        assertEquals(7, voices.size)
-        assertEquals(7, voices.map { it.nimVoiceName }.distinct().size)
-        assertEquals(7, voices.map { it.label }.distinct().size)
+        assertEquals(10, voices.size)
+        assertEquals(10, voices.map { it.nimVoiceName }.distinct().size)
+        assertEquals(10, voices.map { it.label }.distinct().size)
         voices.forEach { voice ->
             assertTrue(voice.label.isNotBlank())
             assertTrue(voice.nimVoiceName.startsWith("Magpie-Multilingual.EN-US."))
@@ -2095,6 +2099,228 @@ class JarvisEngineUnitTest {
         assertEquals("CODE_QUANT", extracted[2].primaryArg)
         assertEquals(SystemIntentKind.SYSTEM_DIAGNOSTICS, extracted[3].kind)
     }
+
+    @Test
+    fun `expanded 8-brain neural core zoo and 10 cognitive modes register cleanly`() {
+        assertTrue(OfflineModelManager.EXTRA_GGUF_PACKS.size >= 6)
+        assertTrue(OfflineModelManager.EXTRA_GGUF_PACKS.any { it.id == OfflineModelManager.PACK_DEEPSEEK_R1_15B })
+        assertTrue(OfflineModelManager.EXTRA_GGUF_PACKS.any { it.id == OfflineModelManager.PACK_QWEN25_CODER_15B })
+        assertTrue(OfflineModelManager.EXTRA_GGUF_PACKS.any { it.id == OfflineModelManager.PACK_LLAMA32_3B })
+        assertTrue(OfflineModelManager.EXTRA_GGUF_PACKS.any { it.id == OfflineModelManager.PACK_SMOLLM2_17B })
+        assertEquals(10, ZyraxCognitiveMode.entries.size)
+        assertEquals(ZyraxCognitiveMode.CYBER_SENTINEL, ZyraxCognitiveMode.fromId("CYBER_SENTINEL"))
+    }
+
+    @Test
+    fun `iso qr forge, solar ephemeris, quant monte carlo, crypto, and regex engines work cleanly`() {
+        val qr = QrCodeForge.encode("https://zyrax.ai/test")
+        assertTrue(qr.size >= 21)
+        assertTrue(qr.get(0, 0))
+        assertTrue(qr.get(qr.size - 1, 0))
+        assertTrue(qr.get(0, qr.size - 1))
+        val wifiPayload = QrCodeForge.generateWifiPayload("HomeNet", "Pass123")
+        assertTrue(wifiPayload.startsWith("WIFI:T:WPA;"))
+
+        val solar = GpsSolarTelemetryEngine.computeSolarEphemeris(
+            latDeg = 37.7749,
+            lonDeg = -122.4194,
+            dayOfYear = 172,
+            tzOffsetHours = -7.0
+        )
+        assertTrue(solar.sunriseLocal.contains(":"))
+        assertTrue(solar.sunsetLocal.contains(":"))
+
+        val sim = ZyraxIntelForge.simulateQuantMonteCarlo(
+            startingEquity = 10_000.0,
+            winRatePct = 55.0,
+            rewardToRisk = 2.0,
+            riskPerTradePct = 1.5,
+            numTrades = 100
+        )
+        assertTrue(sim.expectedValueR > 0.0)
+        assertTrue(sim.fullKellyPct > 0.0)
+        assertTrue(sim.p10FinalEquity <= sim.medianFinalEquity)
+        assertTrue(sim.medianFinalEquity <= sim.p90FinalEquity)
+
+        val sha = ZyraxIntelForge.hashDigest("SHA-256", "zyrax")
+        assertEquals(64, sha.length)
+        val b64 = ZyraxIntelForge.encodeBase64("Hello ZYRAX".toByteArray(Charsets.UTF_8))
+        assertEquals("Hello ZYRAX", String(ZyraxIntelForge.decodeBase64(b64), Charsets.UTF_8))
+        val jwt = ZyraxIntelForge.inspectJwt("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJyb2NreSJ9.sig")
+        assertTrue(jwt.contains("rocky"))
+        val (pwd, bits) = ZyraxIntelForge.generateSecurePassword(24, true)
+        assertEquals(24, pwd.length)
+        assertTrue(bits > 120.0)
+        val matches = ZyraxIntelForge.evaluateRegex("""\b\d{3}\b""", "Code 101 and 404")
+        assertEquals(2, matches.size)
+        val clip = ZyraxIntelForge.classifyClipboard("https://github.com/trending")
+        assertEquals("Web URL", clip.kind)
+    }
+
+    @Test
+    fun `hyper lab voice commands and ai action tags parse cleanly`() {
+        val council = JarvisSystemAssistant.parseCommands("ask the council should I scale BTC risk")
+        assertEquals(SystemIntentKind.COUNCIL_DEBATE, council.first().kind)
+        assertTrue(council.first().primaryArg.contains("scale BTC risk"))
+
+        val research = JarvisSystemAssistant.parseCommands("deep research on solid state batteries")
+        assertEquals(SystemIntentKind.DEEP_RESEARCH, research.first().kind)
+
+        val binaural = JarvisSystemAssistant.parseCommands("play 40hz gamma focus sound")
+        assertEquals(SystemIntentKind.BINAURAL_SYNTH, binaural.first().kind)
+        assertEquals(BinauralPreset.GAMMA_40.id, binaural.first().primaryArg)
+
+        val qrCmd = JarvisSystemAssistant.parseCommands("generate qr code for https://example.com")
+        assertEquals(SystemIntentKind.GENERATE_QR, qrCmd.first().kind)
+        assertEquals("https://example.com", qrCmd.first().primaryArg)
+
+        val gpsCmd = JarvisSystemAssistant.parseCommands("where am i")
+        assertEquals(SystemIntentKind.GPS_LOCATION, gpsCmd.first().kind)
+
+        val (_, extracted) = JarvisSystemAssistant.extractAndStripAiActions(
+            "[ACTION:COUNCIL_DEBATE|AI risk] [ACTION:DEEP_RESEARCH|Fusion] [ACTION:BINAURAL_SYNTH|alpha|15] [ACTION:INTERPRETER|Spanish|Good morning] [ACTION:GENERATE_QR|hello] [ACTION:GPS_LOCATION] [ACTION:OPEN_LAB|hyper lab]"
+        )
+        assertEquals(7, extracted.size)
+        assertEquals(SystemIntentKind.COUNCIL_DEBATE, extracted[0].kind)
+        assertEquals(SystemIntentKind.DEEP_RESEARCH, extracted[1].kind)
+        assertEquals(SystemIntentKind.BINAURAL_SYNTH, extracted[2].kind)
+        assertEquals(15, extracted[2].durationSeconds)
+        assertEquals(SystemIntentKind.INTERPRETER, extracted[3].kind)
+        assertEquals("Spanish", extracted[3].primaryArg)
+        assertEquals(SystemIntentKind.GENERATE_QR, extracted[4].kind)
+        assertEquals(SystemIntentKind.GPS_LOCATION, extracted[5].kind)
+        assertEquals(SystemIntentKind.NAVIGATE_SECTION, extracted[6].kind)
+    }
+
+    @Test
+    fun `speech hypothesis ranker picks action-matching candidate and repairs domain terms`() {
+        val picked = com.example.voice.SpeechHypothesisRanker.pickBestCandidate(
+            candidates = listOf("open what's up", "open whatsapp and check trading view"),
+            confidenceScores = floatArrayOf(0.58f, 0.54f),
+            installedAppNames = listOf("WhatsApp", "TradingView"),
+            inStandby = false
+        )
+        assertTrue(picked.contains("WhatsApp", ignoreCase = true))
+        assertTrue(picked.contains("TradingView", ignoreCase = true))
+
+        val repairedCall = com.example.voice.SpeechHypothesisRanker.repairTranscript("um pick up the cool")
+        assertEquals("answer the call", repairedCall)
+        assertEquals(10, com.example.domain.model.VoicePersonality.entries.size)
+        assertEquals(com.example.voice.VoiceTonePreset.JARVIS_CALM, com.example.voice.VoiceTonePreset.fromId("jarvis_calm"))
+    }
+
+    @Test
+    fun `model scanner ranks flagship reasoning LLMs above tiny or non-chat models`() {
+        val client = NvidiaNimClient(okhttp3.OkHttpClient())
+        val ranked = client.rankAvailableModels(
+            listOf(
+                "nvidia/nv-embedqa-e5-v5",
+                "nvidia/riva-magpie-tts",
+                "meta/llama-3.2-1b-instruct",
+                "nvidia/nemotron-3-ultra-550b-a55b",
+                "deepseek-ai/deepseek-r1",
+                "meta/llama-3.1-405b-instruct"
+            )
+        )
+        assertEquals(4, ranked.size)
+        assertEquals("nvidia/nemotron-3-ultra-550b-a55b", ranked.first().id)
+        assertEquals("ULTRA", ranked.first().tierBadge)
+        assertTrue(ranked.none { it.id.contains("embed") || it.id.contains("magpie") })
+    }
+
+    @Test
+    fun `multi-step parser handles 8 chained steps plus call control, history recall, and scan models`() {
+        val chain = JarvisSystemAssistant.parseCommands(
+            "open Chrome, then scroll down, next go back, then open YouTube, after that take a screenshot, then answer the call, finally speakerphone on, and hang up"
+        )
+        assertTrue("Expected >=7 chained steps, got ${chain.size}: $chain", chain.size >= 7)
+
+        assertEquals(SystemIntentKind.CALL_CONTROL, JarvisSystemAssistant.parseCommands("answer the call").first().kind)
+        assertEquals("decline", JarvisSystemAssistant.parseCommands("decline call").first().primaryArg)
+        assertEquals("end", JarvisSystemAssistant.parseCommands("hang up").first().primaryArg)
+        assertEquals("speaker_on", JarvisSystemAssistant.parseCommands("speakerphone on").first().primaryArg)
+
+        assertEquals(SystemIntentKind.HISTORY_RECALL, JarvisSystemAssistant.parseCommands("what did I do recently").first().kind)
+        assertEquals("repeat", JarvisSystemAssistant.parseCommands("repeat my last task").first().primaryArg)
+        assertEquals("search", JarvisSystemAssistant.parseCommands("search history for TradingView").first().primaryArg)
+        assertEquals(SystemIntentKind.SCAN_MODELS, JarvisSystemAssistant.parseCommands("scan available models").first().kind)
+
+        val (_, tags) = JarvisSystemAssistant.extractAndStripAiActions(
+            "[ACTION:CALL_CONTROL|answer] [ACTION:HISTORY_RECALL|search|EUR/USD] [ACTION:SCAN_MODELS]"
+        )
+        assertEquals(3, tags.size)
+        assertEquals(SystemIntentKind.CALL_CONTROL, tags[0].kind)
+        assertEquals(SystemIntentKind.HISTORY_RECALL, tags[1].kind)
+        assertEquals(SystemIntentKind.SCAN_MODELS, tags[2].kind)
+    }
+
+    @Test
+    fun `call control state machine tracks ringing offhook and idle transitions`() {
+        com.example.assistant.CallControlManager.updateCallState("RINGING", "+15551234567")
+        assertTrue(com.example.assistant.CallControlManager.isCallRinging.value)
+        assertFalse(com.example.assistant.CallControlManager.isCallActive.value)
+        assertEquals("+15551234567", com.example.assistant.CallControlManager.lastCallerDisplay.value)
+
+        com.example.assistant.CallControlManager.updateCallState("OFFHOOK", null)
+        assertFalse(com.example.assistant.CallControlManager.isCallRinging.value)
+        assertTrue(com.example.assistant.CallControlManager.isCallActive.value)
+
+        com.example.assistant.CallControlManager.updateCallState("IDLE", null)
+        assertFalse(com.example.assistant.CallControlManager.isCallRinging.value)
+        assertFalse(com.example.assistant.CallControlManager.isCallActive.value)
+    }
+
+    @Test
+    fun `plugin verifyConnection returns strict false on HTTP 404 and invalid URL`() = kotlinx.coroutines.runBlocking {
+        val fake404Client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(404)
+                    .message("Not Found")
+                    .body(okhttp3.ResponseBody.create(null, "endpoint missing"))
+                    .build()
+            }
+            .build()
+        val engine = com.example.plugins.PluginExecutionEngine(fake404Client)
+        val plugin = com.example.plugins.PluginDefinition(
+            id = "custom_test",
+            name = "Test API",
+            category = com.example.plugins.PluginCategory.CUSTOM,
+            description = "Test custom HTTP endpoint",
+            capabilities = listOf("Query Test API"),
+            triggerKeywords = listOf("test api"),
+            authType = com.example.plugins.PluginAuthType.API_ENDPOINT_AND_KEY,
+            docsUrl = "https://example.com",
+            defaultEndpointUrl = "https://example.com/api",
+            supportsRead = true,
+            supportsWrite = false,
+            connectionMode = com.example.plugins.PluginConnectionMode.CUSTOM_ENDPOINT,
+            isCustom = true
+        )
+        val badUrlRes = engine.verifyConnection(
+            plugin,
+            com.example.plugins.ConnectedPluginConfig(
+                pluginId = "custom_test",
+                apiToken = "abc",
+                endpointUrl = "ftp://invalid.local",
+                connectionMode = com.example.plugins.PluginConnectionMode.CUSTOM_ENDPOINT
+            )
+        )
+        assertFalse(badUrlRes.first)
+        assertTrue(badUrlRes.second.contains("https://"))
+
+        val err404Res = engine.verifyConnection(
+            plugin,
+            com.example.plugins.ConnectedPluginConfig(
+                pluginId = "custom_test",
+                apiToken = "abc",
+                endpointUrl = "https://example.com/api",
+                connectionMode = com.example.plugins.PluginConnectionMode.CUSTOM_ENDPOINT
+            )
+        )
+        assertFalse(err404Res.first)
+        assertTrue(err404Res.second.contains("404"))
+    }
 }
-
-

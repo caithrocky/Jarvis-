@@ -63,7 +63,12 @@ data class JarvisUserSettings(
     val preferredMusicAppLabel: String = "",
     val customNicknames: List<String> = DEFAULT_CUSTOM_NICKNAMES,
     val activeOfflineBrainId: String = "lfm25",
-    val cognitiveModeId: String = "AUTONOMOUS"
+    val cognitiveModeId: String = "AUTONOMOUS",
+    val selectedLocalVoiceId: String = "",
+    val voiceTonePresetId: String = "natural",
+    val preferLocalNeuralVoice: Boolean = false,
+    val announceIncomingCalls: Boolean = true,
+    val autoTrackActivityHistory: Boolean = true
 ) {
     companion object {
         val DEFAULT_CUSTOM_NICKNAMES: List<String> = listOf("Zy", "Rax", "Zee", "Zax")
@@ -130,6 +135,11 @@ class JarvisPreferencesRepository(private val context: Context) {
         val CUSTOM_NICKNAMES_CSV = stringPreferencesKey("custom_wake_nicknames_csv")
         val ACTIVE_OFFLINE_BRAIN_ID = stringPreferencesKey("active_offline_brain_id")
         val COGNITIVE_MODE_ID = stringPreferencesKey("cognitive_mode_id")
+        val SELECTED_LOCAL_VOICE_ID = stringPreferencesKey("selected_local_voice_id")
+        val VOICE_TONE_PRESET_ID = stringPreferencesKey("voice_tone_preset_id")
+        val PREFER_LOCAL_NEURAL_VOICE = booleanPreferencesKey("prefer_local_neural_voice")
+        val ANNOUNCE_INCOMING_CALLS = booleanPreferencesKey("announce_incoming_calls")
+        val AUTO_TRACK_ACTIVITY_HISTORY = booleanPreferencesKey("auto_track_activity_history")
     }
 
     val settingsFlow: Flow<JarvisUserSettings> = context.jarvisDataStore.data.map { prefs ->
@@ -217,7 +227,12 @@ class JarvisPreferencesRepository(private val context: Context) {
             preferredMusicAppLabel = prefs[Keys.PREFERRED_MUSIC_APP_LABEL] ?: "",
             customNicknames = parseNicknamesCsv(prefs[Keys.CUSTOM_NICKNAMES_CSV]),
             activeOfflineBrainId = prefs[Keys.ACTIVE_OFFLINE_BRAIN_ID] ?: "lfm25",
-            cognitiveModeId = prefs[Keys.COGNITIVE_MODE_ID] ?: "AUTONOMOUS"
+            cognitiveModeId = prefs[Keys.COGNITIVE_MODE_ID] ?: "AUTONOMOUS",
+            selectedLocalVoiceId = prefs[Keys.SELECTED_LOCAL_VOICE_ID] ?: "",
+            voiceTonePresetId = prefs[Keys.VOICE_TONE_PRESET_ID] ?: "natural",
+            preferLocalNeuralVoice = prefs[Keys.PREFER_LOCAL_NEURAL_VOICE] ?: false,
+            announceIncomingCalls = prefs[Keys.ANNOUNCE_INCOMING_CALLS] ?: true,
+            autoTrackActivityHistory = prefs[Keys.AUTO_TRACK_ACTIVITY_HISTORY] ?: true
         )
     }
 
@@ -539,6 +554,36 @@ class JarvisPreferencesRepository(private val context: Context) {
     suspend fun setCognitiveModeId(modeId: String) {
         context.jarvisDataStore.edit { prefs ->
             prefs[Keys.COGNITIVE_MODE_ID] = modeId.trim().ifBlank { "AUTONOMOUS" }
+        }
+    }
+
+    suspend fun setSelectedLocalVoiceId(voiceId: String) {
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.SELECTED_LOCAL_VOICE_ID] = voiceId.trim()
+        }
+    }
+
+    suspend fun setVoiceTonePresetId(presetId: String) {
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.VOICE_TONE_PRESET_ID] = presetId.trim().ifBlank { "natural" }
+        }
+    }
+
+    suspend fun setPreferLocalNeuralVoice(prefer: Boolean) {
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.PREFER_LOCAL_NEURAL_VOICE] = prefer
+        }
+    }
+
+    suspend fun setAnnounceIncomingCalls(enabled: Boolean) {
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.ANNOUNCE_INCOMING_CALLS] = enabled
+        }
+    }
+
+    suspend fun setAutoTrackActivityHistory(enabled: Boolean) {
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.AUTO_TRACK_ACTIVITY_HISTORY] = enabled
         }
     }
 }

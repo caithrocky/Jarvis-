@@ -90,6 +90,7 @@ fun NeuralHubScreen(
     onSelectCognitiveMode: (ZyraxCognitiveMode) -> Unit,
     onSelectActiveOfflineBrain: (String) -> Unit,
     onDownloadStarterCore: () -> Unit,
+    onDownloadQuantPack: () -> Unit,
     onDownloadLfmModel: () -> Unit,
     onCancelLfmDownload: () -> Unit,
     onDeleteLfmModel: () -> Unit,
@@ -104,6 +105,8 @@ fun NeuralHubScreen(
     onTriggerSosTorch: () -> Unit,
     onRunSpokenDiagnostics: () -> Unit,
     onOpenVisionEyes: () -> Unit,
+    onOpenHyperLab: () -> Unit,
+    onOpenMemoryGraph: () -> Unit,
     onRunVoiceMacro: (SecureCredentialStore.VoiceMacroEntry) -> Unit,
     onSaveVoiceMacro: (String, String) -> Unit,
     onDeleteVoiceMacro: (String) -> Unit
@@ -175,7 +178,25 @@ fun NeuralHubScreen(
                     ) {
                         Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Install 772MB+ Offline Neural Core (LFM2.5 + Vosk)")
+                        Text("Install 772MB+ Starter Core (LFM2.5 + Vosk)")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onDownloadQuantPack,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("hub_install_quant_pack_btn")
+                ) {
+                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Install 2.1GB+ Quant & DeepSeek-R1 Reasoning Pack")
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = onOpenHyperLab, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                        Text("Open Hyper-Lab OS", maxLines = 1)
+                    }
+                    OutlinedButton(onClick = onOpenMemoryGraph, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                        Text("Memory & Missions", maxLines = 1)
                     }
                 }
 

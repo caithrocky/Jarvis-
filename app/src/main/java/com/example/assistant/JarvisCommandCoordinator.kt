@@ -29,6 +29,9 @@ import com.example.domain.model.AiModelOption
 import com.example.domain.model.JarvisChoiceActivity
 import com.example.domain.model.TaskExecutionProgress
 import com.example.domain.model.TaskStage
+import com.example.omnicore.OmniCoreRepository
+import com.example.omnicore.OmniProdHardwareHealthSecurityEngines
+import com.example.omnicore.OmniTradingMemoryEngines
 import com.example.plugins.ConnectedPluginConfig
 import com.example.plugins.PendingPluginActionDraft
 import com.example.plugins.PluginCatalog
@@ -152,7 +155,8 @@ class JarvisCommandCoordinator(
     private val offlineModelManager: OfflineModelManager? = null,
     private val localLfmEngine: LocalLfmLlmEngine? = null,
     private val pluginRepository: PluginRepository? = null,
-    private val pluginExecutionEngine: PluginExecutionEngine? = null
+    private val pluginExecutionEngine: PluginExecutionEngine? = null,
+    private val omniCoreRepository: OmniCoreRepository? = null
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() +
@@ -269,6 +273,30 @@ class JarvisCommandCoordinator(
 
     private val _isAnalyzingVision = MutableStateFlow(false)
     val isAnalyzingVision: StateFlow<Boolean> = _isAnalyzingVision.asStateFlow()
+
+    val binauralSynth = BinauralAudioSynthEngine()
+    val acousticMeter = AcousticMeterEngine()
+
+    private val _gpsHudSnapshot = MutableStateFlow(GpsSensorHudSnapshot())
+    val gpsHudSnapshot: StateFlow<GpsSensorHudSnapshot> = _gpsHudSnapshot.asStateFlow()
+
+    private val _councilResult = MutableStateFlow<CouncilDeliberationResult?>(null)
+    val councilResult: StateFlow<CouncilDeliberationResult?> = _councilResult.asStateFlow()
+
+    private val _isRunningCouncil = MutableStateFlow(false)
+    val isRunningCouncil: StateFlow<Boolean> = _isRunningCouncil.asStateFlow()
+
+    private val _researchDossier = MutableStateFlow<DeepResearchDossier?>(null)
+    val researchDossier: StateFlow<DeepResearchDossier?> = _researchDossier.asStateFlow()
+
+    private val _isRunningResearch = MutableStateFlow(false)
+    val isRunningResearch: StateFlow<Boolean> = _isRunningResearch.asStateFlow()
+
+    private val _interpreterResult = MutableStateFlow<String?>(null)
+    val interpreterResult: StateFlow<String?> = _interpreterResult.asStateFlow()
+
+    private val _isInterpreting = MutableStateFlow(false)
+    val isInterpreting: StateFlow<Boolean> = _isInterpreting.asStateFlow()
 
     private val _taskProgress = MutableStateFlow(TaskExecutionProgress())
     val taskProgress: StateFlow<TaskExecutionProgress> = _taskProgress.asStateFlow()
@@ -593,11 +621,21 @@ class JarvisCommandCoordinator(
             try {
             val currentSettings = prefsRepo.settingsFlow.first()
             voiceEngine.configureVoice(
-                currentSettings.voicePersonality,
-                currentSettings.voiceSpeed,
-                currentSettings.useNvidiaMagpieVoice,
-                currentSettings.allowRoboticLocalTtsFallback
+                personality = currentSettings.voicePersonality,
+                speed = currentSettings.voiceSpeed,
+                useNvidiaMagpie = currentSettings.useNvidiaMagpieVoice,
+                allowRoboticFallback = currentSettings.allowRoboticLocalTtsFallback,
+                localVoiceId = currentSettings.selectedLocalVoiceId,
+                tonePreset = com.example.voice.VoiceTonePreset.fromId(currentSettings.voiceTonePresetId),
+                preferLocalVoice = currentSettings.preferLocalNeuralVoice
             )
+            runCatching {
+                val appNames = JarvisSystemAssistant.listInstalledLauncherApps(context).map { it.appName }
+                voiceEngine.setInstalledAppVocabulary(appNames)
+            }
+            if (currentSettings.autoTrackActivityHistory && prompt.isNotBlank()) {
+                runCatching { localRepo.logAiActivity("USER_COMMAND", prompt.take(180)) }
+            }
             JarvisAccessibilityClient.applyVisualFeedbackSettingsAsync(
                 context = context,
                 showTap = currentSettings.showTapIndicator,
@@ -1665,6 +1703,66 @@ class JarvisCommandCoordinator(
                 }
                 SystemIntentKind.SYSTEM_DIAGNOSTICS -> {
                     val res = handleSystemDiagnostics()
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.COUNCIL_DEBATE -> {
+                    val res = handleCouncilDebate(cmd.primaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.DEEP_RESEARCH -> {
+                    val res = handleDeepResearchDossier(cmd.primaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.BINAURAL_SYNTH -> {
+                    val res = handleBinauralSynth(cmd.primaryArg, cmd.durationSeconds ?: 25)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.INTERPRETER -> {
+                    val res = handleInterpreter(cmd.primaryArg, cmd.secondaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.GENERATE_QR -> {
+                    val res = handleGenerateQr(cmd.primaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.GPS_LOCATION -> {
+                    val res = handleGpsLocation()
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.CALL_CONTROL -> {
+                    val res = handleCallControl(cmd.primaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.HISTORY_RECALL -> {
+                    val res = handleHistoryRecall(cmd.primaryArg, cmd.secondaryArg, currentSettings, fromVoice)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.SCAN_MODELS -> {
+                    val res = handleScanModels()
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.OMNI_CORE -> {
+                    val res = handleOmniCoreCommand(cmd.primaryArg, cmd.secondaryArg)
                     stepOk = res.success
                     stepLabel = res.label
                     stepDetail = res.reply
@@ -3278,9 +3376,53 @@ class JarvisCommandCoordinator(
                 SystemIntentKind.FLASHLIGHT_CONTROL -> handleFlashlightControl(parsed.primaryArg)
                 SystemIntentKind.COGNITIVE_MODE -> handleCognitiveModeSwitch(parsed.primaryArg)
                 SystemIntentKind.SYSTEM_DIAGNOSTICS -> handleSystemDiagnostics()
+                SystemIntentKind.COUNCIL_DEBATE -> handleCouncilDebate(parsed.primaryArg)
+                SystemIntentKind.DEEP_RESEARCH -> handleDeepResearchDossier(parsed.primaryArg)
+                SystemIntentKind.BINAURAL_SYNTH -> handleBinauralSynth(parsed.primaryArg, parsed.durationSeconds ?: 25)
+                SystemIntentKind.INTERPRETER -> handleInterpreter(parsed.primaryArg, parsed.secondaryArg)
+                SystemIntentKind.GENERATE_QR -> handleGenerateQr(parsed.primaryArg)
+                SystemIntentKind.GPS_LOCATION -> handleGpsLocation()
+                SystemIntentKind.CALL_CONTROL -> handleCallControl(parsed.primaryArg)
+                SystemIntentKind.HISTORY_RECALL -> handleHistoryRecall(parsed.primaryArg, parsed.secondaryArg, currentSettings, fromVoice)
+                SystemIntentKind.SCAN_MODELS -> handleScanModels()
+                SystemIntentKind.OMNI_CORE -> handleOmniCoreCommand(parsed.primaryArg, parsed.secondaryArg)
                 else -> {
                     val a11yConnected = JarvisAccessibilityClient.ensureConnected(context)
                     val beforePkg = if (a11yConnected) JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty() else ""
+                    val omniState = omniCoreRepository?.current
+                    val isMutatingAction = parsed.kind in setOf(
+                        SystemIntentKind.SEND_SMS, SystemIntentKind.SEND_EMAIL, SystemIntentKind.TEXT_CONTACT,
+                        SystemIntentKind.SOCIAL_ACTION, SystemIntentKind.TYPE_TEXT, SystemIntentKind.TAP_TEXT,
+                        SystemIntentKind.ENTER_PIN, SystemIntentKind.PASTE_TEXT, SystemIntentKind.SIGNIN_ASSIST,
+                        SystemIntentKind.SIGNUP_ASSIST, SystemIntentKind.LONG_PRESS_TEXT, SystemIntentKind.DOUBLE_TAP_TEXT,
+                        SystemIntentKind.DRAG_DROP, SystemIntentKind.SHARE_TO_APP, SystemIntentKind.PERFORM_GESTURE
+                    )
+                    if (omniState != null && isMutatingAction && omniState.panicLockdown) {
+                        omniCoreRepository?.logAudit(104, "FIREWALL", "Blocked (${parsed.kind})", "Panic Lockdown active", allowed = false)
+                        return DirectCommandOutcome(
+                            "Blocked ${parsed.kind.name} because Panic Lockdown is engaged. Say 'release panic lockdown' to resume.",
+                            "Panic Lockdown",
+                            false
+                        )
+                    }
+                    if (omniState != null && isMutatingAction && beforePkg.isNotBlank() &&
+                        omniCoreRepository?.canAutomatePackage(beforePkg, requiresWrite = true) == false
+                    ) {
+                        omniCoreRepository?.logAudit(108, "FIREWALL", "Blocked $beforePkg", "Action ${parsed.kind}", allowed = false)
+                        return DirectCommandOutcome(
+                            "Blocked action inside $beforePkg by your Per-App Permission Firewall.",
+                            "App Firewall",
+                            false
+                        )
+                    }
+                    if (omniState != null && isMutatingAction && omniState.dryRunMode) {
+                        omniCoreRepository?.logAudit(105, "DRY_RUN", "Preview ${parsed.kind}", parsed.primaryArg.take(120), allowed = true)
+                        return DirectCommandOutcome(
+                            "Dry-Run preview: would run ${parsed.kind.name} (${parsed.primaryArg.take(80)}) on ${beforePkg.ifBlank { "current app" }}. Turn off Dry-Run to execute.",
+                            "Dry-Run Preview",
+                            true
+                        )
+                    }
                     val externalAppVisible = a11yConnected &&
                         beforePkg.isNotBlank() &&
                         !beforePkg.equals(context.packageName, ignoreCase = true) &&
@@ -5428,6 +5570,323 @@ class JarvisCommandCoordinator(
             }
             scheduleHudHeadlineClear()
         }
+    }
+
+    private suspend fun handleCouncilDebate(question: String): DirectCommandOutcome {
+        _isRunningCouncil.value = true
+        _navigationEvents.tryEmit("hyper_lab:0")
+        val settings = prefsRepo.settingsFlow.first()
+        val memories = localRepo.getAllMemoriesSnapshot()
+        val result = ZyraxIntelForge.runMultiAgentCouncil(question, nimClient, memories, settings.selectedModelId)
+        _councilResult.value = result
+        _isRunningCouncil.value = false
+        localRepo.logAiActivity("COUNCIL_DEBATE", "4-Agent Council verdict on ${question.take(60)}")
+        return DirectCommandOutcome(result.synthesis, "4-Agent Council", true)
+    }
+
+    private suspend fun handleDeepResearchDossier(topic: String): DirectCommandOutcome {
+        _isRunningResearch.value = true
+        _navigationEvents.tryEmit("hyper_lab:0")
+        val settings = prefsRepo.settingsFlow.first()
+        val memories = localRepo.getAllMemoriesSnapshot()
+        val dossier = ZyraxIntelForge.runDeepResearchDossier(topic, webClient, nimClient, memories, settings.selectedModelId)
+        _researchDossier.value = dossier
+        _isRunningResearch.value = false
+        localRepo.logAiActivity("DEEP_RESEARCH", "Compiled ${dossier.sources.size}-source dossier on ${topic.take(60)}")
+        return DirectCommandOutcome(
+            "Compiled Deep Research Dossier on $topic with ${dossier.sources.size} live sources, Rocky. You can read or export it as Markdown in Hyper-Lab.",
+            "Deep Research",
+            true
+        )
+    }
+
+    private fun handleBinauralSynth(presetOrStop: String, minutes: Int): DirectCommandOutcome {
+        val clean = presetOrStop.lowercase(Locale.US).trim()
+        return if (clean == "stop" || clean == "off") {
+            binauralSynth.stop()
+            localRepo.logAiActivitySyncSafe("BINAURAL", "Stopped binaural synth")
+            DirectCommandOutcome("Stopped the focus audio synth, Rocky.", "Audio Stopped", true)
+        } else {
+            val preset = BinauralPreset.fromRaw(clean)
+            binauralSynth.start(preset, minutes)
+            _navigationEvents.tryEmit("hyper_lab:2")
+            localRepo.logAiActivitySyncSafe("BINAURAL", "Started ${preset.label} ($minutes min)")
+            DirectCommandOutcome("Playing ${preset.label} for $minutes minutes, Rocky.", preset.label, true)
+        }
+    }
+
+    private suspend fun handleInterpreter(targetLanguage: String, phrase: String): DirectCommandOutcome {
+        _isInterpreting.value = true
+        _navigationEvents.tryEmit("hyper_lab:1")
+        val settings = prefsRepo.settingsFlow.first()
+        val res = if (com.example.security.SecretsConfig.nvidiaNimApiKey != null) {
+            nimClient.chatWithStreaming(
+                userPrompt = "Translate naturally into $targetLanguage (output ONLY the translation without extra explanation):\n$phrase",
+                modelId = settings.selectedModelId,
+                history = emptyList(),
+                memories = emptyList(),
+                snapshot = com.example.data.remote.NvidiaNimClient.LiveContextSnapshot(
+                    cognitiveModeDirective = ZyraxCognitiveMode.LIVE_TRANSLATOR.systemDirective
+                ),
+                maxTokens = 400,
+                fastConversational = true,
+                onPartialToken = {}
+            )
+        } else null
+        _isInterpreting.value = false
+        val out = (res as? JarvisAiResult.Success)?.replyText?.trim()?.takeIf { it.isNotBlank() }
+            ?: "Connect NVIDIA NIM in Settings to translate '$phrase' into $targetLanguage."
+        _interpreterResult.value = out
+        return DirectCommandOutcome(out, "Interpreter ($targetLanguage)", res is JarvisAiResult.Success)
+    }
+
+    private fun handleGenerateQr(payload: String): DirectCommandOutcome {
+        _navigationEvents.tryEmit("hyper_lab:3")
+        localRepo.logAiActivitySyncSafe("QR_FORGE", "Generated QR matrix for ${payload.take(48)}")
+        return DirectCommandOutcome(
+            "Generated scannable ISO QR code in Hyper-Lab for $payload, Rocky.",
+            "QR Forge",
+            true
+        )
+    }
+
+    private suspend fun handleGpsLocation(): DirectCommandOutcome {
+        val gps = GpsSolarTelemetryEngine.captureFullHudSnapshot(context)
+        _gpsHudSnapshot.value = gps
+        _hardwareTelemetry.value = NextGenCapabilitiesEngine.sampleHardwareTelemetry(context)
+        _navigationEvents.tryEmit("hyper_lab:3")
+        val reply = if (gps.latitude != null && gps.longitude != null) {
+            val sun = gps.solar?.let { " Sunrise ${it.sunriseLocal}, sunset ${it.sunsetLocal}." }.orEmpty()
+            "You're near ${gps.placeLabel} (${String.format(Locale.US, "%.4f, %.4f", gps.latitude, gps.longitude)}).$sun"
+        } else {
+            "Opened GPS & Solar HUD, Rocky. ${gps.placeLabel}."
+        }
+        return DirectCommandOutcome(reply, "GPS & Solar HUD", true)
+    }
+
+    fun onIncomingCallRinging(caller: String) {
+        scope.launch {
+            val s = runCatching { prefsRepo.settingsFlow.first() }.getOrNull() ?: return@launch
+            if (s.autoTrackActivityHistory) {
+                runCatching { localRepo.logAiActivity("INCOMING_CALL", "Incoming call from $caller") }
+            }
+            if (s.announceIncomingCalls && s.voiceOutputEnabled) {
+                voiceEngine.speak(
+                    "Incoming call from $caller, Rocky. Say answer the call, or decline.",
+                    followUpListen = true
+                )
+            }
+        }
+    }
+
+    private suspend fun handleCallControl(action: String): DirectCommandOutcome {
+        val result = when (action.lowercase(Locale.US).trim()) {
+            "answer", "accept", "pick_up" -> CallControlManager.answerRingingCall(context)
+            "decline", "reject", "end", "hang_up" -> CallControlManager.endOrDeclineCall(context)
+            "speaker_on" -> CallControlManager.setSpeakerphone(context, true)
+            "speaker_off" -> CallControlManager.setSpeakerphone(context, false)
+            else -> CallControlManager.answerRingingCall(context)
+        }
+        runCatching { localRepo.logAiActivity("CALL_CONTROL", "${action.uppercase(Locale.US)}: ${result.message}") }
+        return DirectCommandOutcome(result.message, "Call Control", result.success)
+    }
+
+    private suspend fun handleHistoryRecall(
+        mode: String,
+        query: String,
+        currentSettings: com.example.data.local.JarvisUserSettings,
+        fromVoice: Boolean
+    ): DirectCommandOutcome {
+        return when (mode.lowercase(Locale.US).trim()) {
+            "clear" -> {
+                localRepo.clearAiActivity()
+                DirectCommandOutcome("Cleared your activity history, Rocky.", "History Cleared", true)
+            }
+            "repeat" -> {
+                val lastCmd = localRepo.getRecentAiActivity(20)
+                    .firstOrNull { it.actionType == "USER_COMMAND" && !it.detail.contains("repeat", ignoreCase = true) }
+                if (lastCmd != null) {
+                    submitQuery(lastCmd.detail, fromVoice = fromVoice)
+                    DirectCommandOutcome("Repeating: ${lastCmd.detail}", "Repeat Last Task", true)
+                } else {
+                    DirectCommandOutcome("I don't have a previous command saved in history yet, Rocky.", "History", false)
+                }
+            }
+            "search" -> {
+                val matches = localRepo.searchAiActivity(query).take(6)
+                if (matches.isEmpty()) {
+                    DirectCommandOutcome("No activity history entries matched \"$query\", Rocky.", "History Search", true)
+                } else {
+                    val summary = matches.joinToString("\n") { "• [${it.actionType}] ${it.detail.take(80)}" }
+                    _navigationEvents.tryEmit("history")
+                    DirectCommandOutcome("Found ${matches.size} history matches for \"$query\":\n$summary", "History Search", true)
+                }
+            }
+            else -> {
+                val recent = localRepo.getRecentAiActivity(8)
+                _navigationEvents.tryEmit("history")
+                if (recent.isEmpty()) {
+                    DirectCommandOutcome("No activity recorded yet, Rocky. Once you run commands or apps, I'll track them here.", "Activity History", true)
+                } else {
+                    val summary = recent.joinToString("\n") { "• [${it.actionType}] ${it.detail.take(80)}" }
+                    DirectCommandOutcome("Here's what you did recently, Rocky:\n$summary", "Activity History", true)
+                }
+            }
+        }
+    }
+
+    private suspend fun handleScanModels(): DirectCommandOutcome {
+        val scan = nimClient.scanModelsAndPickBest()
+        val best = scan.bestModelId
+        if (!scan.isSuccess || best == null) {
+            return DirectCommandOutcome(
+                scan.errorMessage ?: "Couldn't scan models right now, Rocky.",
+                "Model Scan Failed",
+                false
+            )
+        }
+        prefsRepo.updateModelId(best)
+        runCatching {
+            localRepo.logAiActivity(
+                "MODEL_SCAN",
+                "Scanned ${scan.models.size} chat models (${scan.latencyMs}ms). Auto-selected $best"
+            )
+        }
+        return DirectCommandOutcome(
+            "Scanned ${scan.models.size} available models in ${scan.latencyMs}ms and switched to the strongest one: $best.",
+            "Auto-Selected Best Model",
+            true
+        )
+    }
+
+    private fun handleOmniCoreCommand(subAction: String, payload: String): DirectCommandOutcome {
+        val repo = omniCoreRepository
+            ?: return DirectCommandOutcome("Omni-Core storage isn't ready yet, Rocky.", "Omni-Core", false)
+        return when (subAction.lowercase(Locale.US).trim()) {
+            "panic_on" -> {
+                repo.togglePanicLockdown(true)
+                DirectCommandOutcome(
+                    "Panic Lockdown engaged. Automated tasks, external app actions, and outbound webhooks are paused until you release it.",
+                    "Panic Lockdown",
+                    true
+                )
+            }
+            "panic_off" -> {
+                repo.togglePanicLockdown(false)
+                DirectCommandOutcome("Panic Lockdown released. Omni-Core protections remain active.", "Panic Lockdown Released", true)
+            }
+            "dry_run_on" -> {
+                repo.toggleDryRunMode(true)
+                DirectCommandOutcome("Dry-Run preview mode enabled. Risky external actions will preview before running.", "Dry-Run ON", true)
+            }
+            "dry_run_off" -> {
+                repo.toggleDryRunMode(false)
+                DirectCommandOutcome("Dry-Run mode turned off. Normal execution restored.", "Dry-Run OFF", true)
+            }
+            "phishing" -> {
+                val res = OmniProdHardwareHealthSecurityEngines.scanForPhishing(payload)
+                repo.logAudit(102, "SECURITY", "Voice Phishing Scan", "${res.verdict} (${res.riskScore}/100)")
+                val reasons = if (res.reasons.isEmpty()) "No obvious scam cues found." else res.reasons.joinToString("; ")
+                DirectCommandOutcome("Phishing scan: ${res.verdict} (risk ${res.riskScore}/100). $reasons", "Phishing Scanner", true)
+            }
+            "obd" -> {
+                val decoded = OmniProdHardwareHealthSecurityEngines.decodeObdCode(payload)
+                repo.logAudit(89, "HARDWARE", "OBD-II Decode", decoded)
+                DirectCommandOutcome(decoded, "OBD-II Decoder", true)
+            }
+            "sleep_cycle" -> {
+                val cal = Calendar.getInstance()
+                val wakes = OmniProdHardwareHealthSecurityEngines.calculateSleepCycleWakeTimes(
+                    cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE)
+                )
+                repo.logAudit(97, "HEALTH", "Sleep Cycle", wakes.joinToString(" | "))
+                DirectCommandOutcome("Best wake times if you sleep now: ${wakes.joinToString(", ")}.", "Sleep-Cycle Calc", true)
+            }
+            "log_water" -> {
+                val ml = payload.toIntOrNull()?.coerceIn(50, 2000) ?: 250
+                repo.logWater(ml)
+                val s = repo.current
+                DirectCommandOutcome("Logged ${ml} mL water. Today: ${s.hydrationMlToday} / ${s.hydrationGoalMl} mL.", "Hydration Log", true)
+            }
+            "trade_stats" -> {
+                val stats = OmniTradingMemoryEngines.computeTradeAnalytics(repo.current.tradeJournal)
+                _navigationEvents.tryEmit("omni_core:quant")
+                if (stats.totalTrades == 0) {
+                    DirectCommandOutcome("Your trade journal is empty so far. Opened Omni-Core Quant tab so you can log trades.", "Trade Journal", true)
+                } else {
+                    DirectCommandOutcome(
+                        "Trades: ${stats.totalTrades}, Win rate: ${"%.1f".format(stats.winRatePercent)}%, Net P&L: ${"%.2f".format(stats.netPnl)}, Max drawdown: ${"%.2f".format(stats.maxDrawdown)}, Best: ${stats.bestSymbol}.",
+                        "Trade Journal",
+                        true
+                    )
+                }
+            }
+            "audit_log" -> {
+                _navigationEvents.tryEmit("omni_core:security")
+                val recent = repo.current.auditLog.take(4)
+                val msg = if (recent.isEmpty()) "No Omni-Core audit events logged yet." else
+                    "Recent audit events: " + recent.joinToString("; ") { "${it.action} (#${it.featureId})" }
+                DirectCommandOutcome(msg, "Privacy Audit Log", true)
+            }
+            "open_tab" -> {
+                val target = when {
+                    payload.contains("pine") || payload.contains("trade") || payload.contains("quant") -> "omni_core:quant"
+                    payload.contains("firewall") || payload.contains("vault") || payload.contains("pkce") -> "omni_core:security"
+                    payload.contains("flashcard") || payload.contains("knowledge") -> "omni_core:life"
+                    else -> "omni_core"
+                }
+                _navigationEvents.tryEmit(target)
+                DirectCommandOutcome("Opened Omni-Core 108 workspace, Rocky.", "Omni-Core Hub", true)
+            }
+            else -> {
+                _navigationEvents.tryEmit("omni_core")
+                DirectCommandOutcome(
+                    "Opened Omni-Core Hub with ${repo.current.activeFeatureCount} of 108 modules active.",
+                    "Omni-Core 108",
+                    true
+                )
+            }
+        }
+    }
+
+    fun runCouncilDebateAsync(question: String) {
+        scope.launch {
+            _isRunningCouncil.value = true
+            val settings = prefsRepo.settingsFlow.first()
+            val res = ZyraxIntelForge.runMultiAgentCouncil(question, nimClient, localRepo.getAllMemoriesSnapshot(), settings.selectedModelId)
+            _councilResult.value = res
+            _isRunningCouncil.value = false
+            localRepo.logAiActivity("COUNCIL_DEBATE", question.take(90))
+        }
+    }
+
+    fun runDeepResearchAsync(topic: String) {
+        scope.launch {
+            _isRunningResearch.value = true
+            val settings = prefsRepo.settingsFlow.first()
+            val dossier = ZyraxIntelForge.runDeepResearchDossier(topic, webClient, nimClient, localRepo.getAllMemoriesSnapshot(), settings.selectedModelId)
+            _researchDossier.value = dossier
+            _isRunningResearch.value = false
+            localRepo.logAiActivity("DEEP_RESEARCH", topic.take(90))
+        }
+    }
+
+    fun runInterpreterAsync(phrase: String, targetLanguage: String) {
+        scope.launch {
+            handleInterpreter(targetLanguage, phrase)
+        }
+    }
+
+    fun refreshGpsHudAsync() {
+        scope.launch {
+            _gpsHudSnapshot.value = GpsSolarTelemetryEngine.captureFullHudSnapshot(context)
+            _hardwareTelemetry.value = NextGenCapabilitiesEngine.sampleHardwareTelemetry(context)
+        }
+    }
+
+    fun toggleAcousticMeter() {
+        if (acousticMeter.state.value.isRunning) acousticMeter.stop()
+        else acousticMeter.start(context)
     }
 
     companion object {

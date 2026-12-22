@@ -21,6 +21,7 @@ import com.example.data.remote.NewsAndResearchEngine
 import com.example.data.remote.NvidiaMagpieTtsClient
 import com.example.data.remote.NvidiaNimClient
 import com.example.data.remote.WebKnowledgeClient
+import com.example.omnicore.OmniCoreRepository
 import com.example.plugins.PluginExecutionEngine
 import com.example.plugins.PluginRepository
 import com.example.security.SecretsConfig
@@ -67,6 +68,8 @@ class JarvisApplication : Application() {
     lateinit var voiceEngine: JarvisVoiceEngine
         private set
     lateinit var deviceLearningEngine: DeviceLearningEngine
+        private set
+    lateinit var omniCoreRepository: OmniCoreRepository
         private set
     lateinit var commandCoordinator: JarvisCommandCoordinator
         private set
@@ -139,6 +142,7 @@ class JarvisApplication : Application() {
         localLfmEngine = LocalLfmLlmEngine(offlineModelManager)
         voiceEngine = JarvisVoiceEngine(this, magpieTtsClient, credentialStore, offlineModelManager)
         deviceLearningEngine = DeviceLearningEngine(this, localRepository, preferencesRepository, webClient)
+        omniCoreRepository = OmniCoreRepository(this)
 
         commandCoordinator = JarvisCommandCoordinator(
             context = this,
@@ -154,7 +158,8 @@ class JarvisApplication : Application() {
             offlineModelManager = offlineModelManager,
             localLfmEngine = localLfmEngine,
             pluginRepository = pluginRepository,
-            pluginExecutionEngine = pluginExecutionEngine
+            pluginExecutionEngine = pluginExecutionEngine,
+            omniCoreRepository = omniCoreRepository
         )
         runCatching { commandCoordinator.attachVoiceEngineCallbacks() }
             .onFailure { AccessibilityDiagnostics.recordNonFatalError("attachVoiceCallbacks", it, this, affectsAccessibilityHealth = false) }

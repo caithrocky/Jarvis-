@@ -79,7 +79,17 @@ class JarvisVoiceEngine(
 
     private var speechRecognizer: SpeechRecognizer? = null
     @Volatile
-    private var forceStandardRecognizer = true
+    private var forceStandardRecognizer = false
+    @Volatile
+    private var installedAppVocabulary: Set<String> = emptySet()
+    @Volatile
+    private var selectedLocalVoiceId: String = ""
+    @Volatile
+    private var voiceTonePreset: VoiceTonePreset = VoiceTonePreset.NATURAL
+    @Volatile
+    private var preferLocalNeuralVoice: Boolean = false
+    private val _availableLocalVoices = MutableStateFlow<List<InstalledVoiceOption>>(emptyList())
+    val availableLocalVoices: StateFlow<List<InstalledVoiceOption>> = _availableLocalVoices.asStateFlow()
     @Volatile
     private var earconMutedSystem = false
     @Volatile
@@ -304,11 +314,22 @@ class JarvisVoiceEngine(
         return next
     }
 
+    fun setInstalledAppVocabulary(appNames: Collection<String>) {
+        installedAppVocabulary = appNames
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+            .take(120)
+            .toSet()
+    }
+
     fun configureVoice(
         personality: VoicePersonality,
         speed: Float,
         useNvidiaMagpie: Boolean = true,
-        allowRoboticFallback: Boolean = false
+        allowRoboticFallback: Boolean = false,
+        localVoiceId: String = selectedLocalVoiceId,
+        tonePreset: VoiceTonePreset = voiceTonePreset,
+        preferLocalVoice: Boolean = preferLocalNeuralVoice
     ) {
         if (currentPersonality != personality || (useNvidiaMagpie && !useNeuralNimTts)) {
             magpieBlockedUntilMs = 0L
@@ -318,8 +339,57 @@ class JarvisVoiceEngine(
         currentSpeed = speed
         useNeuralNimTts = useNvidiaMagpie
         allowRoboticLocalFallback = allowRoboticFallback
-        if (!allowRoboticFallback && localTts != null) {
+        selectedLocalVoiceId = localVoiceId
+        voiceTonePreset = tonePreset
+        preferLocalNeuralVoice = preferLocalVoice
+        if (!allowRoboticFallback && !preferLocalVoice && localTts != null) {
             runCatching { localTts?.stop() }
+        }
+        if (preferLocalVoice || allowRoboticFallback) {
+            ensureLocalTts()
+        }
+    }
+
+    fun refreshLocalVoices() {
+        ensureLocalTts()
+        val tts = localTts ?: return
+        if (!localTtsReady) return
+        val discovered = runCatching { VoiceEngineCatalog.discoverBestLocalVoices(tts) }.getOrDefault(emptyList())
+        _availableLocalVoices.value = discovered
+    }
+
+    fun previewSpecificLocalVoice(voiceId: String, sampleText: String = "Hey Rocky, I'm Zyrax. Your voice engine is online and ready.") {
+        engineScope.launch {
+            ensureLocalTts()
+            var waited = 0L
+            while (!localTtsReady && waited < 1500L) {
+                delay(60L)
+                waited += 60L
+            }
+            val tts = localTts ?: return@launch
+            if (!localTtsReady) return@launch
+            val token = speechGeneration.incrementAndGet()
+            activeNeuralJob?.cancel()
+            stopAudioTrack()
+            _phase.value = VoicePipelinePhase.SPEAKING_RESPONSE
+            _statusDetail.value = "Previewing voice..."
+            try {
+                speakWithLocalTtsSuspend(
+                    cleanText = sampleText,
+                    token = token,
+                    overrideVoiceId = voiceId
+                )
+            } finally {
+                if (speechGeneration.get() == token) {
+                    _rmsLevel.value = 0f
+                    _phase.value = if (alwaysOnEnabled && !_isMuted.value) {
+                        VoicePipelinePhase.WAKE_WORD_STANDBY
+                    } else {
+                        VoicePipelinePhase.STOPPED
+                    }
+                    _statusDetail.value = "Voice preview finished"
+                }
+            }
         }
     }
 
@@ -340,6 +410,9 @@ class JarvisVoiceEngine(
                                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                                     .build()
                             )
+                            localTts?.let { tts ->
+                                _availableLocalVoices.value = VoiceEngineCatalog.discoverBestLocalVoices(tts)
+                            }
                         }
                     }
                 }
@@ -845,14 +918,17 @@ class JarvisVoiceEngine(
             runCatching { speechRecognizer?.cancel() }
         }
 
-        val canUseMagpie = useNeuralNimTts &&
+        val canUseMagpie = !preferLocalNeuralVoice &&
+            useNeuralNimTts &&
             magpieTtsClient != null &&
             SecretsConfig.hasNvidiaNim &&
             isNetworkConnected()
+        val canUseLocalVoice = preferLocalNeuralVoice || allowRoboticLocalFallback
 
         _phase.value = VoicePipelinePhase.SPEAKING_RESPONSE
         _statusDetail.value = when {
             canUseMagpie -> "Preparing voice (${currentPersonality.label})..."
+            preferLocalNeuralVoice -> "Speaking (${voiceTonePreset.label} neural voice)"
             allowRoboticLocalFallback -> "Speaking (On-device voice)"
             !isNetworkConnected() -> "Offline — neural voice paused"
             else -> "Neural voice unavailable — reply on screen"
@@ -860,7 +936,7 @@ class JarvisVoiceEngine(
         startBargeInWatch(token)
 
         if (!canUseMagpie) {
-            if (!allowRoboticLocalFallback) {
+            if (!canUseLocalVoice) {
                 onSpeechCompleted(followUpListen)
                 return
             }
@@ -1003,7 +1079,11 @@ class JarvisVoiceEngine(
         }
     }
 
-    private suspend fun speakWithLocalTtsSuspend(cleanText: String, token: Int): Boolean {
+    private suspend fun speakWithLocalTtsSuspend(
+        cleanText: String,
+        token: Int,
+        overrideVoiceId: String? = null
+    ): Boolean {
         if (cleanText.isBlank() || speechGeneration.get() != token) return false
         ensureLocalTts()
         var waited = 0L
@@ -1015,18 +1095,28 @@ class JarvisVoiceEngine(
         if (!localTtsReady || tts == null || speechGeneration.get() != token) return false
 
         requestAudioFocus()
-        val pitch = when (currentPersonality) {
+        val basePitch = when (currentPersonality) {
             VoicePersonality.JARVIS_CLASSIC -> 0.94f
             VoicePersonality.LEO_CALM -> 0.90f
+            VoicePersonality.LEO_HAPPY -> 0.96f
             VoicePersonality.ANALYST_CRISP -> 0.98f
             VoicePersonality.JASON_CALM -> 0.95f
+            VoicePersonality.JASON_HAPPY -> 1.00f
             VoicePersonality.CALM_MENTOR -> 1.00f
+            VoicePersonality.ARIA_CALM -> 1.01f
             VoicePersonality.SOFIA_WARM -> 1.02f
             VoicePersonality.MIA_BRIGHT -> 1.05f
         }
+        val targetVoiceId = overrideVoiceId?.takeIf { it.isNotBlank() } ?: selectedLocalVoiceId
         runCatching {
-            tts.setSpeechRate((currentSpeed * 1.04f).coerceIn(0.75f, 1.65f))
-            tts.setPitch(pitch)
+            val resolved = VoiceEngineCatalog.resolveBestVoiceObject(tts, targetVoiceId, currentPersonality)
+            if (resolved != null) {
+                tts.voice = resolved
+            }
+            val effectivePitch = (basePitch * voiceTonePreset.pitchMultiplier).coerceIn(0.75f, 1.35f)
+            val effectiveRate = (currentSpeed * voiceTonePreset.rateMultiplier * 1.02f).coerceIn(0.75f, 1.65f)
+            tts.setSpeechRate(effectiveRate)
+            tts.setPitch(effectivePitch)
         }
 
         val utteranceId = "zyrax_tts_${token}_${System.nanoTime()}"
@@ -1512,10 +1602,23 @@ class JarvisVoiceEngine(
                     if (standbyMonitorJob?.isActive != true) _rmsLevel.value = 0f
 
                     val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                    val text = if (_phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY && candidates.isNotEmpty()) {
-                        ContextualWakeDetector.evaluateCandidates(candidates, inActiveConversation = false).first
+                    val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+                    val inStandby = _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY
+                    val text = if (inStandby && candidates.isNotEmpty()) {
+                        val wakePicked = ContextualWakeDetector.evaluateCandidates(candidates, inActiveConversation = false).first
+                        SpeechHypothesisRanker.pickBestCandidate(
+                            candidates = listOf(wakePicked) + candidates,
+                            confidenceScores = confidences,
+                            installedAppNames = installedAppVocabulary,
+                            inStandby = true
+                        )
                     } else {
-                        candidates.firstOrNull()?.trim().orEmpty()
+                        SpeechHypothesisRanker.pickBestCandidate(
+                            candidates = candidates,
+                            confidenceScores = confidences,
+                            installedAppNames = installedAppVocabulary,
+                            inStandby = false
+                        )
                     }.ifBlank { lastSessionPartialTranscript.trim() }
                     lastSessionPartialTranscript = ""
                     handleRecognizedText(text, isFinal = true)
@@ -1525,17 +1628,23 @@ class JarvisVoiceEngine(
                     if (currentRecognizerIsPipe) pipeSessionReceivedCallbacks = true
                     lastRecognizerActivityMs = System.currentTimeMillis()
                     val candidates = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val confidences = partialResults?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                     val (bestText, eval) = if (_phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY && candidates.isNotEmpty()) {
                         ContextualWakeDetector.evaluateCandidates(candidates, inActiveConversation = false)
                     } else {
-                        val first = candidates.firstOrNull()?.trim().orEmpty()
-                        first to WakeEvalResult(WakeIntent.NONE, "")
+                        val picked = SpeechHypothesisRanker.pickBestCandidate(
+                            candidates = candidates,
+                            confidenceScores = confidences,
+                            installedAppNames = installedAppVocabulary,
+                            inStandby = false
+                        )
+                        picked to WakeEvalResult(WakeIntent.NONE, "")
                     }
                     if (bestText.isNotBlank()) {
                         lastSessionPartialTranscript = bestText
                         _partialTranscript.value = bestText
                         if (_phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY && eval.intent == WakeIntent.DIRECT_WAKE) {
-                            _statusDetail.value = "Yes, Boss..."
+                            _statusDetail.value = "Yes, Rocky..."
                         }
                     }
                 }
@@ -1686,8 +1795,8 @@ class JarvisVoiceEngine(
                         val silenceGap = now - pipeLastVoiceMs
                         val shouldFinishUtterance = !writtenOk ||
                             !isPipeSessionActive ||
-                            (elapsed >= 350L && silenceGap >= 850L) ||
-                            elapsed >= 15_000L
+                            (elapsed >= 450L && silenceGap >= 1500L) ||
+                            elapsed >= 25_000L
 
                         if (shouldFinishUtterance) {
                             runCatching { activePipe.flush() }
@@ -1858,15 +1967,15 @@ class JarvisVoiceEngine(
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L)
-            // Keep standby snappier so wake utterances commit rapidly without chopping phrases
+            // Keep standby responsive while giving active multi-step commands room for natural pauses
             val inStandby = _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                if (inStandby) 950L else 1350L
+                if (inStandby) 1300L else 1800L
             )
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                if (inStandby) 1350L else 1950L
+                if (inStandby) 1900L else 2800L
             )
             if (readFd != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)

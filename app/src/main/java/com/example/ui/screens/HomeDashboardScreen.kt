@@ -36,7 +36,9 @@ import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Settings
@@ -645,6 +647,53 @@ fun HomeDashboardScreen(
                                         contentDescription = "Toggle flashlight",
                                         tint = if (uiState.torchEnabled) WarningAmber else Color.White,
                                         modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color(0x4709224D))
+                                        .border(1.dp, SoftTurquoise.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                                        .clickable { onNavigate(JarvisSection.HYPER_LAB) }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                                        .testTag("home_hyper_lab_btn"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(Icons.Filled.Science, contentDescription = null, tint = SoftTurquoise, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Hyper-Lab OS", style = MaterialTheme.typography.labelLarge, color = Color.White, maxLines = 1)
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color(0x4709224D))
+                                        .border(1.dp, ProfitEmerald.copy(alpha = 0.42f), RoundedCornerShape(16.dp))
+                                        .clickable { onNavigate(JarvisSection.MEMORY_GRAPH) }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                                        .testTag("home_memory_graph_btn"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(Icons.Filled.Psychology, contentDescription = null, tint = ProfitEmerald, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "Memory (${memories.size})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }

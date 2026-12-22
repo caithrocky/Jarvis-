@@ -44,6 +44,7 @@ class JarvisVoiceService : Service() {
         }
         if (intent?.action == ACTION_STOP) {
             isServiceRunning = false
+            suppressOrbAutoStart = true
             releaseSleepWakeLock()
             serviceScope.launch {
                 runCatching { app.preferencesRepository.setWakeWordEnabled(false) }
@@ -107,13 +108,14 @@ class JarvisVoiceService : Service() {
         }
 
         val fromQuickTile = intent?.getBooleanExtra(EXTRA_FROM_QUICK_TILE, false) == true
-        if (!fromQuickTile) {
+        if (!fromQuickTile && !suppressOrbAutoStart) {
             // Ensure Mini Orb overlay daemon stands ready in collapsed standby when app is closed & permission granted
             serviceScope.launch {
                 val s = runCatching { app.preferencesRepository.settingsFlow.first() }.getOrNull()
                 if (s != null &&
                     s.wakeWordEnabled &&
                     s.floatingOrbEnabled &&
+                    !suppressOrbAutoStart &&
                     !app.commandCoordinator.isAppInForeground &&
                     Settings.canDrawOverlays(this@JarvisVoiceService)
                 ) {
@@ -198,6 +200,8 @@ class JarvisVoiceService : Service() {
         const val ACTION_START = "com.example.voice.ACTION_START"
         const val ACTION_STOP = "com.example.voice.ACTION_STOP"
         const val EXTRA_FROM_QUICK_TILE = "extra_from_quick_tile"
+        @Volatile
+        var suppressOrbAutoStart: Boolean = false
 
         @Volatile
         var isServiceRunning: Boolean = false

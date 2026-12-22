@@ -115,7 +115,17 @@ enum class SystemIntentKind {
     VISION_SCAN,
     FLASHLIGHT_CONTROL,
     COGNITIVE_MODE,
-    SYSTEM_DIAGNOSTICS
+    SYSTEM_DIAGNOSTICS,
+    COUNCIL_DEBATE,
+    DEEP_RESEARCH,
+    BINAURAL_SYNTH,
+    INTERPRETER,
+    GENERATE_QR,
+    GPS_LOCATION,
+    CALL_CONTROL,
+    HISTORY_RECALL,
+    SCAN_MODELS,
+    OMNI_CORE
 }
 
 data class ParsedSystemCommand(
@@ -324,7 +334,9 @@ object JarvisSystemAssistant {
 
     private val internalSectionKeywords = setOf(
         "home", "dashboard", "zyrax", "chat", "credentials", "vault", "plugin", "history", "activity",
-        "vision", "vision eyes", "ar vision", "scanner", "neural hub", "command center"
+        "vision", "vision eyes", "ar vision", "scanner", "neural hub", "command center",
+        "hyper lab", "hyper_lab", "quant", "crypto", "binaural", "memory graph", "memory_graph", "constellation", "memories",
+        "omni core", "omni_core", "omnicore", "108", "trade journal", "app firewall", "phishing scanner", "pkce"
     )
 
     fun extractDirectUrlOrDomain(raw: String): String? {
@@ -342,7 +354,7 @@ object JarvisSystemAssistant {
     }
 
     private val compoundActionLeadRegex = Regex(
-        "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+|would\\s+you\\s+)?(?:open|launch|start|run|go\\s+to|go\\s+back|go\\s+home|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+(?:up|for)|locate|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|two[- ]?finger|three[- ]?finger|four[- ]?finger|five[- ]?finger|multi[- ]?finger|multi[- ]?point|chord|one[- ]?finger|arc\\s+swipe|edge\\s+swipe|swipe\\s+from|draw|scroll|pan|swipe|zoom|pinch|wait|pause|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|call|dial|ring|video\\s+call|voice\\s+call|send\\s+(?:a\\s+)?(?:text|message|dm)|send|post|forward|study|check|verify|screenshot|screen\\s+shot|screen\\s+capture|take\\s+(?:a\\s+)?screenshot|capture\\s+(?:the\\s+)?(?:screen|screenshot)|snap\\s+(?:a\\s+)?(?:screen|screenshot)|grab\\s+(?:a\\s+)?screenshot)\\b",
+        "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+|would\\s+you\\s+|finally\\s+|next\\s+|also\\s+)?(?:open|launch|start|run|go\\s+to|go\\s+back|go\\s+home|visit|sign|log|fill|autofill|auto-fill|enter|use|type|write|paste|copy|clear|erase|cut|select|search|find|look\\s+(?:up|for)|locate|tap|tapp|tab|top|touch|hit|push|choose|pick|click|press|long\\s+press|double\\s+tap|triple\\s+tap|triple\\s+click|hold|drag|fling|flick|pull|scrub|slide|rotate|two[- ]?finger|three[- ]?finger|four[- ]?finger|five[- ]?finger|multi[- ]?finger|multi[- ]?point|chord|one[- ]?finger|arc\\s+swipe|edge\\s+swipe|swipe\\s+from|draw|scroll|pan|swipe|zoom|pinch|wait|pause|guide|read|set|adjust|enable|disable|toggle|turn|show|close|shut|exit|hide|minimize|like|love|repost|retweet|share|save|bookmark|follow|subscribe|next|text|message|dm|reply|call|dial|ring|answer|pick\\s+up|accept|decline|reject|hang\\s+up|end\\s+(?:the\\s+)?call|speakerphone|mute|unmute|video\\s+call|voice\\s+call|send\\s+(?:a\\s+)?(?:text|message|dm)|send|post|forward|study|check|verify|scan|track|repeat|remind|schedule|translate|research|generate|create|screenshot|screen\\s+shot|screen\\s+capture|take\\s+(?:a\\s+)?screenshot|capture\\s+(?:the\\s+)?(?:screen|screenshot)|snap\\s+(?:a\\s+)?(?:screen|screenshot)|grab\\s+(?:a\\s+)?screenshot|rapid\\s+tap)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -402,11 +414,11 @@ object JarvisSystemAssistant {
         }
 
         val separatorRegex = Regex(
-            "(?:\\s*,\\s*then\\s+|\\s+and\\s+then\\s+|\\s+then\\s+|\\s*;\\s*|\\s*,\\s+and\\s+|\\s+and\\s+|\\s+(?:ant|end)\\s+(?=(?:please\\s+|then\\s+)?(?:open|launch|start|check|view|show|inspect|search|look|go|tap|tapp|tab|click|press|type|write|enter|input|paste|copy|screenshot|screen\\s+shot|capture|take|snap|share|send|post|scroll|read|guide|fill|sign|close|back|home|ask|call|verify|text|message|dm|reply|unlock|set)\\b)|\\s*&\\s*|\\s*,\\s+(?=(?:please\\s+|then\\s+)?(?:open|launch|start|check|view|show|inspect|search|look|go|tap|tapp|tab|click|press|type|write|enter|input|paste|copy|screenshot|screen\\s+shot|capture|take\\s+(?:a\\s+)?screenshot|snap|share|send|post|scroll|read|guide|fill|sign|close|back|home|ask|call|verify|text|message|dm|reply|unlock|set)\\b))",
+            "(?:\\s*,\\s*(?:and\\s+)?then\\s+|\\s*,\\s*(?:after\\s+that|next|finally|also)\\s+|\\s+(?:after\\s+that|and\\s+then|before\\s+that|then|next|finally)\\s+|\\s*;\\s*|\\s*,\\s+and\\s+|\\s+and\\s+|\\s+also\\s+(?=(?:open|launch|check|tap|click|send|text|call|answer|decline|hang|set|turn|enable|disable|swipe|pinch|zoom|rotate|draw|search|scan|repeat|track|save|translate|research|generate)\\b)|\\s+(?:ant|end)\\s+(?=(?:please\\s+|then\\s+)?(?:open|launch|start|check|view|show|inspect|search|look|go|tap|tapp|tab|click|press|type|write|enter|input|paste|copy|screenshot|screen\\s+shot|capture|take|snap|share|send|post|scroll|read|guide|fill|sign|close|back|home|ask|call|answer|decline|hang|verify|text|message|dm|reply|unlock|set|turn|toggle|enable|disable|mute|unmute|swipe|pinch|zoom|rotate|drag|draw|scan|repeat|track|save)\\b)|\\s*&\\s*|\\s*,\\s+(?=(?:please\\s+|then\\s+)?(?:open|launch|start|check|view|show|inspect|search|look|go|tap|tapp|tab|click|press|type|write|enter|input|paste|copy|screenshot|screen\\s+shot|capture|take\\s+(?:a\\s+)?screenshot|snap|share|send|post|scroll|read|guide|fill|sign|close|back|home|ask|call|answer|decline|hang|verify|text|message|dm|reply|unlock|set|turn|toggle|enable|disable|mute|unmute|swipe|pinch|zoom|rotate|drag|draw|scan|repeat|track|save|remind|schedule|translate|research|generate)\\b))",
             RegexOption.IGNORE_CASE
         )
         val rawSegments = trimmed.split(separatorRegex).map { it.trim() }.filter { it.isNotBlank() }
-        if (rawSegments.size in 2..6 && rawSegments.all { compoundActionLeadRegex.containsMatchIn(it) }) {
+        if (rawSegments.size in 2..12 && rawSegments.all { compoundActionLeadRegex.containsMatchIn(it) }) {
             var activeMessagingPlatform: String? = null
             var activeSocialPlatform: String? = null
             var activeBrowser = false
@@ -2902,6 +2914,52 @@ object JarvisSystemAssistant {
                 "SYSTEM_DIAGNOSTICS", "DIAGNOSTICS" -> {
                     commands.add(ParsedSystemCommand(SystemIntentKind.SYSTEM_DIAGNOSTICS, parts.firstOrNull()?.trim().orEmpty()))
                 }
+                "COUNCIL_DEBATE", "MULTI_AGENT" -> {
+                    val q = parts.firstOrNull()?.trim().orEmpty()
+                    if (q.isNotBlank()) commands.add(ParsedSystemCommand(SystemIntentKind.COUNCIL_DEBATE, q))
+                }
+                "DEEP_RESEARCH", "DOSSIER" -> {
+                    val topic = parts.firstOrNull()?.trim().orEmpty()
+                    if (topic.isNotBlank()) commands.add(ParsedSystemCommand(SystemIntentKind.DEEP_RESEARCH, topic))
+                }
+                "BINAURAL_SYNTH", "FOCUS_AUDIO" -> {
+                    val presetOrStop = parts.firstOrNull()?.trim().orEmpty().ifBlank { "gamma" }
+                    val mins = parts.getOrNull(1)?.toIntOrNull()
+                    commands.add(ParsedSystemCommand(SystemIntentKind.BINAURAL_SYNTH, presetOrStop, "", durationSeconds = mins))
+                }
+                "INTERPRETER", "TRANSLATE_VOICE" -> {
+                    val lang = parts.firstOrNull()?.trim().orEmpty().ifBlank { "Spanish" }
+                    val txt = parts.getOrNull(1)?.trim().orEmpty()
+                    if (txt.isNotBlank()) commands.add(ParsedSystemCommand(SystemIntentKind.INTERPRETER, lang, txt))
+                }
+                "GENERATE_QR", "QR_CODE" -> {
+                    val payload = parts.firstOrNull()?.trim().orEmpty()
+                    if (payload.isNotBlank()) commands.add(ParsedSystemCommand(SystemIntentKind.GENERATE_QR, payload))
+                }
+                "GPS_LOCATION", "SOLAR_HUD" -> {
+                    commands.add(ParsedSystemCommand(SystemIntentKind.GPS_LOCATION, parts.firstOrNull()?.trim().orEmpty()))
+                }
+                "OPEN_LAB" -> {
+                    val tab = parts.firstOrNull()?.lowercase(Locale.US)?.trim().orEmpty().ifBlank { "hyper lab" }
+                    commands.add(ParsedSystemCommand(SystemIntentKind.NAVIGATE_SECTION, tab))
+                }
+                "CALL_CONTROL" -> {
+                    val sub = parts.firstOrNull()?.lowercase(Locale.US)?.trim().orEmpty().ifBlank { "answer" }
+                    commands.add(ParsedSystemCommand(SystemIntentKind.CALL_CONTROL, sub))
+                }
+                "HISTORY_RECALL" -> {
+                    val mode = parts.firstOrNull()?.lowercase(Locale.US)?.trim().orEmpty().ifBlank { "recent" }
+                    val query = parts.getOrNull(1)?.trim().orEmpty()
+                    commands.add(ParsedSystemCommand(SystemIntentKind.HISTORY_RECALL, mode, query))
+                }
+                "SCAN_MODELS" -> {
+                    commands.add(ParsedSystemCommand(SystemIntentKind.SCAN_MODELS, parts.firstOrNull()?.trim().orEmpty()))
+                }
+                "OMNI_CORE" -> {
+                    val subAction = parts.firstOrNull()?.lowercase(Locale.US)?.trim().orEmpty().ifBlank { "open" }
+                    val payload = parts.drop(1).joinToString("|").trim()
+                    commands.add(ParsedSystemCommand(SystemIntentKind.OMNI_CORE, subAction, payload))
+                }
             }
         }
         val cleaned = MemoryConsolidator.extractAndStripMemoryTags(
@@ -3833,9 +3891,9 @@ object JarvisSystemAssistant {
             ).matches(lower) -> {
                 ParsedSystemCommand(SystemIntentKind.FLASHLIGHT_CONTROL, "sos")
             }
-            // Cognitive Copilot Modes
+            // Cognitive Copilot Modes (10 modes)
             Regex(
-                "^(?:please\\s+)?(?:switch|set|change|enable|activate)\\s+(?:to\\s+|into\\s+)?(autonomous|jarvis|deep\\s+research|research|code(?:\\s+and|\\s*&)?\\s+quant|quant|coding|live\\s+translator|translator|interpreter|meeting\\s+scribe|scribe)\\s*(?:mode|copilot|persona)?$",
+                "^(?:please\\s+)?(?:switch|set|change|enable|activate)\\s+(?:to\\s+|into\\s+)?(autonomous|jarvis|deep\\s+research|research|code(?:\\s+and|\\s*&)?\\s+quant|quant|coding|live\\s+translator|translator|interpreter|meeting\\s+scribe|scribe|cyber\\s+sentinel|cyber|bio\\s+coach|bio|executive|chief\\s+of\\s+staff|creative|tutor)\\s*(?:mode|copilot|persona)?$",
                 RegexOption.IGNORE_CASE
             ).find(lower) != null -> {
                 val targetMode = when {
@@ -3843,15 +3901,173 @@ object JarvisSystemAssistant {
                     lower.contains("quant") || lower.contains("code") || lower.contains("coding") -> ZyraxCognitiveMode.CODE_QUANT.id
                     lower.contains("translat") || lower.contains("interpret") -> ZyraxCognitiveMode.LIVE_TRANSLATOR.id
                     lower.contains("scribe") || lower.contains("meeting") -> ZyraxCognitiveMode.MEETING_SCRIBE.id
+                    lower.contains("cyber") -> ZyraxCognitiveMode.CYBER_SENTINEL.id
+                    lower.contains("bio") -> ZyraxCognitiveMode.BIO_COACH.id
+                    lower.contains("exec") || lower.contains("chief") -> ZyraxCognitiveMode.EXECUTIVE_CHIEF.id
+                    lower.contains("creativ") -> ZyraxCognitiveMode.CREATIVE_DIRECTOR.id
+                    lower.contains("tutor") -> ZyraxCognitiveMode.SOCRATIC_TUTOR.id
                     else -> ZyraxCognitiveMode.AUTONOMOUS.id
                 }
                 ParsedSystemCommand(SystemIntentKind.COGNITIVE_MODE, targetMode)
             }
-            // Hardware Sensors, Compass, RAM/Storage, & Neural Core Size Diagnostics
+            // Multi-Agent Council Debate
             Regex(
-                "^(?:please\\s+)?(?:run\\s+(?:full\\s+|system\\s+)?diagnostics|check\\s+(?:my\\s+)?(?:sensors|compass|heading|ram|memory\\s+and\\s+storage|storage|neural\\s+core|model\\s+size)|what\\s+(?:direction|way)\\s+am\\s+i\\s+facing|how\\s+(?:much\\s+storage|big)\\s+(?:is|are)\\s+zyrax'?s?\\s*(?:neural|models?|app)?|neural\\s+core\\s+status)$",
+                "^(?:please\\s+)?(?:ask\\s+the\\s+council|council\\s+debate|multi[- ]agent\\s+(?:debate|council|analysis))\\s+(?:on\\s+|about\\s+)?(.+)$",
+                RegexOption.IGNORE_CASE
+            ).find(trimmed)?.let { m ->
+                ParsedSystemCommand(SystemIntentKind.COUNCIL_DEBATE, m.groupValues[1].trim())
+            } != null -> {
+                val q = Regex(
+                    "^(?:please\\s+)?(?:ask\\s+the\\s+council|council\\s+debate|multi[- ]agent\\s+(?:debate|council|analysis))\\s+(?:on\\s+|about\\s+)?(.+)$",
+                    RegexOption.IGNORE_CASE
+                ).find(trimmed)!!.groupValues[1].trim()
+                ParsedSystemCommand(SystemIntentKind.COUNCIL_DEBATE, q)
+            }
+            // Autonomous Deep Research Dossier
+            Regex(
+                "^(?:please\\s+)?(?:run\\s+)?(?:deep\\s+research|compile\\s+(?:a\\s+)?research\\s+dossier)\\s+(?:on\\s+|about\\s+)?(.+)$",
+                RegexOption.IGNORE_CASE
+            ).find(trimmed) != null -> {
+                val topic = Regex(
+                    "^(?:please\\s+)?(?:run\\s+)?(?:deep\\s+research|compile\\s+(?:a\\s+)?research\\s+dossier)\\s+(?:on\\s+|about\\s+)?(.+)$",
+                    RegexOption.IGNORE_CASE
+                ).find(trimmed)!!.groupValues[1].trim()
+                ParsedSystemCommand(SystemIntentKind.DEEP_RESEARCH, topic)
+            }
+            // Binaural Focus Audio Synth
+            Regex(
+                "^(?:please\\s+)?(?:(play|start|enable)\\s+(?:the\\s+)?(?:(?:40\\s*hz|gamma|alpha|theta|432\\s*hz|binaural|brown\\s+noise)\\s*)+(?:(?:focus|deep)\\s+)?(?:sound|audio|beats?|waves?)?|(stop|pause|turn\\s+off)\\s+(?:the\\s+)?(?:binaural|focus\\s+audio|brown\\s+noise))$",
                 RegexOption.IGNORE_CASE
             ).matches(lower) -> {
+                val isStop = lower.startsWith("stop") || lower.startsWith("pause") || lower.startsWith("turn off")
+                val arg = if (isStop) "stop" else BinauralPreset.fromRaw(lower).id
+                ParsedSystemCommand(SystemIntentKind.BINAURAL_SYNTH, arg)
+            }
+            // ISO-18004 QR Code Generator
+            Regex(
+                "^(?:please\\s+)?(?:generate|create|make)\\s+(?:a\\s+)?qr\\s*(?:code)?\\s+(?:for\\s+)?(.+)$",
+                RegexOption.IGNORE_CASE
+            ).find(trimmed) != null -> {
+                val payload = Regex(
+                    "^(?:please\\s+)?(?:generate|create|make)\\s+(?:a\\s+)?qr\\s*(?:code)?\\s+(?:for\\s+)?(.+)$",
+                    RegexOption.IGNORE_CASE
+                ).find(trimmed)!!.groupValues[1].trim()
+                ParsedSystemCommand(SystemIntentKind.GENERATE_QR, payload)
+            }
+            // GPS Coordinates & Solar Ephemeris
+            Regex(
+                "^(?:please\\s+)?(?:where\\s+am\\s+i|what'?s\\s+my\\s+(?:gps|location|coordinates|sunrise|sunset)|(?:gps|location|solar)\\s+(?:hud|status|coordinates|times))$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.GPS_LOCATION, trimmed)
+            }
+            // Hands-free incoming/active call control
+            Regex(
+                "^(?:please\\s+)?(?:answer|pick\\s+up|accept)\\s+(?:the\\s+|my\\s+|incoming\\s+)?(?:phone\\s+)?call$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) || lower in setOf("answer", "pick up", "accept call", "answer call") -> {
+                ParsedSystemCommand(SystemIntentKind.CALL_CONTROL, "answer")
+            }
+            Regex(
+                "^(?:please\\s+)?(?:decline|reject|ignore|dismiss)\\s+(?:the\\s+|my\\s+|incoming\\s+)?(?:phone\\s+)?call$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) || lower in setOf("decline call", "reject call") -> {
+                ParsedSystemCommand(SystemIntentKind.CALL_CONTROL, "decline")
+            }
+            Regex(
+                "^(?:please\\s+)?(?:hang\\s+up|end\\s+(?:the\\s+|my\\s+)?call|cut\\s+(?:the\\s+)?call|disconnect\\s+(?:the\\s+)?call)$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.CALL_CONTROL, "end")
+            }
+            Regex(
+                "^(?:please\\s+)?(?:turn\\s+on\\s+speaker(?:phone)?|speaker(?:phone)?\\s+on|put\\s+(?:call\\s+)?on\\s+speaker)$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.CALL_CONTROL, "speaker_on")
+            }
+            Regex(
+                "^(?:please\\s+)?(?:turn\\s+off\\s+speaker(?:phone)?|speaker(?:phone)?\\s+off)$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.CALL_CONTROL, "speaker_off")
+            }
+            // Activity history recall, search, repeat, and clear
+            Regex(
+                "^(?:please\\s+)?(?:repeat|redo|run\\s+again)\\s+(?:my\\s+|the\\s+)?last\\s+(?:command|task|action|thing)$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.HISTORY_RECALL, "repeat")
+            }
+            Regex(
+                "^(?:please\\s+)?(?:clear|wipe|delete)\\s+(?:my\\s+|the\\s+)?(?:activity\\s+)?history$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.HISTORY_RECALL, "clear")
+            }
+            Regex(
+                "^(?:please\\s+)?search\\s+(?:my\\s+)?history\\s+for\\s+(.+)$",
+                RegexOption.IGNORE_CASE
+            ).find(trimmed) != null -> {
+                val q = Regex("^(?:please\\s+)?search\\s+(?:my\\s+)?history\\s+for\\s+(.+)$", RegexOption.IGNORE_CASE)
+                    .find(trimmed)!!.groupValues[1].trim()
+                ParsedSystemCommand(SystemIntentKind.HISTORY_RECALL, "search", q)
+            }
+            Regex(
+                "^(?:what\\s+did\\s+i\\s+do(?:\\s+recently|\\s+today|\\s+earlier)?|show\\s+(?:me\\s+)?(?:my\\s+)?(?:activity\\s+)?history|recent\\s+activity)$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.HISTORY_RECALL, "recent")
+            }
+            // Live API key model scan & auto-pick best
+            Regex(
+                "^(?:please\\s+)?(?:scan\\s+(?:available\\s+)?models|find\\s+the\\s+best\\s+model|auto[- ]?(?:select|pick)\\s+(?:the\\s+)?best\\s+model|refresh\\s+api\\s+models)$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.SCAN_MODELS)
+            }
+            // Omni-Core 108 Suite voice triggers
+            Regex("^(?:please\\s+)?(?:open|show|launch)\\s+(?:omni[\\s-]?core|all\\s+108\\s+features|security\\s+center)$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "open", "all")
+            }
+            Regex("^(?:engage|turn\\s+on|activate|enable)\\s+panic\\s+(?:lockdown|mode)$|^panic\\s+lockdown$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "panic_on")
+            }
+            Regex("^(?:release|turn\\s+off|disable|end)\\s+panic\\s+(?:lockdown|mode)$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "panic_off")
+            }
+            Regex("^(?:turn\\s+on|enable)\\s+dry[\\s-]?run(?:\\s+mode)?$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "dry_run_on")
+            }
+            Regex("^(?:turn\\s+off|disable)\\s+dry[\\s-]?run(?:\\s+mode)?$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "dry_run_off")
+            }
+            Regex("^(?:please\\s+)?(?:scan|check)(?:\\s+for)?\\s+(?:phishing|scam)(?:\\s+link|\\s+url|\\s+sms)?\\s+(.+)$", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) -> {
+                val target = Regex("^(?:please\\s+)?(?:scan|check)(?:\\s+for)?\\s+(?:phishing|scam)(?:\\s+link|\\s+url|\\s+sms)?\\s+(.+)$", RegexOption.IGNORE_CASE)
+                    .find(trimmed)!!.groupValues[1].trim()
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "phishing", target)
+            }
+            Regex("^(?:please\\s+)?decode\\s+(?:obd|dtc|car)(?:\\s+code)?\\s+([A-Za-z]\\d{4})$", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) -> {
+                val code = Regex("([A-Za-z]\\d{4})").find(trimmed)!!.groupValues[1].uppercase(Locale.US)
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "obd", code)
+            }
+            Regex("^(?:please\\s+)?(?:calculate\\s+)?sleep[\\s-]?cycle(?:\\s+alarm|\\s+wake\\s+times?)?$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "sleep_cycle")
+            }
+            Regex("^(?:please\\s+)?(?:log\\s+water|drank\\s+water|add\\s+water)(?:\\s+(\\d+)\\s*(?:ml)?)?$", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+                val ml = Regex("(\\d+)").find(lower)?.groupValues?.getOrNull(1) ?: "250"
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "log_water", ml)
+            }
+            Regex("^(?:please\\s+)?(?:show|check)\\s+(?:my\\s+)?(?:trade\\s+journal|trading\\s+stats|pnl|drawdown)$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "trade_stats")
+            }
+            Regex("^(?:please\\s+)?(?:show|check)\\s+(?:my\\s+)?(?:privacy\\s+)?audit\\s+log$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "audit_log")
+            }
+            Regex("^(?:please\\s+)?(?:open|show)\\s+(?:the\\s+)?(?:app\\s+firewall|encrypted\\s+vault|oauth\\s+pkce|pine\\s+validator|flashcards|knowledge\\s+graph)$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "open_tab", lower)
+            }
+            Regex("^(?:please\\s+)?(?:run\\s+(?:full\\s+|system\\s+)?diagnostics|check\\s+(?:my\\s+)?(?:sensors|compass|heading|ram|memory\\s+and\\s+storage|storage|neural\\s+core|model\\s+size)|what\\s+(?:direction|way)\\s+am\\s+i\\s+facing|how\\s+(?:much\\s+storage|big)\\s+(?:is|are)\\s+zyrax'?s?\\s*(?:neural|models?|app)?|neural\\s+core\\s+status)$", RegexOption.IGNORE_CASE).matches(lower) -> {
                 ParsedSystemCommand(SystemIntentKind.SYSTEM_DIAGNOSTICS, trimmed)
             }
             else -> null

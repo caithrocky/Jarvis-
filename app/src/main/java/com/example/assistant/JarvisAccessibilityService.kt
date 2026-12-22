@@ -4080,6 +4080,129 @@ class JarvisAccessibilityService : AccessibilityService() {
                     path.lineTo((cx - rx * 0.15f).coerceIn(1f, maxW), (cy + ry * 0.55f).coerceIn(1f, maxH))
                     path.lineTo((cx + rx * 0.8f).coerceIn(1f, maxW), (cy - ry * 0.65f).coerceIn(1f, maxH))
                 }
+                "spiral" -> {
+                    label = "Spiral"
+                    val steps = 36
+                    for (i in 0..steps) {
+                        val t = i.toDouble() / steps
+                        val a = t * 5.0 * PI
+                        val rScale = (0.12 + 0.88 * t).toFloat()
+                        val px = (cx + rx * rScale * cos(a).toFloat()).coerceIn(1f, maxW)
+                        val py = (cy + ry * rScale * sin(a).toFloat()).coerceIn(1f, maxH)
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                }
+                "s_curve", "s" -> {
+                    label = "S-Curve"
+                    path.moveTo((cx + rx * 0.6f).coerceIn(1f, maxW), (cy - ry * 0.8f).coerceIn(1f, maxH))
+                    path.cubicTo(
+                        (cx - rx * 0.9f).coerceIn(1f, maxW), (cy - ry * 0.7f).coerceIn(1f, maxH),
+                        (cx + rx * 0.9f).coerceIn(1f, maxW), (cy + ry * 0.7f).coerceIn(1f, maxH),
+                        (cx - rx * 0.6f).coerceIn(1f, maxW), (cy + ry * 0.8f).coerceIn(1f, maxH)
+                    )
+                }
+                "w_wave", "w" -> {
+                    label = "W-Wave"
+                    path.moveTo((cx - rx * 0.85f).coerceIn(1f, maxW), (cy - ry * 0.5f).coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.42f).coerceIn(1f, maxW), (cy + ry * 0.6f).coerceIn(1f, maxH))
+                    path.lineTo(cx.coerceIn(1f, maxW), (cy - ry * 0.15f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.42f).coerceIn(1f, maxW), (cy + ry * 0.6f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.85f).coerceIn(1f, maxW), (cy - ry * 0.5f).coerceIn(1f, maxH))
+                }
+                "u_scoop", "u" -> {
+                    label = "U-Scoop"
+                    path.moveTo((cx - rx * 0.65f).coerceIn(1f, maxW), (cy - ry * 0.6f).coerceIn(1f, maxH))
+                    path.quadTo(cx.coerceIn(1f, maxW), (cy + ry * 1.1f).coerceIn(1f, maxH), (cx + rx * 0.65f).coerceIn(1f, maxW), (cy - ry * 0.6f).coerceIn(1f, maxH))
+                }
+                "z_gesture", "z" -> {
+                    label = "Z-Gesture"
+                    path.moveTo((cx - rx * 0.7f).coerceIn(1f, maxW), (cy - ry * 0.6f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.7f).coerceIn(1f, maxW), (cy - ry * 0.6f).coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.7f).coerceIn(1f, maxW), (cy + ry * 0.6f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.7f).coerceIn(1f, maxW), (cy + ry * 0.6f).coerceIn(1f, maxH))
+                }
+                "diamond" -> {
+                    label = "Diamond"
+                    path.moveTo(cx.coerceIn(1f, maxW), (cy - ry * 0.8f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.8f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    path.lineTo(cx.coerceIn(1f, maxW), (cy + ry * 0.8f).coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.8f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    path.lineTo(cx.coerceIn(1f, maxW), (cy - ry * 0.8f).coerceIn(1f, maxH))
+                }
+                "bracket_left", "left_bracket" -> {
+                    label = "Left Bracket"
+                    path.moveTo((cx + rx * 0.35f).coerceIn(1f, maxW), (cy - ry * 0.75f).coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.45f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.35f).coerceIn(1f, maxW), (cy + ry * 0.75f).coerceIn(1f, maxH))
+                }
+                "bracket_right", "right_bracket" -> {
+                    label = "Right Bracket"
+                    path.moveTo((cx - rx * 0.35f).coerceIn(1f, maxW), (cy - ry * 0.75f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.45f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.35f).coerceIn(1f, maxW), (cy + ry * 0.75f).coerceIn(1f, maxH))
+                }
+                "arrow_up" -> {
+                    label = "Arrow Up"
+                    path.moveTo(cx.coerceIn(1f, maxW), (cy + ry * 0.75f).coerceIn(1f, maxH))
+                    path.lineTo(cx.coerceIn(1f, maxW), (cy - ry * 0.75f).coerceIn(1f, maxH))
+                    secondPath = Path().apply {
+                        moveTo((cx - rx * 0.4f).coerceIn(1f, maxW), (cy - ry * 0.3f).coerceIn(1f, maxH))
+                        lineTo(cx.coerceIn(1f, maxW), (cy - ry * 0.75f).coerceIn(1f, maxH))
+                        lineTo((cx + rx * 0.4f).coerceIn(1f, maxW), (cy - ry * 0.3f).coerceIn(1f, maxH))
+                    }
+                }
+                "arrow_down" -> {
+                    label = "Arrow Down"
+                    path.moveTo(cx.coerceIn(1f, maxW), (cy - ry * 0.75f).coerceIn(1f, maxH))
+                    path.lineTo(cx.coerceIn(1f, maxW), (cy + ry * 0.75f).coerceIn(1f, maxH))
+                    secondPath = Path().apply {
+                        moveTo((cx - rx * 0.4f).coerceIn(1f, maxW), (cy + ry * 0.3f).coerceIn(1f, maxH))
+                        lineTo(cx.coerceIn(1f, maxW), (cy + ry * 0.75f).coerceIn(1f, maxH))
+                        lineTo((cx + rx * 0.4f).coerceIn(1f, maxW), (cy + ry * 0.3f).coerceIn(1f, maxH))
+                    }
+                }
+                "arrow_left" -> {
+                    label = "Arrow Left"
+                    path.moveTo((cx + rx * 0.75f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.75f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    secondPath = Path().apply {
+                        moveTo((cx - rx * 0.3f).coerceIn(1f, maxW), (cy - ry * 0.4f).coerceIn(1f, maxH))
+                        lineTo((cx - rx * 0.75f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                        lineTo((cx - rx * 0.3f).coerceIn(1f, maxW), (cy + ry * 0.4f).coerceIn(1f, maxH))
+                    }
+                }
+                "arrow_right" -> {
+                    label = "Arrow Right"
+                    path.moveTo((cx - rx * 0.75f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.75f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    secondPath = Path().apply {
+                        moveTo((cx + rx * 0.3f).coerceIn(1f, maxW), (cy - ry * 0.4f).coerceIn(1f, maxH))
+                        lineTo((cx + rx * 0.75f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                        lineTo((cx + rx * 0.3f).coerceIn(1f, maxW), (cy + ry * 0.4f).coerceIn(1f, maxH))
+                    }
+                }
+                "caret" -> {
+                    label = "Caret"
+                    path.moveTo((cx - rx * 0.65f).coerceIn(1f, maxW), (cy + ry * 0.4f).coerceIn(1f, maxH))
+                    path.lineTo(cx.coerceIn(1f, maxW), (cy - ry * 0.6f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.65f).coerceIn(1f, maxW), (cy + ry * 0.4f).coerceIn(1f, maxH))
+                }
+                "plus_cross", "plus" -> {
+                    label = "Plus Cross"
+                    path.moveTo((cx - rx * 0.7f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.7f).coerceIn(1f, maxW), cy.coerceIn(1f, maxH))
+                    secondPath = Path().apply {
+                        moveTo(cx.coerceIn(1f, maxW), (cy - ry * 0.7f).coerceIn(1f, maxH))
+                        lineTo(cx.coerceIn(1f, maxW), (cy + ry * 0.7f).coerceIn(1f, maxH))
+                    }
+                }
+                "lightning", "bolt" -> {
+                    label = "Lightning Bolt"
+                    path.moveTo((cx + rx * 0.25f).coerceIn(1f, maxW), (cy - ry * 0.85f).coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.35f).coerceIn(1f, maxW), (cy - ry * 0.05f).coerceIn(1f, maxH))
+                    path.lineTo((cx + rx * 0.25f).coerceIn(1f, maxW), (cy + ry * 0.05f).coerceIn(1f, maxH))
+                    path.lineTo((cx - rx * 0.3f).coerceIn(1f, maxW), (cy + ry * 0.85f).coerceIn(1f, maxH))
+                }
                 else -> {
                     label = "L-Swipe"
                     path.moveTo((cx - rx * 0.4f).coerceIn(1f, maxW), (cy - ry * 0.7f).coerceIn(1f, maxH))
@@ -4100,6 +4223,83 @@ class JarvisAccessibilityService : AccessibilityService() {
                 if (ok) "Executed $label gesture${if (regionSpec.isNotBlank()) " in $regionSpec" else ""}, Rocky." else "Could not perform $label gesture, Rocky."
             )
         }
+    }
+
+    /**
+     * Smooth organic cubic Bezier swipe using normalized percentages (0..100).
+     */
+    fun performBezierCurveSwipe(
+        startXPct: Float,
+        startYPct: Float,
+        ctrl1XPct: Float,
+        ctrl1YPct: Float,
+        ctrl2XPct: Float,
+        ctrl2YPct: Float,
+        endXPct: Float,
+        endYPct: Float,
+        durationMs: Long = 460L
+    ): ScreenActionResult = runSafeAction("performBezierCurveSwipe") {
+        val dm = resources.displayMetrics
+        val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+        val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+        fun px(pct: Float) = (w * (pct.coerceIn(1f, 99f) / 100f))
+        fun py(pct: Float) = (h * (pct.coerceIn(1f, 99f) / 100f))
+        val path = Path().apply {
+            moveTo(px(startXPct), py(startYPct))
+            cubicTo(px(ctrl1XPct), py(ctrl1YPct), px(ctrl2XPct), py(ctrl2YPct), px(endXPct), py(endYPct))
+        }
+        val gd = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(120L, 2500L)))
+            .build()
+        val ok = safeDispatchGesture(gd, "bezier_swipe")
+        ScreenActionResult(ok, if (ok) "Executed smooth Bezier curve swipe, Rocky." else "Bezier curve swipe failed, Rocky.")
+    }
+
+    /**
+     * Rapid multi-tap burst on a target element or screen center (useful for games, likes, counters).
+     */
+    suspend fun performRapidTapSequence(
+        targetSpec: String,
+        count: Int = 5,
+        intervalMs: Long = 85L
+    ): ScreenActionResult {
+        val dm = resources.displayMetrics
+        val rect = if (targetSpec.isNotBlank()) resolveAnyTargetRect(targetSpec)?.first else null
+        val tx = (rect?.centerX()?.toFloat() ?: dm.widthPixels * 0.5f).coerceIn(10f, (dm.widthPixels - 10).toFloat())
+        val ty = (rect?.centerY()?.toFloat() ?: dm.heightPixels * 0.5f).coerceIn(10f, (dm.heightPixels - 10).toFloat())
+        val safeCount = count.coerceIn(2, 20)
+        val safeInterval = intervalMs.coerceIn(45L, 600L)
+        var okCount = 0
+        repeat(safeCount) {
+            val p = Path().apply { moveTo(tx, ty) }
+            val gd = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0L, 38L))
+                .build()
+            if (safeDispatchGesture(gd, "rapid_tap_$it")) okCount++
+            if (it + 1 < safeCount) delay(safeInterval)
+        }
+        return ScreenActionResult(
+            okCount > 0,
+            "Completed $okCount/$safeCount rapid taps${if (targetSpec.isNotBlank()) " on \"$targetSpec\"" else ""}, Rocky."
+        )
+    }
+
+    /**
+     * Chains multiple gestures in sequence from a comma-separated macro (e.g. "circle,heart,arrow_up").
+     */
+    suspend fun performGestureSequence(stepsCsv: String): ScreenActionResult {
+        val tokens = stepsCsv.split(",", ";", "->").map { it.trim() }.filter { it.isNotBlank() }.take(8)
+        if (tokens.isEmpty()) return ScreenActionResult(false, "No gesture steps provided, Rocky.")
+        var passed = 0
+        for (step in tokens) {
+            val res = performShapeGesture(step)
+            if (res.success) passed++
+            delay(280L)
+        }
+        return ScreenActionResult(
+            passed > 0,
+            "Executed $passed/${tokens.size} chained gestures (${tokens.joinToString(" → ")}), Rocky."
+        )
     }
 
     /**

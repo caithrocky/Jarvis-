@@ -278,11 +278,20 @@ interface AlertNotificationDao {
 
 @Dao
 interface AiActivityDao {
-    @Query("SELECT * FROM ai_activity_logs ORDER BY timestampMs DESC LIMIT 100")
+    @Query("SELECT * FROM ai_activity_logs ORDER BY timestampMs DESC LIMIT 250")
     fun observeLogs(): Flow<List<AiActivityLogEntity>>
+
+    @Query("SELECT * FROM ai_activity_logs ORDER BY timestampMs DESC LIMIT :limit")
+    suspend fun getRecentLogsSnapshot(limit: Int = 50): List<AiActivityLogEntity>
+
+    @Query("SELECT * FROM ai_activity_logs WHERE detail LIKE :pattern OR actionType LIKE :pattern ORDER BY timestampMs DESC LIMIT 50")
+    suspend fun searchLogs(pattern: String): List<AiActivityLogEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLog(log: AiActivityLogEntity): Long
+
+    @Query("DELETE FROM ai_activity_logs")
+    suspend fun clearAllLogs()
 }
 
 @Dao

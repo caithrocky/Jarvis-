@@ -1,10 +1,14 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,6 +36,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -164,7 +170,15 @@ fun SettingsScreen(
     onAddCustomNickname: (String) -> Unit = {},
     onUpdateCustomNickname: (String, String) -> Unit = { _, _ -> },
     onRemoveCustomNickname: (String) -> Unit = {},
-    onResetDefaultNicknames: () -> Unit = {}
+    onResetDefaultNicknames: () -> Unit = {},
+    onScanAndAutoSelectBestModel: () -> Unit = {},
+    onRefreshInstalledVoices: () -> Unit = {},
+    onSelectLocalVoice: (String) -> Unit = {},
+    onPreviewLocalVoice: (String) -> Unit = {},
+    onSelectVoiceTonePreset: (String) -> Unit = {},
+    onTogglePreferLocalNeuralVoice: (Boolean) -> Unit = {},
+    onToggleAnnounceIncomingCalls: (Boolean) -> Unit = {},
+    onToggleAutoTrackActivityHistory: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val jc = LocalJarvisColors.current
@@ -174,6 +188,16 @@ fun SettingsScreen(
     var showAddNicknameDialog by remember { mutableStateOf(false) }
     var editingNicknameTarget by remember { mutableStateOf<String?>(null) }
     var nicknameDraft by remember { mutableStateOf("") }
+    var callPermTick by remember { mutableStateOf(0) }
+    val callPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        callPermTick++
+    }
+    val hasCallAnswerPerm = remember(callPermTick) {
+        com.example.assistant.CallControlManager.hasCallAnswerPermission(context) &&
+            com.example.assistant.CallControlManager.hasPhoneStatePermission(context)
+    }
 
     val (installedVersionName, installedVersionCode) = remember {
         runCatching {
@@ -247,6 +271,27 @@ fun SettingsScreen(
                     granted = uiState.hasNotificationAccess,
                     actionLabel = if (uiState.hasNotificationAccess) "Connected" else "Enable",
                     onAction = onOpenNotificationAccessSettings
+                )
+                PermissionHealthRow(
+                    label = "Phone Calls (Hands-Free Answer & Decline)",
+                    granted = hasCallAnswerPerm,
+                    actionLabel = if (hasCallAnswerPerm) "Granted" else "Allow",
+                    onAction = {
+                        val perms = buildList {
+                            add(Manifest.permission.READ_PHONE_STATE)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                add(Manifest.permission.ANSWER_PHONE_CALLS)
+                            }
+                        }.toTypedArray()
+                        callPermLauncher.launch(perms)
+                    },
+                    statusText = if (hasCallAnswerPerm) {
+                        "Ready — say \"Answer the call\", \"Decline\", or \"Speakerphone on\""
+                    } else {
+                        "Grant to announce & answer incoming phone calls hands-free"
+                    },
+                    statusColor = if (hasCallAnswerPerm) ProfitEmerald else WarningAmber,
+                    testTag = "grant_call_control_btn"
                 )
                 PermissionHealthRow(
                     label = "Built-In Device Plugin (Closed-App Wake & Orb)",
@@ -556,12 +601,50 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = onTestNvidiaConnection,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("test_nvidia_nim_btn")
-                ) { Text("Test NVIDIA NIM & Magpie Voice") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onScanAndAutoSelectBestModel,
+                        enabled = !uiState.isScanningModels,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("scan_api_models_btn")
+                    ) {
+                        Text(if (uiState.isScanningModels) "Scanning..." else "Scan & Pick Best")
+                    }
+                    OutlinedButton(
+                        onClick = onTestNvidiaConnection,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("test_nvidia_nim_btn")
+                    ) { Text("Test NIM") }
+                }
+                uiState.modelScanSummary?.let { summary ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(summary, style = MaterialTheme.typography.bodySmall, color = ProfitEmerald)
+                }
+                if (uiState.scannedModels.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Discovered Models via API Key (${uiState.scannedModels.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ArcCyan
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        uiState.scannedModels.take(12).forEach { model ->
+                            val isSelected = settings.selectedModelId == model.id
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { onSelectModel(model.id) },
+                                label = { Text("${model.tierBadge} • ${model.displayName.take(24)}") },
+                                modifier = Modifier.testTag("scanned_model_${model.id.hashCode()}")
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = if (uiState.hasBuildConfigNvidiaKey || uiState.hasRuntimeNvidiaKeyOverride) {
@@ -752,6 +835,100 @@ fun SettingsScreen(
                         )
                     }
                 }
+                SettingToggleRow(
+                    title = "Announce Incoming Calls Hands-Free",
+                    subtitle = "Speaks caller name/number so you can reply \"Answer\" or \"Decline\" without touching the phone",
+                    checked = settings.announceIncomingCalls,
+                    onCheckedChange = onToggleAnnounceIncomingCalls,
+                    testTag = "toggle_announce_incoming_calls"
+                )
+                SettingToggleRow(
+                    title = "Auto-Track Activity History",
+                    subtitle = "Saves commands, calls, apps, plugins & model scans locally for recall and 1-tap repeat",
+                    checked = settings.autoTrackActivityHistory,
+                    onCheckedChange = onToggleAutoTrackActivityHistory,
+                    testTag = "toggle_auto_track_history"
+                )
+                SettingToggleRow(
+                    title = "Use On-Device Human-Like Neural Voice",
+                    subtitle = "Switch directly to any installed HD/Neural TTS voice below (works offline with zero API latency)",
+                    checked = settings.preferLocalNeuralVoice,
+                    onCheckedChange = onTogglePreferLocalNeuralVoice,
+                    testTag = "toggle_prefer_local_neural_voice"
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("Voice Tone Preset", style = MaterialTheme.typography.labelLarge, color = ArcCyan)
+                Spacer(Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    com.example.voice.VoiceTonePreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = settings.voiceTonePresetId == preset.id,
+                            onClick = { onSelectVoiceTonePreset(preset.id) },
+                            label = { Text(preset.label) },
+                            modifier = Modifier.testTag("tone_preset_${preset.id}")
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Installed Human-Like Voices (${uiState.availableLocalVoices.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ArcCyan
+                    )
+                    IconButton(
+                        onClick = onRefreshInstalledVoices,
+                        modifier = Modifier.testTag("refresh_local_voices_btn")
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh installed voices")
+                    }
+                }
+                if (uiState.availableLocalVoices.isEmpty()) {
+                    Text(
+                        "Tap Refresh to scan all English neural & HD voices installed on your device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = jc.mutedSlate
+                    )
+                } else {
+                    uiState.availableLocalVoices.take(12).forEach { voiceOpt ->
+                        val isSelected = settings.selectedLocalVoiceId == voiceOpt.id
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(voiceOpt.displayName, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "${voiceOpt.badge} • ${voiceOpt.localeTag}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (voiceOpt.qualityScore >= 700) ProfitEmerald else jc.mutedSlate
+                                )
+                            }
+                            IconButton(
+                                onClick = { onPreviewLocalVoice(voiceOpt.id) },
+                                modifier = Modifier.testTag("preview_local_voice_${voiceOpt.id.hashCode()}")
+                            ) {
+                                Icon(Icons.Filled.VolumeUp, contentDescription = "Preview ${voiceOpt.displayName}")
+                            }
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    onSelectLocalVoice(voiceOpt.id)
+                                    onTogglePreferLocalNeuralVoice(true)
+                                },
+                                label = { Text(if (isSelected) "ACTIVE" else "USE") }
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 Text("Voice Speed: ${"%.2f".format(settings.voiceSpeed)}x", style = MaterialTheme.typography.labelMedium)
                 Slider(
@@ -765,7 +942,7 @@ fun SettingsScreen(
                         .fillMaxWidth()
                         .testTag("preview_jarvis_voice_btn")
                 ) {
-                    Text("Preview ZYRAX Voice (\"Sir\")")
+                    Text("Preview Active ZYRAX Voice")
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(

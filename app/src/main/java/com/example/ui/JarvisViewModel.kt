@@ -19,7 +19,13 @@ import kotlinx.coroutines.withContext
 import com.example.JarvisApplication
 import com.example.assistant.AccessibilityDiagnostics
 import com.example.assistant.AccessibilityHealthState
+import com.example.assistant.AcousticMeterState
+import com.example.assistant.BinauralPreset
+import com.example.assistant.BinauralSynthState
+import com.example.assistant.CouncilDeliberationResult
+import com.example.assistant.DeepResearchDossier
 import com.example.assistant.FuturisticMissionSuggestion
+import com.example.assistant.GpsSensorHudSnapshot
 import com.example.assistant.HardwareTelemetrySnapshot
 import com.example.assistant.JarvisAccessibilityClient
 import com.example.assistant.JarvisAccessibilityService
@@ -30,6 +36,7 @@ import com.example.assistant.NotificationVaultBridge
 import com.example.assistant.OfflineAssistantEngine
 import com.example.assistant.OfflineModelManager
 import com.example.assistant.OfflineModelsUiState
+import com.example.assistant.ScheduledAutomationEngine
 import com.example.assistant.ZyraxCognitiveMode
 import com.example.data.local.AiActivityLogEntity
 import com.example.data.local.ConversationMessageEntity
@@ -49,8 +56,11 @@ import com.example.plugins.PluginCatalog
 import com.example.plugins.PluginDefinition
 import com.example.security.SecretsConfig
 import com.example.security.SecureCredentialStore
+import com.example.data.remote.ScannedAiModel
+import com.example.voice.InstalledVoiceOption
 import com.example.voice.JarvisFloatingOrbService
 import com.example.voice.JarvisQuickListenTileService
+import com.example.voice.VoiceTonePreset
 import com.example.voice.JarvisVoiceService
 import com.example.voice.SpeakerMatchState
 import com.example.voice.VoicePipelinePhase
@@ -69,6 +79,9 @@ enum class JarvisSection(val route: String, val label: String) {
     JARVIS("zyrax", "ZYRAX"),
     VISION("vision", "Vision Eyes"),
     NEURAL_HUB("neural_hub", "Neural Hub"),
+    HYPER_LAB("hyper_lab", "Hyper Lab"),
+    MEMORY_GRAPH("memory_graph", "Memory Graph"),
+    OMNI_CORE("omni_core", "Omni-Core 108"),
     VAULT("vault", "Credentials"),
     HISTORY("history", "Activity"),
     SETTINGS("settings", "Settings")
@@ -138,7 +151,22 @@ data class JarvisUiState(
     val torchEnabled: Boolean = false,
     val visionAnalysisResult: String? = null,
     val isAnalyzingVision: Boolean = false,
-    val savedVoiceMacros: List<SecureCredentialStore.VoiceMacroEntry> = emptyList()
+    val savedVoiceMacros: List<SecureCredentialStore.VoiceMacroEntry> = emptyList(),
+    val hyperLabInitialTab: Int = 0,
+    val binauralState: BinauralSynthState = BinauralSynthState(),
+    val acousticState: AcousticMeterState = AcousticMeterState(),
+    val gpsHudSnapshot: GpsSensorHudSnapshot = GpsSensorHudSnapshot(),
+    val councilResult: CouncilDeliberationResult? = null,
+    val isRunningCouncil: Boolean = false,
+    val researchDossier: DeepResearchDossier? = null,
+    val isRunningResearch: Boolean = false,
+    val interpreterResult: String? = null,
+    val isInterpreting: Boolean = false,
+    val scannedModels: List<ScannedAiModel> = emptyList(),
+    val isScanningModels: Boolean = false,
+    val modelScanSummary: String? = null,
+    val availableLocalVoices: List<InstalledVoiceOption> = emptyList(),
+    val omniCoreInitialTab: Int = 0
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -189,6 +217,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         observePluginsHub()
         refreshSystemCapabilitiesState()
         refreshApiStatuses()
+        viewModelScope.launch {
+            voiceEngine.availableLocalVoices.collect { voices ->
+                _uiState.update { it.copy(availableLocalVoices = voices) }
+            }
+        }
+        voiceEngine.refreshLocalVoices()
     }
 
     private fun observePluginsHub() {
@@ -345,15 +379,39 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             coordinator.navigationEvents.collect { navTarget ->
-                val section = when (navTarget.lowercase()) {
-                    "home", "dashboard" -> JarvisSection.HOME
-                    "zyrax", "chat" -> JarvisSection.JARVIS
-                    "vision", "vision eyes", "ar vision", "scanner" -> JarvisSection.VISION
-                    "neural_hub", "neural hub", "command center" -> JarvisSection.NEURAL_HUB
-                    "vault", "credentials", "plugin" -> JarvisSection.VAULT
-                    "history", "activity" -> JarvisSection.HISTORY
-                    "settings" -> JarvisSection.SETTINGS
+                val raw = navTarget.lowercase()
+                val tabOverride = raw.substringAfter("hyper_lab:", "").toIntOrNull()
+                val section = when {
+                    raw == "home" || raw == "dashboard" -> JarvisSection.HOME
+                    raw == "zyrax" || raw == "chat" -> JarvisSection.JARVIS
+                    raw == "vision" || raw == "vision eyes" || raw == "ar vision" || raw == "scanner" -> JarvisSection.VISION
+                    raw == "neural_hub" || raw == "neural hub" || raw == "command center" -> JarvisSection.NEURAL_HUB
+                    raw.startsWith("hyper_lab") || raw == "hyper lab" || raw == "binaural" -> JarvisSection.HYPER_LAB
+                    raw == "quant" || raw == "crypto" -> JarvisSection.HYPER_LAB
+                    raw == "memory_graph" || raw == "memory graph" || raw == "constellation" || raw == "memories" -> JarvisSection.MEMORY_GRAPH
+                    raw.startsWith("omni_core") || raw == "omni core" || raw == "omnicore" || raw == "108" -> JarvisSection.OMNI_CORE
+                    raw == "vault" || raw == "credentials" || raw == "plugin" -> JarvisSection.VAULT
+                    raw == "history" || raw == "activity" -> JarvisSection.HISTORY
+                    raw == "settings" -> JarvisSection.SETTINGS
                     else -> JarvisSection.HOME
+                }
+                val omniTab = when {
+                    raw == "omni_core:quant" -> 1
+                    raw == "omni_core:security" -> 2
+                    raw == "omni_core:life" -> 3
+                    else -> null
+                }
+                if (omniTab != null) {
+                    _uiState.update { it.copy(omniCoreInitialTab = omniTab) }
+                }
+                val resolvedTab = when {
+                    tabOverride != null -> tabOverride
+                    raw == "quant" || raw == "crypto" -> 4
+                    raw == "binaural" -> 2
+                    else -> null
+                }
+                if (resolvedTab != null) {
+                    _uiState.update { it.copy(hyperLabInitialTab = resolvedTab) }
                 }
                 navigateTo(section)
             }
@@ -375,6 +433,47 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         isAnalyzingVision = analyzing
                     )
                 }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.binauralSynth.state.collect { bin ->
+                _uiState.update { it.copy(binauralState = bin) }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.acousticMeter.state.collect { ac ->
+                _uiState.update { it.copy(acousticState = ac) }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.gpsHudSnapshot.collect { gps ->
+                _uiState.update { it.copy(gpsHudSnapshot = gps) }
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                coordinator.councilResult,
+                coordinator.isRunningCouncil,
+                coordinator.researchDossier,
+                coordinator.isRunningResearch,
+                coordinator.interpreterResult
+            ) { council, runCouncil, dossier, runResearch, interp ->
+                Tuple5(council, runCouncil, dossier, runResearch, interp)
+            }.collect { (council, runCouncil, dossier, runResearch, interp) ->
+                _uiState.update {
+                    it.copy(
+                        councilResult = council,
+                        isRunningCouncil = runCouncil,
+                        researchDossier = dossier,
+                        isRunningResearch = runResearch,
+                        interpreterResult = interp
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.isInterpreting.collect { loading ->
+                _uiState.update { it.copy(isInterpreting = loading) }
             }
         }
         viewModelScope.launch {
@@ -529,10 +628,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             settings.collect { s ->
                 voiceEngine.configureVoice(
-                    s.voicePersonality,
-                    s.voiceSpeed,
-                    s.useNvidiaMagpieVoice,
-                    s.allowRoboticLocalTtsFallback
+                    personality = s.voicePersonality,
+                    speed = s.voiceSpeed,
+                    useNvidiaMagpie = s.useNvidiaMagpieVoice,
+                    allowRoboticFallback = s.allowRoboticLocalTtsFallback,
+                    localVoiceId = s.selectedLocalVoiceId,
+                    tonePreset = VoiceTonePreset.fromId(s.voiceTonePresetId),
+                    preferLocalVoice = s.preferLocalNeuralVoice
                 )
                 voiceEngine.setFluToleranceEnabled(s.voiceFluAdaptationEnabled)
                 com.example.voice.ContextualWakeDetector.setCustomNicknames(s.customNicknames)
@@ -1142,10 +1244,103 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 nvidiaNimKeySource = SecretsConfig.nvidiaNimKeySourceLabel,
                 nimReachable = null,
                 diagnosticResult = null,
-                snackbarMessage = "NVIDIA NIM API key saved & encrypted in Keystore, Sir."
+                snackbarMessage = "NVIDIA NIM API key saved — scanning available models..."
             )
         }
         refreshApiStatuses()
+        scanAndAutoSelectBestModel(autoTriggered = true)
+    }
+
+    fun scanAndAutoSelectBestModel(autoTriggered: Boolean = false) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isScanningModels = true,
+                    modelScanSummary = "Scanning available models via your API key..."
+                )
+            }
+            val result = nimClient.scanModelsAndPickBest()
+            val best = result.bestModelId
+            if (result.isSuccess && best != null) {
+                prefsRepo.updateModelId(best)
+                runCatching {
+                    localRepo.logAiActivity(
+                        "MODEL_SCAN",
+                        "Scanned ${result.models.size}/${result.totalRawCount} models (${result.latencyMs}ms) • Auto-selected $best"
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        isScanningModels = false,
+                        scannedModels = result.models,
+                        nimReachable = true,
+                        modelScanSummary = "Found ${result.models.size} chat models (${result.latencyMs}ms). Auto-selected best: $best",
+                        snackbarMessage = "Best model auto-selected: $best"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isScanningModels = false,
+                        nimReachable = false,
+                        modelScanSummary = result.errorMessage ?: "Model scan failed.",
+                        snackbarMessage = if (autoTriggered) {
+                            "Key saved, but model scan failed: ${result.errorMessage ?: "check key"}"
+                        } else {
+                            result.errorMessage ?: "Model scan failed."
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshInstalledVoices() {
+        voiceEngine.refreshLocalVoices()
+        _uiState.update { it.copy(snackbarMessage = "Refreshed installed human-like voices.") }
+    }
+
+    fun selectLocalVoice(voiceId: String) = viewModelScope.launch {
+        prefsRepo.setSelectedLocalVoiceId(voiceId)
+        voiceEngine.refreshLocalVoices()
+    }
+
+    fun previewLocalVoice(voiceId: String) {
+        if (voiceEngine.isMediaVolumeZero()) {
+            _uiState.update { it.copy(snackbarMessage = "Your media volume is 0 — raise volume to hear voice preview.") }
+            return
+        }
+        voiceEngine.previewSpecificLocalVoice(voiceId)
+    }
+
+    fun selectVoiceTonePreset(presetId: String) = viewModelScope.launch {
+        prefsRepo.setVoiceTonePresetId(presetId)
+    }
+
+    fun setPreferLocalNeuralVoice(prefer: Boolean) = viewModelScope.launch {
+        prefsRepo.setPreferLocalNeuralVoice(prefer)
+        if (prefer) voiceEngine.refreshLocalVoices()
+    }
+
+    fun setAnnounceIncomingCalls(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setAnnounceIncomingCalls(enabled)
+    }
+
+    fun setAutoTrackActivityHistory(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setAutoTrackActivityHistory(enabled)
+    }
+
+    fun clearActivityHistory() = viewModelScope.launch {
+        localRepo.clearAiActivity()
+        _uiState.update { it.copy(snackbarMessage = "Activity history cleared.") }
+    }
+
+    fun repeatHistoryEntry(detail: String) {
+        val cleaned = detail.trim()
+        if (cleaned.isNotBlank()) {
+            coordinator.submitQuery(cleaned, fromVoice = false)
+            navigateTo(JarvisSection.JARVIS)
+        }
     }
 
     fun clearNvidiaNimKeyOverride() {
@@ -1297,21 +1492,27 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun previewJarvisVoice() {
         val current = settings.value
         voiceEngine.configureVoice(
-            current.voicePersonality,
-            current.voiceSpeed,
-            current.useNvidiaMagpieVoice,
-            current.allowRoboticLocalTtsFallback
+            personality = current.voicePersonality,
+            speed = current.voiceSpeed,
+            useNvidiaMagpie = current.useNvidiaMagpieVoice,
+            allowRoboticFallback = current.allowRoboticLocalTtsFallback,
+            localVoiceId = current.selectedLocalVoiceId,
+            tonePreset = VoiceTonePreset.fromId(current.voiceTonePresetId),
+            preferLocalVoice = current.preferLocalNeuralVoice
         )
         if (voiceEngine.isMediaVolumeZero()) {
             _uiState.update { it.copy(snackbarMessage = "Your device media volume is at 0 — turn volume up to hear ZYRAX.") }
+        } else if (current.preferLocalNeuralVoice) {
+            voiceEngine.previewSpecificLocalVoice(current.selectedLocalVoiceId)
+            return
         } else if (!SecretsConfig.hasNvidiaNim && !current.allowRoboticLocalTtsFallback) {
             _uiState.update {
-                it.copy(snackbarMessage = "Add an NVIDIA NIM key above to hear ${current.voicePersonality.label} (robotic device fallback is OFF).")
+                it.copy(snackbarMessage = "Add an NVIDIA NIM key above to hear ${current.voicePersonality.label}, or enable On-Device Neural Voice below.")
             }
             return
         }
         voiceEngine.speak(
-            "Yes Sir, my voice systems are online and ready to help whenever you call.",
+            "Hey Rocky, my voice systems are online and ready whenever you call.",
             followUpListen = false
         )
     }
@@ -1544,6 +1745,82 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun removeCustomPlugin(pluginId: String) {
         pluginRepo.removeCustomPlugin(pluginId)
         _uiState.update { it.copy(snackbarMessage = "Removed custom plugin, Sir.") }
+    }
+
+    fun openHyperLab(tabIndex: Int = 0) {
+        _uiState.update { it.copy(hyperLabInitialTab = tabIndex, selectedSection = JarvisSection.HYPER_LAB) }
+    }
+
+    fun runCouncilDebate(question: String) = coordinator.runCouncilDebateAsync(question)
+    fun runDeepResearch(topic: String) = coordinator.runDeepResearchAsync(topic)
+    fun runInterpreter(phrase: String, targetLanguage: String) = coordinator.runInterpreterAsync(phrase, targetLanguage)
+    fun startBinauralSynth(preset: BinauralPreset, minutes: Int) = coordinator.binauralSynth.start(preset, minutes)
+    fun stopBinauralSynth() = coordinator.binauralSynth.stop()
+    fun toggleAcousticMeter() = coordinator.toggleAcousticMeter()
+    fun refreshGpsHud() = coordinator.refreshGpsHudAsync()
+
+    fun downloadQuantAndReasoningPack() {
+        offlineModelManager.downloadQuantAndReasoningPack()
+        _uiState.update { it.copy(snackbarMessage = "Downloading 2.1GB+ Quant & DeepSeek-R1 Neural Pack...") }
+    }
+
+    fun addMemoryFact(category: String, summary: String) {
+        viewModelScope.launch {
+            localRepo.upsertMemoryFact(category, summary)
+            _uiState.update { it.copy(snackbarMessage = "Saved fact to ZYRAX memory graph.") }
+        }
+    }
+
+    fun deleteMemoryFact(id: Long) {
+        viewModelScope.launch {
+            localRepo.deleteMemory(id)
+            _uiState.update { it.copy(snackbarMessage = "Removed fact from memory.") }
+        }
+    }
+
+    fun createScheduledMission(title: String, commandPrompt: String, delayMinutes: Int, repeatDaily: Boolean) {
+        viewModelScope.launch {
+            val triggerAt = System.currentTimeMillis() + (delayMinutes.coerceAtLeast(1) * 60_000L)
+            val entity = ScheduledAutomationEntity(
+                title = title,
+                commandPrompt = commandPrompt,
+                triggerAtMs = triggerAt,
+                repeatDaily = repeatDaily,
+                isEnabled = true
+            )
+            val id = localRepo.upsertScheduledAutomation(entity)
+            ScheduledAutomationEngine.scheduleAlarm(app, entity.copy(id = id))
+            localRepo.logAiActivity("SCHEDULE_TASK", "Scheduled '$title' in ${delayMinutes}m")
+            _uiState.update { it.copy(snackbarMessage = "Scheduled mission '$title' in ${delayMinutes}m.") }
+        }
+    }
+
+    fun toggleScheduledMission(id: Long, enabled: Boolean) {
+        viewModelScope.launch {
+            localRepo.setScheduledAutomationEnabled(id, enabled)
+            val task = localRepo.getScheduledAutomationById(id)
+            if (task != null) {
+                if (enabled) ScheduledAutomationEngine.scheduleAlarm(app, task.copy(isEnabled = true))
+                else ScheduledAutomationEngine.cancelAlarm(app, id)
+            }
+        }
+    }
+
+    fun deleteScheduledMission(id: Long) {
+        viewModelScope.launch {
+            ScheduledAutomationEngine.cancelAlarm(app, id)
+            localRepo.deleteScheduledAutomation(id)
+            _uiState.update { it.copy(snackbarMessage = "Deleted scheduled mission.") }
+        }
+    }
+
+    fun openOmniCore(tabIndex: Int = 0) {
+        _uiState.update { it.copy(omniCoreInitialTab = tabIndex.coerceIn(0, 3)) }
+        navigateTo(JarvisSection.OMNI_CORE)
+    }
+
+    fun showToastMessage(message: String) {
+        _uiState.update { it.copy(snackbarMessage = message) }
     }
 
     private data class Tuple5<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)

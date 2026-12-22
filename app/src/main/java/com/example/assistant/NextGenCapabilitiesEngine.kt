@@ -70,6 +70,41 @@ enum class ZyraxCognitiveMode(
         shortBadge = "SCRIBE",
         description = "Extracts decisions, deadlines, action items & commits key facts into long-term memory.",
         systemDirective = "Active Copilot Mode: MEETING SCRIBE — distill inputs into key decisions, action items, and [MEMORY:note|...] durable facts concisely."
+    ),
+    CYBER_SENTINEL(
+        id = "CYBER_SENTINEL",
+        label = "Cyber Sentinel",
+        shortBadge = "CYBER",
+        description = "OPSEC, threat modeling, phishing/link inspection & zero-trust privacy audits.",
+        systemDirective = "Active Copilot Mode: CYBER SENTINEL — audit code, links, permissions, and security setups with defensive precision and zero guesswork."
+    ),
+    BIO_COACH(
+        id = "BIO_COACH",
+        label = "Bio & Focus Coach",
+        shortBadge = "BIO",
+        description = "Circadian energy, deep-work focus blocks, training splits & recovery heuristics.",
+        systemDirective = "Active Copilot Mode: BIO & FOCUS COACH — give actionable, science-grounded protocols for focus, sleep, nutrition, and physical performance."
+    ),
+    EXECUTIVE_CHIEF(
+        id = "EXECUTIVE_CHIEF",
+        label = "Chief of Staff",
+        shortBadge = "EXEC",
+        description = "High-stakes negotiation, ruthless prioritization, tight executive comms.",
+        systemDirective = "Active Copilot Mode: EXECUTIVE CHIEF OF STAFF — optimize leverage, cut noise, draft crisp high-impact messages, and drive decisions."
+    ),
+    CREATIVE_DIRECTOR(
+        id = "CREATIVE_DIRECTOR",
+        label = "Creative Architect",
+        shortBadge = "CREATE",
+        description = "Cinematic hooks, product storytelling, UI concepts & bold world-building.",
+        systemDirective = "Active Copilot Mode: CREATIVE ARCHITECT — think ambitiously with vivid imagery, tight narrative pacing, and original non-generic concepts."
+    ),
+    SOCRATIC_TUTOR(
+        id = "SOCRATIC_TUTOR",
+        label = "Mastery Tutor",
+        shortBadge = "TUTOR",
+        description = "First-principles intuition, active recall checks & clear mental models.",
+        systemDirective = "Active Copilot Mode: MASTERY TUTOR — explain from first principles with crystal-clear intuition and concise mental checks."
     );
 
     companion object {

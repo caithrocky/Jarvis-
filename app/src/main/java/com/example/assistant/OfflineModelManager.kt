@@ -221,7 +221,11 @@ class OfflineModelManager(
         val orderedIds = buildList {
             if (preferredPackId.isNotBlank()) add(preferredPackId)
             add(PACK_LFM25)
+            add(PACK_DEEPSEEK_R1_15B)
+            add(PACK_QWEN25_CODER_15B)
             add(PACK_QWEN25_15B)
+            add(PACK_LLAMA32_3B)
+            add(PACK_SMOLLM2_17B)
             add(PACK_LLAMA32_1B)
         }.distinct()
 
@@ -256,6 +260,12 @@ class OfflineModelManager(
                 downloadLfmModel()
             }
         }
+    }
+
+    fun downloadQuantAndReasoningPack() {
+        if (!isVoskModelInstalled()) downloadVoskSttModel()
+        downloadExtraPack(PACK_DEEPSEEK_R1_15B)
+        downloadExtraPack(PACK_QWEN25_CODER_15B)
     }
 
     fun downloadExtraPack(packId: String) {
@@ -610,7 +620,11 @@ class OfflineModelManager(
     companion object {
         const val PACK_LFM25 = "lfm25"
         const val PACK_QWEN25_15B = "qwen25"
+        const val PACK_QWEN25_CODER_15B = "qwen25_coder"
+        const val PACK_DEEPSEEK_R1_15B = "deepseek_r1_15b"
         const val PACK_LLAMA32_1B = "llama32"
+        const val PACK_LLAMA32_3B = "llama32_3b"
+        const val PACK_SMOLLM2_17B = "smollm2_17b"
         const val TARGET_MINIMUM_CORE_BYTES = 500L * 1024L * 1024L
 
         const val LFM_MODEL_DISPLAY_NAME = "Liquid AI LFM2.5 1.2B Instruct (Q4_K_M)"
@@ -628,6 +642,39 @@ class OfflineModelManager(
 
         val EXTRA_GGUF_PACKS: List<NeuralPackSpec> = listOf(
             NeuralPackSpec(
+                id = PACK_DEEPSEEK_R1_15B,
+                displayName = "DeepSeek-R1 Distill Qwen 1.5B (Q4_K_M)",
+                roleSummary = "Chain-of-thought reasoning & deep problem solver (~1.12 GB)",
+                kind = NeuralPackKind.LLM_GGUF,
+                downloadUrl = "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
+                fileName = "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
+                folderName = "deepseek-r1-1.5b",
+                approxBytes = 1_120_000_000L,
+                minValidBytes = 450_000_000L
+            ),
+            NeuralPackSpec(
+                id = PACK_QWEN25_CODER_15B,
+                displayName = "Qwen 2.5 Coder 1.5B Instruct (Q4_K_M)",
+                roleSummary = "Pine Script, Kotlin, Python, SQL & math derivation brain (~986 MB)",
+                kind = NeuralPackKind.LLM_GGUF,
+                downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+                fileName = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+                folderName = "qwen2.5-coder-1.5b",
+                approxBytes = 986_000_000L,
+                minValidBytes = 400_000_000L
+            ),
+            NeuralPackSpec(
+                id = PACK_LLAMA32_3B,
+                displayName = "Llama 3.2 3B Instruct (Q4_K_M)",
+                roleSummary = "Heavyweight flagship offline reasoning & agentic core (~2.02 GB)",
+                kind = NeuralPackKind.LLM_GGUF,
+                downloadUrl = "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+                fileName = "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+                folderName = "llama3.2-3b",
+                approxBytes = 2_020_000_000L,
+                minValidBytes = 900_000_000L
+            ),
+            NeuralPackSpec(
                 id = PACK_QWEN25_15B,
                 displayName = "Qwen 2.5 1.5B Instruct (Q4_K_M)",
                 roleSummary = "Coding, step-by-step math & multilingual offline brain (~986 MB)",
@@ -637,6 +684,17 @@ class OfflineModelManager(
                 folderName = "qwen2.5-1.5b",
                 approxBytes = 986_000_000L,
                 minValidBytes = 400_000_000L
+            ),
+            NeuralPackSpec(
+                id = PACK_SMOLLM2_17B,
+                displayName = "SmolLM2 1.7B Instruct (Q4_K_M)",
+                roleSummary = "Compact high-fluency creative & voice edge brain (~1.06 GB)",
+                kind = NeuralPackKind.LLM_GGUF,
+                downloadUrl = "https://huggingface.co/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q4_K_M.gguf",
+                fileName = "SmolLM2-1.7B-Instruct-Q4_K_M.gguf",
+                folderName = "smollm2-1.7b",
+                approxBytes = 1_060_000_000L,
+                minValidBytes = 420_000_000L
             ),
             NeuralPackSpec(
                 id = PACK_LLAMA32_1B,

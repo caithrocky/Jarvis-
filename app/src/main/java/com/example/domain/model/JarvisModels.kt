@@ -405,9 +405,12 @@ enum class VoicePersonality(
 ) {
     JARVIS_CLASSIC("Leo • Classic ZYRAX", 0.88f, 1.02f, "Magpie-Multilingual.EN-US.Leo"),
     LEO_CALM("Leo • Composed (Calm)", 0.86f, 0.98f, "Magpie-Multilingual.EN-US.Leo.Calm"),
+    LEO_HAPPY("Leo • Warm Upbeat", 0.91f, 1.03f, "Magpie-Multilingual.EN-US.Leo.Happy"),
     ANALYST_CRISP("Jason • Sharp Brief", 0.94f, 1.10f, "Magpie-Multilingual.EN-US.Jason"),
     JASON_CALM("Jason • Calm Strategist", 0.92f, 1.00f, "Magpie-Multilingual.EN-US.Jason.Calm"),
+    JASON_HAPPY("Jason • Friendly Pro", 0.95f, 1.02f, "Magpie-Multilingual.EN-US.Jason.Happy"),
     CALM_MENTOR("Aria • Executive", 0.96f, 0.98f, "Magpie-Multilingual.EN-US.Aria"),
+    ARIA_CALM("Aria • Calm Velvet", 0.94f, 0.96f, "Magpie-Multilingual.EN-US.Aria.Calm"),
     SOFIA_WARM("Sofia • Warm Natural", 0.98f, 1.00f, "Magpie-Multilingual.EN-US.Sofia"),
     MIA_BRIGHT("Mia • Bright Expressive", 1.00f, 1.03f, "Magpie-Multilingual.EN-US.Mia.Happy")
 }

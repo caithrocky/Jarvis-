@@ -92,11 +92,30 @@ class PluginExecutionEngine(
                 return@withContext true to "${plugin.name} App Bridge connected — ZYRAX can operate it on your phone."
             }
             if (config.connectionMode == PluginConnectionMode.INSTANT_PUBLIC) {
+                val pingUrl = plugin.defaultEndpointUrl.trim()
+                if (pingUrl.startsWith("http://") || pingUrl.startsWith("https://")) {
+                    val t0 = System.currentTimeMillis()
+                    return@withContext runCatching {
+                        val req = Request.Builder().url(pingUrl).get().build()
+                        httpClient.newCall(req).execute().use { resp ->
+                            val ms = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                            if (resp.isSuccessful) {
+                                true to "${plugin.name} live & verified (HTTP ${resp.code}, ${ms}ms)."
+                            } else {
+                                false to "${plugin.name} public endpoint returned HTTP ${resp.code} (${ms}ms)."
+                            }
+                        }
+                    }.getOrElse { err ->
+                        val ms = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                        false to "${plugin.name} unreachable (${ms}ms): ${err.message ?: "Network error"}"
+                    }
+                }
                 return@withContext true to "${plugin.name} 1-tap public connector ready."
             }
             if (config.apiToken.isBlank() && config.endpointUrl.isBlank()) {
-                return@withContext false to "Paste a token or choose Connect via Phone App."
+                return@withContext false to "Paste a valid API token or endpoint URL first."
             }
+            val startMs = System.currentTimeMillis()
             runCatching {
                 when (plugin.id) {
                     "gmail" -> {
@@ -105,11 +124,13 @@ class PluginExecutionEngine(
                             .header("Authorization", "Bearer ${config.apiToken}")
                             .build()
                         httpClient.newCall(req).execute().use { resp ->
+                            val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                            val raw = resp.body?.string().orEmpty()
                             if (resp.isSuccessful) {
-                                val email = JSONObject(resp.body?.string().orEmpty()).optString("emailAddress")
-                                true to "Connected to Gmail${if (email.isNotBlank()) " ($email)" else ""}"
+                                val email = runCatching { JSONObject(raw).optString("emailAddress") }.getOrDefault("")
+                                true to "Connected to Gmail${if (email.isNotBlank()) " ($email)" else ""} • ${ms}ms"
                             } else {
-                                false to "Gmail HTTP ${resp.code} — check OAuth token & gmail.readonly / gmail.send scope"
+                                false to "Gmail HTTP ${resp.code} (${ms}ms) — check OAuth token & gmail.readonly/send scope"
                             }
                         }
                     }
@@ -120,11 +141,13 @@ class PluginExecutionEngine(
                             .header("Accept", "application/vnd.github+json")
                             .build()
                         httpClient.newCall(req).execute().use { resp ->
+                            val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                            val raw = resp.body?.string().orEmpty()
                             if (resp.isSuccessful) {
-                                val login = JSONObject(resp.body?.string().orEmpty()).optString("login")
-                                true to "Connected to GitHub${if (login.isNotBlank()) " (@$login)" else ""}"
+                                val login = runCatching { JSONObject(raw).optString("login") }.getOrDefault("")
+                                true to "Connected to GitHub${if (login.isNotBlank()) " (@$login)" else ""} • ${ms}ms"
                             } else {
-                                false to "GitHub HTTP ${resp.code} — check Personal Access Token"
+                                false to "GitHub HTTP ${resp.code} (${ms}ms) — check Personal Access Token"
                             }
                         }
                     }
@@ -133,39 +156,50 @@ class PluginExecutionEngine(
                             .url("https://api.telegram.org/bot${config.apiToken}/getMe")
                             .build()
                         httpClient.newCall(req).execute().use { resp ->
+                            val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                            val raw = resp.body?.string().orEmpty()
                             if (resp.isSuccessful) {
-                                val user = JSONObject(resp.body?.string().orEmpty())
-                                    .optJSONObject("result")?.optString("username").orEmpty()
-                                true to "Connected to Telegram Bot${if (user.isNotBlank()) " (@$user)" else ""}"
+                                val user = runCatching {
+                                    JSONObject(raw).optJSONObject("result")?.optString("username").orEmpty()
+                                }.getOrDefault("")
+                                true to "Connected to Telegram Bot${if (user.isNotBlank()) " (@$user)" else ""} • ${ms}ms"
                             } else {
-                                false to "Telegram Bot HTTP ${resp.code}"
+                                false to "Telegram Bot HTTP ${resp.code} (${ms}ms) — check bot token"
                             }
                         }
                     }
                     else -> {
-                        val endpoint = config.endpointUrl.ifBlank { plugin.defaultEndpointUrl }
+                        val endpoint = config.endpointUrl.ifBlank { plugin.defaultEndpointUrl }.trim()
                         if (endpoint.isBlank()) {
-                            true to "Saved ${plugin.name} credentials securely in Keystore."
-                        } else {
-                            val req = buildConfiguredRequest(
-                                url = endpoint,
-                                method = "GET",
-                                config = config,
-                                plugin = plugin,
-                                promptPayload = "ping"
-                            )
-                            httpClient.newCall(req).execute().use { resp ->
-                                if (resp.isSuccessful || resp.code in listOf(401, 405)) {
-                                    true to "${plugin.name} reachable (HTTP ${resp.code})."
-                                } else {
-                                    true to "${plugin.name} saved (Endpoint returned HTTP ${resp.code})."
-                                }
+                            return@withContext false to "${plugin.name} requires an endpoint URL to verify connection."
+                        }
+                        if (!endpoint.startsWith("https://") && !endpoint.startsWith("http://")) {
+                            return@withContext false to "${plugin.name} endpoint must start with https:// or http://"
+                        }
+                        val req = buildConfiguredRequest(
+                            url = endpoint,
+                            method = "GET",
+                            config = config,
+                            plugin = plugin,
+                            promptPayload = "ping"
+                        )
+                        httpClient.newCall(req).execute().use { resp ->
+                            val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                            val snippet = resp.body?.string().orEmpty()
+                                .replace(Regex("\\s+"), " ")
+                                .trim()
+                                .take(80)
+                            if (resp.isSuccessful) {
+                                true to "${plugin.name} verified (HTTP ${resp.code}, ${ms}ms)${if (snippet.isNotBlank()) " • $snippet" else ""}"
+                            } else {
+                                false to "${plugin.name} rejected connection (HTTP ${resp.code}, ${ms}ms)${if (snippet.isNotBlank()) ": $snippet" else ""}"
                             }
                         }
                     }
                 }
-            }.getOrElse {
-                true to "Saved ${plugin.name} credentials securely (offline verify skipped: ${it.message})."
+            }.getOrElse { err ->
+                val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                false to "${plugin.name} connection failed (${ms}ms): ${err.message ?: "Unreachable host or TLS error"}"
             }
         }
 

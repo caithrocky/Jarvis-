@@ -67,11 +67,13 @@ class JarvisQuickListenTileService : TileService() {
                 if (!app.commandCoordinator.manualOrbPinned) {
                     JarvisFloatingOrbService.stop(this@JarvisQuickListenTileService)
                 }
+                JarvisVoiceService.suppressOrbAutoStart = true
                 applyTileVisual(
                     state = Tile.STATE_INACTIVE,
                     subtitle = getString(R.string.quick_tile_subtitle_off)
                 )
             } else {
+                JarvisVoiceService.suppressOrbAutoStart = false
                 val activateAction = Runnable {
                     tileScope.launch {
                         if (!hasMic) {

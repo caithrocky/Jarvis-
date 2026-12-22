@@ -47,6 +47,8 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
@@ -101,11 +103,14 @@ import com.example.ui.components.ScreenHelperDisclosureDialog
 import com.example.ui.components.StatusBadge
 import com.example.ui.screens.CredentialsVaultScreen
 import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.HyperLabScreen
+import com.example.ui.screens.MemoryConstellationScreen
 import com.example.ui.screens.HomeDashboardScreen
 import com.example.ui.screens.JarvisChatScreen
 import com.example.ui.screens.NeuralHubScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.ZyraxVisionScreen
+import com.example.ui.screens.omnicore.OmniCoreHubScreen
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.JarvisTheme
@@ -264,13 +269,17 @@ fun JarvisApp(viewModel: JarvisViewModel) {
         uiState.savedCredentials.size,
         uiState.unreadNotificationCount,
         uiState.offlineModelsState.totalFootprintBytes,
-        settings.cognitiveModeId
+        settings.cognitiveModeId,
+        memories.size
     ) {
         val coreSize = com.example.assistant.OfflineModelManager.formatMb(uiState.offlineModelsState.totalFootprintBytes)
         val activeMode = com.example.assistant.ZyraxCognitiveMode.fromId(settings.cognitiveModeId).label
         listOf(
             DrawerNavItem(JarvisSection.HOME, "Home", "Voice-first orb screen", Icons.Filled.Home),
             DrawerNavItem(JarvisSection.VISION, "ZYRAX Vision Eyes", "Live AR camera & NVIDIA multimodal AI", Icons.Filled.Visibility),
+            DrawerNavItem(JarvisSection.HYPER_LAB, "Hyper-Lab OS", "Council • Research • Binaural • GPS • QR • Quant", Icons.Filled.Science),
+            DrawerNavItem(JarvisSection.MEMORY_GRAPH, "Memory & Missions", "${memories.size} facts • Clipboard radar • Schedules", Icons.Filled.Psychology),
+            DrawerNavItem(JarvisSection.OMNI_CORE, "Omni-Core 108 Suite", "All 108 modules • Quant • Security • Life", Icons.Filled.AutoAwesome),
             DrawerNavItem(JarvisSection.NEURAL_HUB, "Neural Hub", "$coreSize core • $activeMode • Sensors", Icons.Filled.Hub),
             DrawerNavItem(JarvisSection.JARVIS, "Voice Transcript", "Conversation history & memory", Icons.Filled.AutoAwesome),
             DrawerNavItem(
@@ -381,6 +390,9 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                     title = when (uiState.selectedSection) {
                                         JarvisSection.JARVIS -> "Voice Transcript"
                                         JarvisSection.VISION -> "ZYRAX Vision Eyes"
+                                        JarvisSection.HYPER_LAB -> "ZYRAX Hyper-Lab OS"
+                                        JarvisSection.MEMORY_GRAPH -> "Memory & Missions"
+                                        JarvisSection.OMNI_CORE -> "Omni-Core 108 Suite"
                                         JarvisSection.NEURAL_HUB -> "Neural Command Hub"
                                         JarvisSection.VAULT -> "Credentials Vault"
                                         JarvisSection.HISTORY -> "Activity History"
@@ -403,12 +415,64 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onRefreshTelemetry = viewModel::refreshHardwareTelemetry
                                         )
 
+                                        JarvisSection.HYPER_LAB -> HyperLabScreen(
+                                            uiState = uiState,
+                                            initialTab = uiState.hyperLabInitialTab,
+                                            onRunCouncilDebate = viewModel::runCouncilDebate,
+                                            onRunDeepResearch = viewModel::runDeepResearch,
+                                            onInterpretPhrase = viewModel::runInterpreter,
+                                            onStartBinaural = viewModel::startBinauralSynth,
+                                            onStopBinaural = viewModel::stopBinauralSynth,
+                                            onToggleAcousticMeter = viewModel::toggleAcousticMeter,
+                                            onRefreshGpsHud = viewModel::refreshGpsHud,
+                                            onAskZyrax = { prompt ->
+                                                viewModel.navigateTo(JarvisSection.JARVIS)
+                                                viewModel.sendUserQuery(prompt, fromVoice = false)
+                                            },
+                                            onSaveFactToMemory = { fact -> viewModel.addMemoryFact("research", fact) },
+                                            onShowMessage = viewModel::showToastMessage
+                                        )
+
+                                        JarvisSection.MEMORY_GRAPH -> MemoryConstellationScreen(
+                                            uiState = uiState,
+                                            memories = memories,
+                                            scheduledMissions = scheduledAutomations,
+                                            onAddMemoryFact = viewModel::addMemoryFact,
+                                            onDeleteMemoryFact = viewModel::deleteMemoryFact,
+                                            onCreateScheduledMission = viewModel::createScheduledMission,
+                                            onToggleScheduledMission = viewModel::toggleScheduledMission,
+                                            onDeleteScheduledMission = viewModel::deleteScheduledMission,
+                                            onRunMissionNow = { prompt ->
+                                                viewModel.navigateTo(JarvisSection.JARVIS)
+                                                viewModel.sendUserQuery(prompt, fromVoice = false)
+                                            },
+                                            onAskZyrax = { prompt ->
+                                                viewModel.navigateTo(JarvisSection.JARVIS)
+                                                viewModel.sendUserQuery(prompt, fromVoice = false)
+                                            }
+                                        )
+
+                                        JarvisSection.OMNI_CORE -> OmniCoreHubScreen(
+                                            repo = app.omniCoreRepository,
+                                            httpClient = app.httpClient,
+                                            memories = memories,
+                                            initialTab = uiState.omniCoreInitialTab,
+                                            onRunVoiceCommand = { cmd ->
+                                                viewModel.navigateTo(JarvisSection.JARVIS)
+                                                viewModel.sendUserQuery(cmd, fromVoice = false)
+                                            },
+                                            onOpenVisionEyes = { viewModel.navigateTo(JarvisSection.VISION) },
+                                            onOpenHyperLab = { tab -> viewModel.openHyperLab(tab) },
+                                            onShowMessage = viewModel::showToastMessage
+                                        )
+
                                         JarvisSection.NEURAL_HUB -> NeuralHubScreen(
                                             uiState = uiState,
                                             settings = settings,
                                             onSelectCognitiveMode = viewModel::setCognitiveMode,
                                             onSelectActiveOfflineBrain = viewModel::setActiveOfflineBrain,
                                             onDownloadStarterCore = viewModel::downloadStarterNeuralCore,
+                                            onDownloadQuantPack = viewModel::downloadQuantAndReasoningPack,
                                             onDownloadLfmModel = viewModel::downloadLfmOfflineModel,
                                             onCancelLfmDownload = viewModel::cancelLfmDownload,
                                             onDeleteLfmModel = viewModel::deleteLfmOfflineModel,
@@ -425,6 +489,8 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                                 viewModel.sendUserQuery("Run full diagnostics", fromVoice = false)
                                             },
                                             onOpenVisionEyes = { viewModel.navigateTo(JarvisSection.VISION) },
+                                            onOpenHyperLab = { viewModel.openHyperLab(0) },
+                                            onOpenMemoryGraph = { viewModel.navigateTo(JarvisSection.MEMORY_GRAPH) },
                                             onRunVoiceMacro = viewModel::runVoiceMacro,
                                             onSaveVoiceMacro = viewModel::saveVoiceMacro,
                                             onDeleteVoiceMacro = viewModel::deleteVoiceMacro
@@ -463,7 +529,11 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onLaunchFloatingOrbNow = viewModel::launchFloatingOrbNow
                                         )
 
-                                        JarvisSection.HISTORY -> HistoryScreen(aiLogs = aiLogs)
+                                        JarvisSection.HISTORY -> HistoryScreen(
+                                            aiLogs = aiLogs,
+                                            onClearHistory = viewModel::clearActivityHistory,
+                                            onRepeatCommand = viewModel::repeatHistoryEntry
+                                        )
 
                                         JarvisSection.SETTINGS -> SettingsScreen(
                                             uiState = uiState,
@@ -533,7 +603,15 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onAddCustomNickname = viewModel::addCustomNickname,
                                             onUpdateCustomNickname = viewModel::updateCustomNickname,
                                             onRemoveCustomNickname = viewModel::removeCustomNickname,
-                                            onResetDefaultNicknames = viewModel::resetDefaultNicknames
+                                            onResetDefaultNicknames = viewModel::resetDefaultNicknames,
+                                            onScanAndAutoSelectBestModel = { viewModel.scanAndAutoSelectBestModel(false) },
+                                            onRefreshInstalledVoices = viewModel::refreshInstalledVoices,
+                                            onSelectLocalVoice = viewModel::selectLocalVoice,
+                                            onPreviewLocalVoice = viewModel::previewLocalVoice,
+                                            onSelectVoiceTonePreset = viewModel::selectVoiceTonePreset,
+                                            onTogglePreferLocalNeuralVoice = viewModel::setPreferLocalNeuralVoice,
+                                            onToggleAnnounceIncomingCalls = viewModel::setAnnounceIncomingCalls,
+                                            onToggleAutoTrackActivityHistory = viewModel::setAutoTrackActivityHistory
                                         )
 
                                         JarvisSection.HOME -> Unit

@@ -24,6 +24,10 @@
     <!-- Optional Contact Display-Name / Nickname Resolution -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
 
+    <!-- Hands-Free Call Answering & Incoming Call Announcements -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+
     <!-- Live AR Camera Vision & Optional Location Telemetry -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -258,6 +262,15 @@
             android:name=".assistant.ScheduledAutomationReceiver"
             android:enabled="true"
             android:exported="false" />
+
+        <receiver
+            android:name=".assistant.IncomingCallReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.PHONE_STATE" />
+            </intent-filter>
+        </receiver>
 
         <!-- Must share :a11y with JarvisAccessibilityService so the bridge sees its live instance. -->
         <provider

@@ -173,6 +173,17 @@ class JarvisLocalRepository(private val db: JarvisDatabase) {
         db.aiActivityDao().insertLog(AiActivityLogEntity(actionType = actionType, detail = detail))
     }
 
+    suspend fun getRecentAiActivity(limit: Int = 25): List<AiActivityLogEntity> =
+        db.aiActivityDao().getRecentLogsSnapshot(limit)
+
+    suspend fun searchAiActivity(query: String): List<AiActivityLogEntity> {
+        val cleaned = query.trim().replace("%", "").replace("_", "")
+        if (cleaned.isBlank()) return getRecentAiActivity(25)
+        return db.aiActivityDao().searchLogs("%$cleaned%")
+    }
+
+    suspend fun clearAiActivity() = db.aiActivityDao().clearAllLogs()
+
     suspend fun upsertDeviceApps(apps: List<DeviceAppKnowledgeEntity>) =
         db.deviceKnowledgeDao().upsertApps(apps)
 
