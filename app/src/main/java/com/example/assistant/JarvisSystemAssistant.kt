@@ -125,7 +125,9 @@ enum class SystemIntentKind {
     CALL_CONTROL,
     HISTORY_RECALL,
     SCAN_MODELS,
-    OMNI_CORE
+    OMNI_CORE,
+    DELETE_MESSAGE,
+    REPLY_NOTIFICATION
 }
 
 data class ParsedSystemCommand(
@@ -395,7 +397,9 @@ object JarvisSystemAssistant {
         } else {
             rawTrimmed
         }
-        val trimmed = normalizeConversationalCommand(afterWake)
+        val rawNormalized = normalizeConversationalCommand(afterWake)
+        val repaired = ZyraxReliabilityCore.repairVoiceCommand(rawNormalized).repaired.ifBlank { rawNormalized }
+        val trimmed = ZyraxConversationBrain.expandCommandHeadOnly(repaired).ifBlank { repaired }
         if (trimmed.isBlank()) return emptyList()
         val trimmedLower = trimmed.lowercase(Locale.US).replace(Regex("[!?.,]+$"), "").trim()
 
@@ -652,7 +656,9 @@ object JarvisSystemAssistant {
         } else {
             rawTrimmed
         }
-        val trimmed = normalizeConversationalCommand(afterWake)
+        val rawNormalized = normalizeConversationalCommand(afterWake)
+        val repaired = ZyraxReliabilityCore.repairVoiceCommand(rawNormalized).repaired.ifBlank { rawNormalized }
+        val trimmed = ZyraxConversationBrain.expandCommandHeadOnly(repaired).ifBlank { repaired }
         val lower = trimmed.lowercase(Locale.US)
             .replace(Regex("[!?.,]+$"), "")
             .trim()
@@ -2960,6 +2966,15 @@ object JarvisSystemAssistant {
                     val payload = parts.drop(1).joinToString("|").trim()
                     commands.add(ParsedSystemCommand(SystemIntentKind.OMNI_CORE, subAction, payload))
                 }
+                "DELETE_MESSAGE" -> {
+                    val mode = parts.firstOrNull()?.lowercase(Locale.US)?.trim().orEmpty().ifBlank { "sent" }
+                    val target = parts.getOrNull(1)?.trim().orEmpty()
+                    commands.add(ParsedSystemCommand(SystemIntentKind.DELETE_MESSAGE, mode, target))
+                }
+                "REPLY_NOTIFICATION" -> {
+                    val replyText = parts.joinToString("|").trim()
+                    commands.add(ParsedSystemCommand(SystemIntentKind.REPLY_NOTIFICATION, replyText))
+                }
             }
         }
         val cleaned = MemoryConsolidator.extractAndStripMemoryTags(
@@ -3114,27 +3129,52 @@ object JarvisSystemAssistant {
                 )
             }
             SystemIntentKind.SET_ALARM -> {
-                val h = command.hour ?: 7
-                val m = command.minute ?: 0
-                val displayH = when {
-                    h == 0 -> 12
-                    h > 12 -> h - 12
-                    else -> h
-                }
-                val suffix = if (h >= 12) "PM" else "AM"
+                val h = (command.hour ?: 7).coerceIn(0, 23)
+                val m = (command.minute ?: 0).coerceIn(0, 59)
+                val label = command.primaryArg.ifBlank { "ZYRAX Alarm" }
+                val timeText = ZyraxReliabilityCore.format12Hour(h, m)
+                // Always schedule a guaranteed Doze-exempt AlarmManager.setAlarmClock backup first
+                val (backupOk, _) = ZyraxReliabilityCore.scheduleGuaranteedBackupAlarm(context, h, m, label)
                 val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
                     putExtra(AlarmClock.EXTRA_HOUR, h)
                     putExtra(AlarmClock.EXTRA_MINUTES, m)
-                    putExtra(AlarmClock.EXTRA_MESSAGE, command.primaryArg.ifBlank { "ZYRAX Alarm" })
-                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                    // Keep Clock UI visible so OEM Clock apps actually persist the alarm instead of silently dropping it
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                 }
-                launchIntent(
+                val clockRes = launchIntent(
                     context = context,
                     intent = intent,
-                    successReply = "Alarm set for $displayH:${"%02d".format(m)} $suffix, Rocky.",
-                    failureReply = "No Clock alarm handler is available on this device, Sir.",
+                    successReply = "Alarm scheduled for $timeText ($label), Rocky.",
+                    failureReply = "No Clock app handler was found on this device.",
                     actionLabel = "System Alarm"
                 )
+                when {
+                    backupOk && clockRes.launchedTarget -> SystemExecutionResult(
+                        handled = true,
+                        replyText = "Alarm set for $timeText ($label). I also armed a Doze-exempt ZYRAX backup alarm — confirm the Clock screen if prompted.",
+                        actionLabel = "Guaranteed Alarm",
+                        launchedTarget = true
+                    )
+                    backupOk && !clockRes.launchedTarget -> SystemExecutionResult(
+                        handled = true,
+                        replyText = "Your Clock app wasn't reachable, so I armed a guaranteed ZYRAX backup alarm for $timeText ($label). Make sure notifications are allowed.",
+                        actionLabel = "Backup Alarm Armed",
+                        launchedTarget = true
+                    )
+                    !backupOk && clockRes.launchedTarget -> SystemExecutionResult(
+                        handled = true,
+                        replyText = "Opened your Clock app for $timeText ($label) — please tap Save to lock it in (exact backup alarm permission wasn't available).",
+                        actionLabel = "Clock Alarm Opened",
+                        launchedTarget = true
+                    )
+                    else -> SystemExecutionResult(
+                        handled = true,
+                        replyText = "I couldn't schedule the alarm for $timeText (${ZyraxFailureCode.UNSUPPORTED_BY_APP.code}). No Clock handler responded and exact alarm scheduling was blocked.",
+                        actionLabel = "Alarm Failed",
+                        launchedTarget = false
+                    )
+                }
             }
             SystemIntentKind.SET_TIMER -> {
                 val secs = command.durationSeconds ?: 60
@@ -4088,6 +4128,35 @@ object JarvisSystemAssistant {
             }
             Regex("^(?:please\\s+)?(?:open|show)\\s+(?:the\\s+)?(?:app\\s+firewall|encrypted\\s+vault|oauth\\s+pkce|pine\\s+validator|flashcards|knowledge\\s+graph)$", RegexOption.IGNORE_CASE).matches(lower) -> {
                 ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "open_tab", lower)
+            }
+            // Delete / unsend sent or pending draft messages
+            Regex(
+                "^(?:please\\s+)?(?:clear|discard|erase|delete|cancel)\\s+(?:my\\s+|the\\s+)?(?:pending|unsent|draft)(?:\\s+(?:message|text|reply|draft))?$",
+                RegexOption.IGNORE_CASE
+            ).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.DELETE_MESSAGE, "pending")
+            }
+            Regex(
+                "^(?:please\\s+)?(?:delete|unsend|retract|remove)\\s+(?:my\\s+|the\\s+)?(?:last|latest|recent|sent|that)?\\s*(?:message|text|dm|msg)(?:\\s+(?:on|in|to|from)\\s+(.+))?$",
+                RegexOption.IGNORE_CASE
+            ).find(trimmed) != null -> {
+                val target = Regex(
+                    "^(?:please\\s+)?(?:delete|unsend|retract|remove)\\s+(?:my\\s+|the\\s+)?(?:last|latest|recent|sent|that)?\\s*(?:message|text|dm|msg)(?:\\s+(?:on|in|to|from)\\s+(.+))?$",
+                    RegexOption.IGNORE_CASE
+                ).find(trimmed)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                val mode = if (lower.contains("pending") || lower.contains("draft") || lower.contains("unsent")) "pending" else "sent"
+                ParsedSystemCommand(SystemIntentKind.DELETE_MESSAGE, mode, target)
+            }
+            // Inline notification reply
+            Regex(
+                "^(?:please\\s+)?(?:reply|respond)(?:\\s+to\\s+(?:that|the\\s+last\\s+message|last\\s+notification|it|them|that\\s+mention))?\\s+(?:saying|with|that|:)\\s*(.+)$",
+                RegexOption.IGNORE_CASE
+            ).find(trimmed) != null -> {
+                val replyBody = Regex(
+                    "^(?:please\\s+)?(?:reply|respond)(?:\\s+to\\s+(?:that|the\\s+last\\s+message|last\\s+notification|it|them|that\\s+mention))?\\s+(?:saying|with|that|:)\\s*(.+)$",
+                    RegexOption.IGNORE_CASE
+                ).find(trimmed)!!.groupValues[1].trim()
+                ParsedSystemCommand(SystemIntentKind.REPLY_NOTIFICATION, replyBody)
             }
             Regex("^(?:please\\s+)?(?:run\\s+(?:full\\s+|system\\s+)?diagnostics|check\\s+(?:my\\s+)?(?:sensors|compass|heading|ram|memory\\s+and\\s+storage|storage|neural\\s+core|model\\s+size)|what\\s+(?:direction|way)\\s+am\\s+i\\s+facing|how\\s+(?:much\\s+storage|big)\\s+(?:is|are)\\s+zyrax'?s?\\s*(?:neural|models?|app)?|neural\\s+core\\s+status)$", RegexOption.IGNORE_CASE).matches(lower) -> {
                 ParsedSystemCommand(SystemIntentKind.SYSTEM_DIAGNOSTICS, trimmed)

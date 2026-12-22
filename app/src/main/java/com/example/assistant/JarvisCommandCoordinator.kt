@@ -181,6 +181,12 @@ class JarvisCommandCoordinator(
     private var pendingMessageSession: PendingMessageSession? = null
 
     @Volatile
+    private var lastProactiveAlertAtMs: Long = 0L
+
+    @Volatile
+    private var pendingClarificationSession: PendingClarificationSession? = null
+
+    @Volatile
     private var pendingUnlockSession: PendingUnlockSession? = null
 
     @Volatile
@@ -508,6 +514,11 @@ class JarvisCommandCoordinator(
                 )
             }
         )
+        NotificationVaultBridge.onProactiveMessage = { incoming ->
+            scope.launch {
+                handleProactiveNotification(incoming)
+            }
+        }
     }
 
     fun abortAllPendingActions() {
@@ -521,6 +532,7 @@ class JarvisCommandCoordinator(
         pendingMusicSession = null
         pendingPluginConnectSession = null
         pendingPluginActionDraft = null
+        pendingClarificationSession = null
         awaitingWebsiteLinkFor = null
         _pendingConfirmationSummary.value = null
         _aiHudHeadline.value = null
@@ -591,7 +603,7 @@ class JarvisCommandCoordinator(
         }
 
         val normalizedWrapUp = lower.replace(Regex("[!?.,]+$"), "").trim()
-        if (pendingMessageSession == null && pendingUnlockSession == null && pendingInstallSession == null && pendingMusicSession == null && pendingPluginConnectSession == null && pendingPluginActionDraft == null && awaitingWebsiteLinkFor == null && normalizedWrapUp in setOf(
+        if (pendingMessageSession == null && pendingUnlockSession == null && pendingInstallSession == null && pendingMusicSession == null && pendingPluginConnectSession == null && pendingPluginActionDraft == null && pendingClarificationSession == null && awaitingWebsiteLinkFor == null && normalizedWrapUp in setOf(
                 "that's all", "thats all", "that will be all", "nothing else",
                 "thank you zyrax", "thanks zyrax", "bye zyrax", "goodbye zyrax",
                 "stop listening", "go to standby", "you can sleep"
@@ -761,9 +773,77 @@ class JarvisCommandCoordinator(
                 _pendingConfirmationSummary.value = null
             }
 
+            // 0g. Pending smart clarification session (slot filling when user gave an ambiguous/incomplete command)
+            var effectivePrompt = prompt
+            val activeClarify = pendingClarificationSession
+            if (activeClarify != null && System.currentTimeMillis() - activeClarify.createdAtMs < 120_000L) {
+                when (val resolution = ZyraxConversationBrain.resolveClarificationTurn(activeClarify, prompt)) {
+                    is ClarificationResolution.Cancelled -> {
+                        pendingClarificationSession = null
+                        _pendingConfirmationSummary.value = null
+                        updateTaskProgress(TaskStage.COMPLETED, "Cancelled", resolution.reply, autoClear = true)
+                        finishDirectReply(resolution.reply, "Cancelled", currentSettings, fromVoice, followUpListen = false)
+                        return@launch
+                    }
+                    is ClarificationResolution.FollowUpNeeded -> {
+                        pendingClarificationSession = resolution.updatedSession
+                        _pendingConfirmationSummary.value = resolution.question
+                        updateTaskProgress(TaskStage.UNDERSTANDING, "Clarifying", resolution.question.take(64))
+                        finishDirectReply(resolution.question, "Need Clarification", currentSettings, fromVoice, followUpListen = true)
+                        return@launch
+                    }
+                    is ClarificationResolution.Complete -> {
+                        pendingClarificationSession = null
+                        _pendingConfirmationSummary.value = null
+                        effectivePrompt = resolution.rewrittenCommand
+                        runCatching { localRepo.logAiActivity("CLARIFIED_COMMAND", "${activeClarify.originalPrompt} -> $effectivePrompt") }
+                    }
+                    is ClarificationResolution.UnrelatedPassThrough -> {
+                        pendingClarificationSession = null
+                        _pendingConfirmationSummary.value = null
+                    }
+                }
+            } else if (pendingClarificationSession != null) {
+                pendingClarificationSession = null
+                _pendingConfirmationSummary.value = null
+            }
+
+            // 0h. Smart Conversation Brain: classify Question / Statement / Command / Multi-Step / Unclear
+            val brainAnalysis = ZyraxConversationBrain.analyze(
+                rawInput = effectivePrompt,
+                lastContact = lastInteractedContact,
+                lastNotificationSender = NotificationVaultBridge.getFreshLastNotifiedThread()?.title
+            )
+            if (brainAnalysis.auditCategory == "AUDIT_REPORT") {
+                val report = ZyraxConversationBrain.buildAuditSummary()
+                updateTaskProgress(TaskStage.COMPLETED, "Audit Report", "10,800 cases audited", autoClear = true)
+                finishDirectReply(report, "Reliability Audit", currentSettings, fromVoice, followUpListen = false)
+                return@launch
+            }
+            if (brainAnalysis.type == UtteranceType.UNCLEAR_NEEDS_CLARIFICATION && brainAnalysis.clarification != null) {
+                pendingClarificationSession = brainAnalysis.clarification
+                val q = brainAnalysis.clarificationQuestion ?: "Could you clarify what you'd like me to do?"
+                _pendingConfirmationSummary.value = q
+                runCatching { localRepo.logAiActivity("CLARIFY_ASKED", "${brainAnalysis.auditCategory}: $prompt") }
+                updateTaskProgress(TaskStage.UNDERSTANDING, "Need Clarification", q.take(64))
+                finishDirectReply(q, "Clarify Request", currentSettings, fromVoice, followUpListen = true)
+                return@launch
+            }
+            if (brainAnalysis.type == UtteranceType.STATEMENT && brainAnalysis.isMemoryStatement) {
+                runCatching { localRepo.logAiActivity("MEMORY_STATEMENT", effectivePrompt.take(180)) }
+            }
+            val routedPrompt = if (
+                brainAnalysis.type == UtteranceType.COMMAND ||
+                brainAnalysis.type == UtteranceType.MULTI_STEP_TASK
+            ) {
+                brainAnalysis.normalizedCommand.ifBlank { effectivePrompt }
+            } else {
+                effectivePrompt
+            }
+
             // 1. User supplied a previously requested direct URL
             val pendingSite = awaitingWebsiteLinkFor
-            val suppliedUrl = JarvisSystemAssistant.extractDirectUrlOrDomain(prompt)
+            val suppliedUrl = JarvisSystemAssistant.extractDirectUrlOrDomain(routedPrompt)
             if (pendingSite != null && suppliedUrl != null) {
                 awaitingWebsiteLinkFor = null
                 updateTaskProgress(TaskStage.EXECUTING, "Opening Chrome", suppliedUrl)
@@ -780,7 +860,7 @@ class JarvisCommandCoordinator(
 
             // 1a. Saved Voice Macro / Routine fast dispatch
             if (executingMacroDepth == 0) {
-                val matchedMacro = credentialStore.findMatchingVoiceMacro(prompt)
+                val matchedMacro = credentialStore.findMatchingVoiceMacro(routedPrompt)
                 if (matchedMacro != null) {
                     val macroOutcome = executeVoiceMacro(matchedMacro, currentSettings, fromVoice)
                     updateTaskProgress(
@@ -795,7 +875,9 @@ class JarvisCommandCoordinator(
             }
 
             // 1b. Smart Plugin Hub routing (checks connected plugins or offers 1-tap connect for Gmail, GitHub, etc.)
-            val pluginOutcome = tryHandlePluginIntent(prompt, currentSettings)
+            val pluginOutcome = if (brainAnalysis.type != UtteranceType.STATEMENT) {
+                tryHandlePluginIntent(routedPrompt, currentSettings)
+            } else null
             if (pluginOutcome != null) {
                 updateTaskProgress(
                     if (pluginOutcome.success) TaskStage.COMPLETED else TaskStage.FAILED,
@@ -807,8 +889,10 @@ class JarvisCommandCoordinator(
                 return@launch
             }
 
-            // 2. Deterministic direct command routing (mode switch, apps, Play Store, notifications, news, messaging, social, settings)
-            val directMatch = tryHandleDirectCommand(prompt, currentSettings, fromVoice)
+            // 2. Deterministic direct command routing (skip pure conversational statements so we never trigger accidental actions)
+            val directMatch = if (brainAnalysis.type != UtteranceType.STATEMENT) {
+                tryHandleDirectCommand(routedPrompt, currentSettings, fromVoice)
+            } else null
             if (directMatch != null) {
                 updateTaskProgress(
                     if (directMatch.success) TaskStage.COMPLETED else TaskStage.FAILED,
@@ -1767,6 +1851,18 @@ class JarvisCommandCoordinator(
                     stepLabel = res.label
                     stepDetail = res.reply
                 }
+                SystemIntentKind.DELETE_MESSAGE -> {
+                    val res = handleDeleteMessage(cmd.primaryArg, cmd.secondaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
+                SystemIntentKind.REPLY_NOTIFICATION -> {
+                    val res = handleReplyLastNotification(cmd.primaryArg)
+                    stepOk = res.success
+                    stepLabel = res.label
+                    stepDetail = res.reply
+                }
                 else -> {
                     if ((cmd.kind == SystemIntentKind.SIGNIN_ASSIST || cmd.kind == SystemIntentKind.SIGNUP_ASSIST) &&
                         !verifyOwnerLockIfNeeded(currentSettings, fromVoice, "credential form filling")
@@ -2147,9 +2243,10 @@ class JarvisCommandCoordinator(
     }
 
     private fun resolveContactDisplayAliases(contactQuery: String): List<String> {
-        val baseAliases = ScreenNodeMatcher.expandContactAliases(contactQuery)
+        val baseAliases = (ScreenNodeMatcher.expandContactAliases(contactQuery) +
+            ZyraxReliabilityCore.expandRelationshipAliases(contactQuery)).distinct()
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-            return baseAliases.take(6)
+            return baseAliases.take(8)
         }
         val extra = linkedSetOf<String>()
         val normalizedTargets = baseAliases.map { ScreenNodeMatcher.normalizeForMatch(it) }.filter { it.isNotBlank() }.toSet()
@@ -2166,7 +2263,11 @@ class JarvisCommandCoordinator(
                 while (cursor.moveToNext() && extra.size < 6) {
                     val display = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty().trim() else ""
                     val contactId = if (idIdx >= 0) cursor.getString(idIdx).orEmpty() else ""
-                    if (display.isNotBlank() && ScreenNodeMatcher.scoreContactMatch(display, contactQuery) <= 14) {
+                    if (display.isNotBlank() && (
+                            ScreenNodeMatcher.scoreContactMatch(display, contactQuery) <= 14 ||
+                                ZyraxReliabilityCore.matchesContactAlias(contactQuery, display)
+                            )
+                    ) {
                         extra.add(display)
                     }
                     if (contactId.isNotBlank() && extra.size < 6) {
@@ -3386,10 +3487,13 @@ class JarvisCommandCoordinator(
                 SystemIntentKind.HISTORY_RECALL -> handleHistoryRecall(parsed.primaryArg, parsed.secondaryArg, currentSettings, fromVoice)
                 SystemIntentKind.SCAN_MODELS -> handleScanModels()
                 SystemIntentKind.OMNI_CORE -> handleOmniCoreCommand(parsed.primaryArg, parsed.secondaryArg)
+                SystemIntentKind.DELETE_MESSAGE -> handleDeleteMessage(parsed.primaryArg, parsed.secondaryArg)
+                SystemIntentKind.REPLY_NOTIFICATION -> handleReplyLastNotification(parsed.primaryArg)
                 else -> {
                     val a11yConnected = JarvisAccessibilityClient.ensureConnected(context)
                     val beforePkg = if (a11yConnected) JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty() else ""
-                    val omniState = omniCoreRepository?.current
+                    val omniRepo = omniCoreRepository
+                    val omniState = omniRepo?.current
                     val isMutatingAction = parsed.kind in setOf(
                         SystemIntentKind.SEND_SMS, SystemIntentKind.SEND_EMAIL, SystemIntentKind.TEXT_CONTACT,
                         SystemIntentKind.SOCIAL_ACTION, SystemIntentKind.TYPE_TEXT, SystemIntentKind.TAP_TEXT,
@@ -3397,26 +3501,26 @@ class JarvisCommandCoordinator(
                         SystemIntentKind.SIGNUP_ASSIST, SystemIntentKind.LONG_PRESS_TEXT, SystemIntentKind.DOUBLE_TAP_TEXT,
                         SystemIntentKind.DRAG_DROP, SystemIntentKind.SHARE_TO_APP, SystemIntentKind.PERFORM_GESTURE
                     )
-                    if (omniState != null && isMutatingAction && omniState.panicLockdown) {
-                        omniCoreRepository?.logAudit(104, "FIREWALL", "Blocked (${parsed.kind})", "Panic Lockdown active", allowed = false)
+                    if (omniRepo != null && omniState != null && isMutatingAction && omniState.panicLockdown) {
+                        omniRepo.logAudit(104, "FIREWALL", "Blocked (${parsed.kind})", "Panic Lockdown active", allowed = false)
                         return DirectCommandOutcome(
                             "Blocked ${parsed.kind.name} because Panic Lockdown is engaged. Say 'release panic lockdown' to resume.",
                             "Panic Lockdown",
                             false
                         )
                     }
-                    if (omniState != null && isMutatingAction && beforePkg.isNotBlank() &&
-                        omniCoreRepository?.canAutomatePackage(beforePkg, requiresWrite = true) == false
+                    if (omniRepo != null && omniState != null && isMutatingAction && beforePkg.isNotBlank() &&
+                        !omniRepo.canAutomatePackage(beforePkg, requiresWrite = true)
                     ) {
-                        omniCoreRepository?.logAudit(108, "FIREWALL", "Blocked $beforePkg", "Action ${parsed.kind}", allowed = false)
+                        omniRepo.logAudit(108, "FIREWALL", "Blocked $beforePkg", "Action ${parsed.kind}", allowed = false)
                         return DirectCommandOutcome(
                             "Blocked action inside $beforePkg by your Per-App Permission Firewall.",
                             "App Firewall",
                             false
                         )
                     }
-                    if (omniState != null && isMutatingAction && omniState.dryRunMode) {
-                        omniCoreRepository?.logAudit(105, "DRY_RUN", "Preview ${parsed.kind}", parsed.primaryArg.take(120), allowed = true)
+                    if (omniRepo != null && omniState != null && isMutatingAction && omniState.dryRunMode) {
+                        omniRepo.logAudit(105, "DRY_RUN", "Preview ${parsed.kind}", parsed.primaryArg.take(120), allowed = true)
                         return DirectCommandOutcome(
                             "Dry-Run preview: would run ${parsed.kind.name} (${parsed.primaryArg.take(80)}) on ${beforePkg.ifBlank { "current app" }}. Turn off Dry-Run to execute.",
                             "Dry-Run Preview",
@@ -3635,6 +3739,12 @@ class JarvisCommandCoordinator(
         onPartialToken: (String) -> Unit
     ): JarvisAiResult {
         val resolvedPrimary = AiModelOption.normalizeModelId(primaryModelId)
+        val safePrompt = ZyraxReliabilityCore.redactSecrets(userPrompt)
+        val safeSnapshot = snapshot.copy(
+            activeScreenSummary = snapshot.activeScreenSummary?.let { ZyraxReliabilityCore.redactSecrets(it) },
+            deviceKnowledgeSummary = snapshot.deviceKnowledgeSummary?.let { ZyraxReliabilityCore.redactSecrets(it) },
+            internetSearchContext = snapshot.internetSearchContext?.let { ZyraxReliabilityCore.redactSecrets(it) }
+        )
         val fallbackChain = buildList {
             if (resolvedPrimary != "deepseek-ai/deepseek-v3.2") {
                 add("deepseek-ai/deepseek-v3.2" to "DeepSeek V3.2 (671B)")
@@ -3655,11 +3765,11 @@ class JarvisCommandCoordinator(
         if (fallbackChain.isEmpty()) {
             return withTimeoutOrNull(primaryTotalWaitMs) {
                 nimClient.chatWithStreaming(
-                    userPrompt = userPrompt,
+                    userPrompt = safePrompt,
                     modelId = resolvedPrimary,
                     history = history,
                     memories = memories,
-                    snapshot = snapshot,
+                    snapshot = safeSnapshot,
                     maxTokens = maxTokens,
                     compactPrompt = compactPrompt,
                     fastConversational = fastConversational,
@@ -3673,11 +3783,11 @@ class JarvisCommandCoordinator(
             val primaryJob = async {
                 withTimeoutOrNull(primaryTotalWaitMs) {
                     nimClient.chatWithStreaming(
-                        userPrompt = userPrompt,
+                        userPrompt = safePrompt,
                         modelId = resolvedPrimary,
                         history = history,
                         memories = memories,
-                        snapshot = snapshot,
+                        snapshot = safeSnapshot,
                         maxTokens = maxTokens,
                         compactPrompt = compactPrompt,
                         fastConversational = fastConversational,
@@ -5876,6 +5986,179 @@ class JarvisCommandCoordinator(
                 )
             }
         }
+    }
+
+    private suspend fun handleProactiveNotification(incoming: CapturedNotification) {
+        val repo = omniCoreRepository
+        if (repo?.current?.panicLockdown == true) return
+        val now = System.currentTimeMillis()
+        // Rate-limit proactive voice announcements (at least 18s apart) unless it's a direct @mention
+        if (!incoming.isMentionForOwner && (now - lastProactiveAlertAtMs) < 18_000L) return
+        lastProactiveAlertAtMs = now
+
+        val headsetConnected = ZyraxReliabilityCore.isHeadsetConnected(context)
+        val safeText = ZyraxReliabilityCore.maskOtpForSpeaker(
+            ZyraxReliabilityCore.redactSecrets(incoming.text.take(120)),
+            headsetConnected = headsetConnected
+        )
+        val promptLine = when {
+            incoming.isMissedCall -> "Missed call from ${incoming.title}. Want me to call them back or send a text?"
+            incoming.isMentionForOwner && incoming.isGroupConversation -> {
+                val grp = incoming.conversationTitle.ifBlank { incoming.appLabel }
+                val replyHint = if (incoming.canInlineReply) " Say 'reply saying ...' to answer." else ""
+                "You were mentioned by ${incoming.title} in $grp: $safeText.$replyHint"
+            }
+            incoming.isGroupConversation -> {
+                val grp = incoming.conversationTitle.ifBlank { incoming.appLabel }
+                "New message in $grp from ${incoming.title}: $safeText."
+            }
+            else -> {
+                val replyHint = if (incoming.canInlineReply) " Want me to reply?" else ""
+                "New ${incoming.appLabel} message from ${incoming.title}: $safeText.$replyHint"
+            }
+        }
+        runCatching {
+            localRepo.logAiActivity("PROACTIVE_ALERT", "${incoming.appLabel} / ${incoming.title}: $safeText")
+        }
+        val (awake, _) = ZyraxReliabilityCore.isScreenAwakeAndUnlocked(context)
+        if (awake && (incoming.isMentionForOwner || incoming.isMissedCall || headsetConnected)) {
+            runCatching {
+                voiceEngine.speak(promptLine, followUpListen = incoming.canInlineReply)
+            }
+        }
+    }
+
+    private suspend fun handleDeleteMessage(mode: String, target: String): DirectCommandOutcome {
+        val repo = omniCoreRepository
+        if (repo?.current?.panicLockdown == true) {
+            repo.logAudit(104, "FIREWALL", "Blocked DELETE_MESSAGE", "Panic Lockdown active", allowed = false)
+            return DirectCommandOutcome(
+                "Blocked deleting messages because Panic Lockdown is engaged (${ZyraxFailureCode.SAFETY_BLOCKED.code}).",
+                "Panic Lockdown",
+                false
+            )
+        }
+        if (repo?.current?.dryRunMode == true) {
+            repo.logAudit(105, "DRY_RUN", "Preview DELETE_MESSAGE", "$mode ${target.take(60)}", allowed = true)
+            return DirectCommandOutcome(
+                "Dry-Run preview: would delete ${mode.ifBlank { "sent" }} message${if (target.isNotBlank()) " ($target)" else ""}. Turn off Dry-Run to execute.",
+                "Dry-Run Preview",
+                true
+            )
+        }
+        val (ready, readyReason) = ZyraxReliabilityCore.isScreenAwakeAndUnlocked(context)
+        val a11yOk = JarvisAccessibilityClient.ensureConnected(context)
+
+        if (mode.equals("pending", ignoreCase = true) || mode.equals("draft", ignoreCase = true)) {
+            val hadSession = pendingMessageSession != null
+            pendingMessageSession = null
+            _pendingConfirmationSummary.value = null
+            val clearedBox = if (a11yOk && ready) {
+                JarvisAccessibilityClient.performTextEditing(context, "clear")
+            } else {
+                null
+            }
+            return when {
+                clearedBox?.success == true && hadSession -> DirectCommandOutcome(
+                    "Cancelled your pending ZYRAX draft and cleared the message input box.",
+                    "Draft Deleted",
+                    true
+                )
+                clearedBox?.success == true -> DirectCommandOutcome(
+                    "Cleared the active message input box on screen.",
+                    "Draft Cleared",
+                    true
+                )
+                hadSession -> DirectCommandOutcome(
+                    "Cancelled your pending ZYRAX message draft before sending.",
+                    "Pending Cancelled",
+                    true
+                )
+                !ready -> DirectCommandOutcome(
+                    "No ZYRAX draft was pending, and I can't clear an app input box right now: $readyReason.",
+                    "Cannot Clear Draft",
+                    false
+                )
+                !a11yOk -> DirectCommandOutcome(
+                    "No ZYRAX draft was pending. Enable Screen Helper (${ZyraxFailureCode.NO_ACCESSIBILITY.code}) so I can clear another app's text box.",
+                    "Screen Helper Needed",
+                    false
+                )
+                else -> DirectCommandOutcome(
+                    "There is no pending draft or active message box to clear right now.",
+                    "Nothing to Clear",
+                    false
+                )
+            }
+        }
+
+        // Sent message deletion / unsend requires live Accessibility on an unlocked screen inside the target chat
+        if (!ready) {
+            return DirectCommandOutcome(
+                "I can't delete a sent message right now: $readyReason.",
+                "Delete Blocked",
+                false
+            )
+        }
+        if (!a11yOk) {
+            return DirectCommandOutcome(
+                "Enable Screen Helper first (${ZyraxFailureCode.NO_ACCESSIBILITY.code}) so I can open the message options menu.",
+                "Screen Helper Needed",
+                false
+            )
+        }
+        val fgPkg = JarvisAccessibilityClient.activeForegroundPackage(context).orEmpty()
+        if (repo != null && fgPkg.isNotBlank() && !repo.canAutomatePackage(fgPkg, requiresWrite = true)) {
+            repo.logAudit(108, "FIREWALL", "Blocked DELETE_MESSAGE in $fgPkg", target, allowed = false)
+            return DirectCommandOutcome(
+                "Blocked deleting inside $fgPkg by your Per-App Permission Firewall (${ZyraxFailureCode.SAFETY_BLOCKED.code}).",
+                "App Firewall",
+                false
+            )
+        }
+        val targetLabel = if (target.isNotBlank()) " for $target" else ""
+        val deleteTap = JarvisAccessibilityClient.clickNodeByTextSmart(context, "Delete for everyone", allowAutoScroll = false)
+            .takeIf { it.success }
+            ?: JarvisAccessibilityClient.clickNodeByTextSmart(context, "Unsend", allowAutoScroll = false).takeIf { it.success }
+            ?: JarvisAccessibilityClient.clickNodeByTextSmart(context, "Delete message", allowAutoScroll = false).takeIf { it.success }
+        return if (deleteTap != null) {
+            DirectCommandOutcome(
+                "Tapped '${deleteTap.message}'$targetLabel — verify the confirmation dialog to finish deleting.",
+                "Delete Initiated",
+                true
+            )
+        } else {
+            DirectCommandOutcome(
+                "I couldn't confirm a Delete/Unsend button on screen right now (${ZyraxFailureCode.UNSUPPORTED_BY_APP.code}). Open the chat and long-press the specific message first, then say 'delete message' again.",
+                "Delete Needs Selection",
+                false
+            )
+        }
+    }
+
+    private fun handleReplyLastNotification(replyText: String): DirectCommandOutcome {
+        val repo = omniCoreRepository
+        if (repo?.current?.panicLockdown == true) {
+            repo.logAudit(104, "FIREWALL", "Blocked REPLY_NOTIFICATION", "Panic Lockdown active", allowed = false)
+            return DirectCommandOutcome(
+                "Blocked replying because Panic Lockdown is engaged (${ZyraxFailureCode.SAFETY_BLOCKED.code}).",
+                "Panic Lockdown",
+                false
+            )
+        }
+        if (repo?.current?.dryRunMode == true) {
+            repo.logAudit(105, "DRY_RUN", "Preview REPLY_NOTIFICATION", replyText.take(80), allowed = true)
+            return DirectCommandOutcome(
+                "Dry-Run preview: would reply inline with \"$replyText\". Turn off Dry-Run to send.",
+                "Dry-Run Preview",
+                true
+            )
+        }
+        val (ok, msg) = NotificationVaultBridge.sendReplyToLastNotification(context, replyText)
+        if (ok) {
+            repo?.logAudit(109, "MESSAGING", "Inline Notification Reply", replyText.take(80), allowed = true)
+        }
+        return DirectCommandOutcome(msg, if (ok) "Inline Reply Sent" else "Reply Unavailable", ok)
     }
 
     fun runCouncilDebateAsync(question: String) {

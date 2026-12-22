@@ -18,6 +18,7 @@ import com.example.R
 object JarvisNotificationHelper {
     const val VOICE_CHANNEL_ID = "jarvis_voice_listener_channel"
     const val ALERTS_CHANNEL_ID = "jarvis_market_alerts_channel"
+    const val ALARMS_CHANNEL_ID = "jarvis_guaranteed_alarms_channel"
     const val VOICE_NOTIFICATION_ID = 1001
 
     fun ensureChannels(context: Context) {
@@ -38,8 +39,26 @@ object JarvisNotificationHelper {
             ).apply {
                 description = context.getString(R.string.market_alerts_channel_desc)
             }
+            val alarmUri = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM)
+                ?: android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)
+            val alarmAudioAttrs = android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_ALARM)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val alarmsChannel = NotificationChannel(
+                ALARMS_CHANNEL_ID,
+                "ZYRAX Guaranteed Alarms",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "High-priority backup alarms fired reliably even in Doze mode"
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 600, 300, 600, 300, 800)
+                setSound(alarmUri, alarmAudioAttrs)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
             nm.createNotificationChannel(voiceChannel)
             nm.createNotificationChannel(alertsChannel)
+            nm.createNotificationChannel(alarmsChannel)
         }
     }
 
@@ -132,5 +151,41 @@ object JarvisNotificationHelper {
         runCatching {
             NotificationManagerCompat.from(context).notify(RESUME_LISTENER_NOTIFICATION_ID, notification)
         }
+    }
+
+    fun postGuaranteedAlarm(context: Context, label: String, timeText: String) {
+        ensureChannels(context)
+        val nm = NotificationManagerCompat.from(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        val alarmId = 70_000 + ((label.hashCode() and 0x7FFF) % 1000)
+        val openIntent = PendingIntent.getActivity(
+            context,
+            alarmId,
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val alarmUri = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM)
+            ?: android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)
+        val title = if (timeText.isNotBlank()) "Alarm • $timeText" else "ZYRAX Alarm"
+        val notification = NotificationCompat.Builder(context, ALARMS_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(label)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setSound(alarmUri)
+            .setVibrate(longArrayOf(0, 600, 300, 600, 300, 800))
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+
+        runCatching { nm.notify(alarmId, notification) }
     }
 }

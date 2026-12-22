@@ -16,7 +16,31 @@ import kotlinx.coroutines.withTimeoutOrNull
 class ScheduledAutomationReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != ScheduledAutomationEngine.ACTION_RUN_SCHEDULED_TASK) return
+        val action = intent?.action ?: return
+        if (action == ZyraxReliabilityCore.ACTION_BACKUP_ALARM_FIRE) {
+            val label = intent.getStringExtra(ZyraxReliabilityCore.EXTRA_ALARM_LABEL).orEmpty().ifBlank { "ZYRAX Alarm" }
+            val timeText = intent.getStringExtra(ZyraxReliabilityCore.EXTRA_ALARM_TIME_TEXT).orEmpty()
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val wakeLock = runCatching {
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JarvisAI::GuaranteedAlarmWake")?.apply {
+                    setReferenceCounted(false)
+                    acquire(15_000L)
+                }
+            }.getOrNull()
+            try {
+                com.example.voice.JarvisNotificationHelper.postGuaranteedAlarm(context, label, timeText)
+                val app = context.applicationContext as? JarvisApplication
+                if (app != null && pm?.isInteractive == true) {
+                    val spoken = if (timeText.isNotBlank()) "Alarm for $timeText: $label." else "Alarm ringing: $label."
+                    runCatching { app.voiceEngine.speak(spoken, followUpListen = false) }
+                }
+            } finally {
+                runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+            }
+            return
+        }
+
+        if (action != ScheduledAutomationEngine.ACTION_RUN_SCHEDULED_TASK) return
         val taskId = intent.getLongExtra(ScheduledAutomationEngine.EXTRA_TASK_ID, -1L)
         if (taskId <= 0L) return
 
