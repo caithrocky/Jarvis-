@@ -4027,8 +4027,30 @@ object JarvisSystemAssistant {
                 ParsedSystemCommand(SystemIntentKind.SCAN_MODELS)
             }
             // Omni-Core 108 Suite voice triggers
-            Regex("^(?:please\\s+)?(?:open|show|launch)\\s+(?:omni[\\s-]?core|all\\s+108\\s+features|security\\s+center)$", RegexOption.IGNORE_CASE).matches(lower) -> {
+            Regex("^(?:please\\s+)?(?:open|show|launch)\\s+(?:omni[\\s-]?core|omega(?:\\s+suite)?|all\\s+(?:108|520|628)\\s+features|security\\s+center)$", RegexOption.IGNORE_CASE).matches(lower) -> {
                 ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "open", "all")
+            }
+            Regex("^(?:please\\s+)?(?:state\\s+of\\s+zyrax|zyrax\\s+health\\s+report)$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "state_of_zyrax")
+            }
+            Regex("^(?:please\\s+)?(?:generate|make)\\s+(?:a\\s+)?(?:strong\\s+)?passphrase$", RegexOption.IGNORE_CASE).matches(lower) -> {
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "passphrase")
+            }
+            Regex("^(?:please\\s+)?(?:clean|scrub)\\s+(?:tracking\\s+)?(?:url|link)\\s+(.+)$", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) -> {
+                val url = Regex("^(?:please\\s+)?(?:clean|scrub)\\s+(?:tracking\\s+)?(?:url|link)\\s+(.+)$", RegexOption.IGNORE_CASE).find(trimmed)!!.groupValues[1].trim()
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "clean_url", url)
+            }
+            Regex("^(?:please\\s+)?(?:morse\\s+code|encode\\s+morse)\\s+(.+)$", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) -> {
+                val txt = Regex("^(?:please\\s+)?(?:morse\\s+code|encode\\s+morse)\\s+(.+)$", RegexOption.IGNORE_CASE).find(trimmed)!!.groupValues[1].trim()
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "morse", txt)
+            }
+            Regex("^(?:please\\s+)?(?:nato\\s+spell|spell\\s+in\\s+nato)\\s+(.+)$", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) -> {
+                val txt = Regex("^(?:please\\s+)?(?:nato\\s+spell|spell\\s+in\\s+nato)\\s+(.+)$", RegexOption.IGNORE_CASE).find(trimmed)!!.groupValues[1].trim()
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "nato", txt)
+            }
+            Regex("^(?:please\\s+)?(?:barbell\\s+plates?|plates?)\\s+(?:for\\s+)?(\\d+(?:\\.\\d+)?)\\s*(?:kg)?$", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+                val kg = Regex("(\\d+(?:\\.\\d+)?)").find(lower)?.groupValues?.getOrNull(1) ?: "60"
+                ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "plates", kg)
             }
             Regex("^(?:engage|turn\\s+on|activate|enable)\\s+panic\\s+(?:lockdown|mode)$|^panic\\s+lockdown$", RegexOption.IGNORE_CASE).matches(lower) -> {
                 ParsedSystemCommand(SystemIntentKind.OMNI_CORE, "panic_on")

@@ -1815,7 +1815,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openOmniCore(tabIndex: Int = 0) {
-        _uiState.update { it.copy(omniCoreInitialTab = tabIndex.coerceIn(0, 3)) }
+        _uiState.update { it.copy(omniCoreInitialTab = tabIndex.coerceIn(0, 4)) }
         navigateTo(JarvisSection.OMNI_CORE)
     }
 

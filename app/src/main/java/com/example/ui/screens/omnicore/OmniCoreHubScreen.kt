@@ -69,8 +69,10 @@ fun OmniCoreHubScreen(
     onShowMessage: (String) -> Unit
 ) {
     val state by repo.state.collectAsStateWithLifecycle()
-    var activeTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
-    val tabs = listOf("Catalog 108", "Quant & Finance", "Auto & Security", "Life & Memory")
+    var activeTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 4)) }
+    val tabs = listOf("Omega 520", "Catalog 108", "Quant & Finance", "Auto & Security", "Life & Memory")
+    val totalCount = com.example.omnicore.OmegaCatalog.TOTAL_COMBINED_COUNT
+    val activeCount = totalCount - state.disabledFeatureIds.size
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Compact header status strip
@@ -86,13 +88,13 @@ fun OmniCoreHubScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Omni-Core 108 Suite",
+                        text = "Omni-Core 628 Suite",
                         style = MaterialTheme.typography.titleMedium,
                         color = ArcCyan,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${state.activeFeatureCount} / ${OmniFeatureCatalog.ALL.size} modules active • " +
+                        text = "$activeCount / $totalCount modules active • " +
                             (if (state.panicLockdown) "PANIC LOCKDOWN" else if (state.dryRunMode) "DRY-RUN PREVIEW" else "LIVE GUARDED"),
                         style = MaterialTheme.typography.bodySmall,
                         color = if (state.panicLockdown) WarningAmber else ProfitEmerald
@@ -124,7 +126,12 @@ fun OmniCoreHubScreen(
         }
 
         when (activeTab) {
-            0 -> OmniCoreCatalogTab(
+            0 -> OmegaSuitePanel(
+                repo = repo,
+                state = state,
+                onShowMessage = onShowMessage
+            )
+            1 -> OmniCoreCatalogTab(
                 disabledIds = state.disabledFeatureIds,
                 onToggleFeature = repo::setFeatureEnabled,
                 onLaunchFeature = { spec ->
@@ -132,23 +139,23 @@ fun OmniCoreHubScreen(
                         "vision_launch" -> onOpenVisionEyes()
                         "hyperlab_research" -> onOpenHyperLab(1)
                         "interpreter" -> onOpenHyperLab(3)
-                        "quant_calc", "pine_validator", "trade_journal", "backtest", "greeks", "finance_ledger" -> activeTab = 1
+                        "quant_calc", "pine_validator", "trade_journal", "backtest", "greeks", "finance_ledger" -> activeTab = 2
                         "rules_engine", "geofence", "routines", "notif_digest", "vip_bypass", "file_sorter",
                         "missed_call", "macro_tool", "msg_composer", "msg_schedule", "social_planner",
                         "home_assistant", "hardware_bridge", "obd_decoder", "nfc_beam", "pkce_tool",
                         "encrypted_vault", "phishing", "audit_log", "security_controls", "checkpoints",
-                        "app_firewall" -> activeTab = 2
-                        else -> activeTab = 3
+                        "app_firewall" -> activeTab = 3
+                        else -> activeTab = 4
                     }
                 },
                 onRunVoiceCommand = onRunVoiceCommand
             )
-            1 -> OmniCoreQuantFinancePanel(
+            2 -> OmniCoreQuantFinancePanel(
                 repo = repo,
                 state = state,
                 onShowMessage = onShowMessage
             )
-            2 -> OmniCoreAutomationSecurityPanel(
+            3 -> OmniCoreAutomationSecurityPanel(
                 repo = repo,
                 state = state,
                 httpClient = httpClient,

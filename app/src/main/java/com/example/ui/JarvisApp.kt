@@ -279,7 +279,7 @@ fun JarvisApp(viewModel: JarvisViewModel) {
             DrawerNavItem(JarvisSection.VISION, "ZYRAX Vision Eyes", "Live AR camera & NVIDIA multimodal AI", Icons.Filled.Visibility),
             DrawerNavItem(JarvisSection.HYPER_LAB, "Hyper-Lab OS", "Council • Research • Binaural • GPS • QR • Quant", Icons.Filled.Science),
             DrawerNavItem(JarvisSection.MEMORY_GRAPH, "Memory & Missions", "${memories.size} facts • Clipboard radar • Schedules", Icons.Filled.Psychology),
-            DrawerNavItem(JarvisSection.OMNI_CORE, "Omni-Core 108 Suite", "All 108 modules • Quant • Security • Life", Icons.Filled.AutoAwesome),
+            DrawerNavItem(JarvisSection.OMNI_CORE, "Omni-Core 628 Suite", "All 628 modules • Quant • Dev • Security • Life", Icons.Filled.AutoAwesome),
             DrawerNavItem(JarvisSection.NEURAL_HUB, "Neural Hub", "$coreSize core • $activeMode • Sensors", Icons.Filled.Hub),
             DrawerNavItem(JarvisSection.JARVIS, "Voice Transcript", "Conversation history & memory", Icons.Filled.AutoAwesome),
             DrawerNavItem(
@@ -392,7 +392,7 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                         JarvisSection.VISION -> "ZYRAX Vision Eyes"
                                         JarvisSection.HYPER_LAB -> "ZYRAX Hyper-Lab OS"
                                         JarvisSection.MEMORY_GRAPH -> "Memory & Missions"
-                                        JarvisSection.OMNI_CORE -> "Omni-Core 108 Suite"
+                                        JarvisSection.OMNI_CORE -> "Omni-Core 628 Suite"
                                         JarvisSection.NEURAL_HUB -> "Neural Command Hub"
                                         JarvisSection.VAULT -> "Credentials Vault"
                                         JarvisSection.HISTORY -> "Activity History"

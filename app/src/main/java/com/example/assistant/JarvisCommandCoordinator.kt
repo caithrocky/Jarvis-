@@ -5838,11 +5838,40 @@ class JarvisCommandCoordinator(
                 _navigationEvents.tryEmit(target)
                 DirectCommandOutcome("Opened Omni-Core 108 workspace, Rocky.", "Omni-Core Hub", true)
             }
+            "state_of_zyrax" -> {
+                val report = com.example.omnicore.OmegaLifeHardwareEngines.buildStateOfZyraxReport(repo.current)
+                DirectCommandOutcome(report, "State of Zyrax", true)
+            }
+            "passphrase" -> {
+                val pw = com.example.omnicore.OmegaDevSecurityEngines.generatePassphrase(5)
+                val audit = com.example.omnicore.OmegaDevSecurityEngines.auditPasswordEntropy(pw)
+                repo.logAudit(527, "SECURITY", "Generate Passphrase", "${audit.strength} (${"%.0f".format(audit.entropyBits)} bits)")
+                DirectCommandOutcome("Generated ${audit.strength} passphrase (${"%.0f".format(audit.entropyBits)} bits): $pw", "Passphrase Forge", true)
+            }
+            "clean_url" -> {
+                val cleaned = com.example.omnicore.OmegaDevSecurityEngines.scrubTrackingParams(payload)
+                repo.logAudit(545, "SECURITY", "Scrub URL Trackers", "Cleaned tracking params")
+                DirectCommandOutcome("Cleaned URL: $cleaned", "URL Scrubber", true)
+            }
+            "morse" -> {
+                val m = com.example.omnicore.OmegaLifeHardwareEngines.toMorseCode(payload)
+                DirectCommandOutcome("Morse: $m", "Morse Encoder", true)
+            }
+            "nato" -> {
+                val n = com.example.omnicore.OmegaLifeHardwareEngines.toNatoPhonetic(payload)
+                DirectCommandOutcome("NATO: $n", "NATO Speller", true)
+            }
+            "plates" -> {
+                val kg = payload.toDoubleOrNull() ?: 60.0
+                DirectCommandOutcome(com.example.omnicore.OmegaLifeHardwareEngines.calculateBarbellPlatesKg(kg), "Barbell Plates", true)
+            }
             else -> {
                 _navigationEvents.tryEmit("omni_core")
+                val total = com.example.omnicore.OmegaCatalog.TOTAL_COMBINED_COUNT
+                val active = total - repo.current.disabledFeatureIds.size
                 DirectCommandOutcome(
-                    "Opened Omni-Core Hub with ${repo.current.activeFeatureCount} of 108 modules active.",
-                    "Omni-Core 108",
+                    "Opened Omni-Core 628 Suite with $active of $total modules active.",
+                    "Omni-Core 628",
                     true
                 )
             }
