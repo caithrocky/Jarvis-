@@ -1560,8 +1560,8 @@ class JarvisEngineUnitTest {
             "Hey AI",
             "Yo Chief open YouTube",
             "Xerox what time is it",
-            "Cyrus open Spotify",
-            "Zurich check battery",
+            "Syrax open Spotify",
+            "Zirax check battery",
             "Hey Zyrex",
             "Sir Rex lock screen",
             "Can you Zirex check the news"
@@ -2193,10 +2193,10 @@ class JarvisEngineUnitTest {
     }
 
     @Test
-    fun `speech hypothesis ranker picks action-matching candidate and repairs domain terms`() {
+    fun `speech hypothesis ranker picks higher-confidence candidate and repairs unambiguous brand terms`() {
         val picked = com.example.voice.SpeechHypothesisRanker.pickBestCandidate(
             candidates = listOf("open what's up", "open whatsapp and check trading view"),
-            confidenceScores = floatArrayOf(0.58f, 0.54f),
+            confidenceScores = floatArrayOf(0.54f, 0.72f),
             installedAppNames = listOf("WhatsApp", "TradingView"),
             inStandby = false
         )

@@ -65,6 +65,7 @@ data class JarvisUserSettings(
     val activeOfflineBrainId: String = "lfm25",
     val cognitiveModeId: String = "AUTONOMOUS",
     val selectedLocalVoiceId: String = "",
+    val kokoroServerUrl: String = "",
     val voiceTonePresetId: String = "natural",
     val preferLocalNeuralVoice: Boolean = false,
     val announceIncomingCalls: Boolean = true,
@@ -136,6 +137,7 @@ class JarvisPreferencesRepository(private val context: Context) {
         val ACTIVE_OFFLINE_BRAIN_ID = stringPreferencesKey("active_offline_brain_id")
         val COGNITIVE_MODE_ID = stringPreferencesKey("cognitive_mode_id")
         val SELECTED_LOCAL_VOICE_ID = stringPreferencesKey("selected_local_voice_id")
+        val KOKORO_SERVER_URL = stringPreferencesKey("kokoro_server_url")
         val VOICE_TONE_PRESET_ID = stringPreferencesKey("voice_tone_preset_id")
         val PREFER_LOCAL_NEURAL_VOICE = booleanPreferencesKey("prefer_local_neural_voice")
         val ANNOUNCE_INCOMING_CALLS = booleanPreferencesKey("announce_incoming_calls")
@@ -229,6 +231,7 @@ class JarvisPreferencesRepository(private val context: Context) {
             activeOfflineBrainId = prefs[Keys.ACTIVE_OFFLINE_BRAIN_ID] ?: "lfm25",
             cognitiveModeId = prefs[Keys.COGNITIVE_MODE_ID] ?: "AUTONOMOUS",
             selectedLocalVoiceId = prefs[Keys.SELECTED_LOCAL_VOICE_ID] ?: "",
+            kokoroServerUrl = prefs[Keys.KOKORO_SERVER_URL] ?: "",
             voiceTonePresetId = prefs[Keys.VOICE_TONE_PRESET_ID] ?: "natural",
             preferLocalNeuralVoice = prefs[Keys.PREFER_LOCAL_NEURAL_VOICE] ?: false,
             announceIncomingCalls = prefs[Keys.ANNOUNCE_INCOMING_CALLS] ?: true,
@@ -560,6 +563,12 @@ class JarvisPreferencesRepository(private val context: Context) {
     suspend fun setSelectedLocalVoiceId(voiceId: String) {
         context.jarvisDataStore.edit { prefs ->
             prefs[Keys.SELECTED_LOCAL_VOICE_ID] = voiceId.trim()
+        }
+    }
+
+    suspend fun setKokoroServerUrl(url: String) {
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.KOKORO_SERVER_URL] = url.trim().trimEnd('/')
         }
     }
 

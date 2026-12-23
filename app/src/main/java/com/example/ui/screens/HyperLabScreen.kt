@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.speech.tts.TextToSpeech
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -102,22 +101,6 @@ fun HyperLabScreen(
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 4)) }
     val tabTitles = listOf("Council & Research", "Interpreter", "Binaural & dB", "GPS & QR Forge", "Quant & Crypto")
 
-    // Multi-Locale Interpreter TTS
-    var ttsReady by remember { mutableStateOf(false) }
-    val tts = remember {
-        var instance: TextToSpeech? = null
-        instance = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) ttsReady = true
-        }
-        instance
-    }
-    DisposableEffect(Unit) {
-        onDispose {
-            runCatching { tts.stop() }
-            runCatching { tts.shutdown() }
-        }
-    }
-
     val micPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -187,7 +170,6 @@ fun HyperLabScreen(
                 1 -> item {
                     LiveInterpreterTab(
                         uiState = uiState,
-                        ttsReady = ttsReady,
                         onTranslate = onInterpretPhrase,
                         onSpeakTarget = { text, locale ->
                             val app = context.applicationContext as? com.example.JarvisApplication
@@ -370,7 +352,6 @@ private fun CouncilAndResearchTab(
 @Composable
 private fun LiveInterpreterTab(
     uiState: JarvisUiState,
-    ttsReady: Boolean,
     onTranslate: (String, String) -> Unit,
     onSpeakTarget: (String, Locale) -> Unit
 ) {
@@ -431,7 +412,7 @@ private fun LiveInterpreterTab(
                 Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = { onSpeakTarget(translated, targetLang.second) },
-                    enabled = ttsReady,
+                    enabled = translated.isNotBlank(),
                     colors = ButtonDefaults.buttonColors(containerColor = SoftTurquoise, contentColor = Color(0xFF04101C)),
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                 ) {

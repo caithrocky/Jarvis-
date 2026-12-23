@@ -22,8 +22,6 @@ import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.ContextCompat
 import com.example.assistant.OfflineAssistantEngine
 import com.example.assistant.OfflineModelManager
@@ -143,12 +141,6 @@ class JarvisVoiceEngine(
 
     @Volatile
     private var activeAudioTrack: AudioTrack? = null
-    @Volatile
-    private var localTts: TextToSpeech? = null
-    @Volatile
-    private var localTtsReady = false
-    @Volatile
-    private var localTtsInitStarted = false
     private var activeNeuralJob: Job? = null
     private var streamingSpeechChannel: Channel<StreamingChunk>? = null
     private var streamingSpeechToken: Int = -1
@@ -333,10 +325,11 @@ class JarvisVoiceEngine(
         personality: VoicePersonality,
         speed: Float,
         useNvidiaMagpie: Boolean = true,
-        allowRoboticFallback: Boolean = false,
+        @Suppress("UNUSED_PARAMETER") allowRoboticFallback: Boolean = false,
         localVoiceId: String = selectedLocalVoiceId,
         tonePreset: VoiceTonePreset = voiceTonePreset,
-        preferLocalVoice: Boolean = preferLocalNeuralVoice
+        preferLocalVoice: Boolean = preferLocalNeuralVoice,
+        kokoroServerUrl: String = neuralMp3.kokoroEndpointUrl
     ) {
         if (currentPersonality != personality || (useNvidiaMagpie && !useNeuralNimTts)) {
             magpieBlockedUntilMs = 0L
@@ -350,11 +343,14 @@ class JarvisVoiceEngine(
         selectedLocalVoiceId = localVoiceId
         voiceTonePreset = tonePreset
         preferLocalNeuralVoice = preferLocalVoice
-        runCatching { localTts?.stop() }
+        neuralMp3.kokoroEndpointUrl = kokoroServerUrl.trim().trimEnd('/')
         if (_availableLocalVoices.value.isEmpty()) {
             _availableLocalVoices.value = NeuralVoiceCatalog.toInstalledVoiceOptions()
         }
     }
+
+    suspend fun testKokoroEndpoint(url: String): Pair<Boolean, String> =
+        neuralMp3.testKokoroServer(url)
 
     fun refreshLocalVoices() {
         _availableLocalVoices.value = NeuralVoiceCatalog.toInstalledVoiceOptions()
@@ -397,42 +393,21 @@ class JarvisVoiceEngine(
         _statusDetail.value = "Speaking translation ($localeTag)..."
         activeNeuralJob = engineScope.launch {
             try {
-                speakWithNeuralMp3ChunksSuspend(clean, token, overrideVoiceId = "mp3:$localeTag", overrideLangTag = localeTag)
+                val (spoke, errMsg) = speakWithNeuralMp3ChunksSuspend(
+                    cleanText = clean,
+                    token = token,
+                    overrideVoiceId = "edge:${NeuralVoiceCatalog.edgeShortName(null, localeTag)}",
+                    overrideLangTag = localeTag
+                )
+                if (!spoke && speechGeneration.get() == token && !errMsg.isNullOrBlank()) {
+                    _statusDetail.value = errMsg
+                }
             } finally {
                 withContext(NonCancellable) {
                     if (speechGeneration.get() == token) {
                         onSpeechCompleted(followUpListen = false)
                     }
                 }
-            }
-        }
-    }
-
-    private fun ensureLocalTts() {
-        if (localTts != null || localTtsInitStarted) return
-        localTtsInitStarted = true
-        mainHandler.post {
-            if (localTts != null) return@post
-            runCatching {
-                localTts = TextToSpeech(context.applicationContext) { status ->
-                    localTtsReady = status == TextToSpeech.SUCCESS
-                    if (localTtsReady) {
-                        runCatching {
-                            localTts?.language = Locale.US
-                            localTts?.setAudioAttributes(
-                                AudioAttributes.Builder()
-                                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                    .build()
-                            )
-                            localTts?.let { tts ->
-                                _availableLocalVoices.value = VoiceEngineCatalog.discoverBestLocalVoices(tts)
-                            }
-                        }
-                    }
-                }
-            }.onFailure {
-                localTtsInitStarted = false
             }
         }
     }
@@ -845,13 +820,19 @@ class JarvisVoiceEngine(
                             if (synth != null && synth.pcmBytes.isNotEmpty()) {
                                 sessionPlayer.writeChunk(synth)
                             } else {
-                                // Seamless backup to Kokoro-82M / Instant Cloud Neural MP3 (ZERO robotic TTS!)
+                                // Seamless backup to Edge Neural / Kokoro-82M Studio (ZERO robotic TTS)
                                 sessionPlayer.drainAndClose()
-                                speakWithNeuralMp3ChunksSuspend(cleanSentence, token)
+                                val (spokeBackup, errMsg) = speakWithNeuralMp3ChunksSuspend(cleanSentence, token)
+                                if (!spokeBackup && speechGeneration.get() == token && !errMsg.isNullOrBlank()) {
+                                    _statusDetail.value = errMsg
+                                }
                             }
                         } else {
                             chunk.synthDeferred?.cancel()
-                            speakWithNeuralMp3ChunksSuspend(cleanSentence, token)
+                            val (spoke, errMsg) = speakWithNeuralMp3ChunksSuspend(cleanSentence, token)
+                            if (!spoke && speechGeneration.get() == token && !errMsg.isNullOrBlank()) {
+                                _statusDetail.value = errMsg
+                            }
                         }
                     }
                 }
@@ -942,9 +923,9 @@ class JarvisVoiceEngine(
         if (!canUseMagpie) {
             activeNeuralJob = engineScope.launch {
                 try {
-                    val spoke = speakWithNeuralMp3ChunksSuspend(clean, token)
+                    val (spoke, errMsg) = speakWithNeuralMp3ChunksSuspend(clean, token)
                     if (!spoke && speechGeneration.get() == token) {
-                        _statusDetail.value = if (!isNetworkConnected()) {
+                        _statusDetail.value = errMsg ?: if (!isNetworkConnected()) {
                             "Offline (uncached phrase) — reply shown on screen"
                         } else {
                             "Neural voice unavailable — reply shown on screen"
@@ -994,12 +975,12 @@ class JarvisVoiceEngine(
                         if (audio != null && audio.pcmBytes.isNotEmpty()) {
                             sessionPlayer.writeChunk(audio)
                         } else {
-                            // Seamless fallback to Kokoro-82M Studio / Instant Cloud Neural MP3 (ZERO robotic TTS!)
+                            // Seamless fallback to Edge Neural / Kokoro-82M Studio (ZERO robotic TTS)
                             sessionPlayer.drainAndClose()
                             val remaining = chunks.drop(idx).joinToString(" ")
-                            val spokeBackup = speakWithNeuralMp3ChunksSuspend(remaining, token)
+                            val (spokeBackup, errMsg) = speakWithNeuralMp3ChunksSuspend(remaining, token)
                             if (!spokeBackup && speechGeneration.get() == token) {
-                                _statusDetail.value = "Neural voices unreachable — reply shown on screen"
+                                _statusDetail.value = errMsg ?: "Neural voices unreachable — reply shown on screen"
                             }
                             break
                         }
@@ -1070,57 +1051,75 @@ class JarvisVoiceEngine(
     }
 
     /**
-     * Plays human neural audio via Kokoro-82M Studio (if selected & endpoint reachable) or
-     * Instant Cloud Neural MP3 using automated sentence chunking + 3-ahead parallel prefetch
-     * + local LRU disk cache for offline replay. NEVER uses robotic Android TextToSpeech.
+     * Plays genuine human neural audio via Kokoro-82M Studio (if selected & server URL configured)
+     * or free Microsoft Edge Neural TTS using automated sentence chunking + 3-ahead parallel prefetch
+     * + local LRU disk cache for offline replay. NEVER uses robotic Android TextToSpeech or translate_tts.
      */
     private suspend fun speakWithNeuralMp3ChunksSuspend(
         cleanText: String,
         token: Int,
         overrideVoiceId: String? = null,
         overrideLangTag: String? = null
-    ): Boolean {
-        val chunks = NeuralVoiceCatalog.chunkTextForNeuralMp3(cleanText, maxChars = 175, firstChunkMaxChars = 90)
-        if (chunks.isEmpty() || speechGeneration.get() != token) return false
+    ): Pair<Boolean, String?> {
+        val chunks = NeuralVoiceCatalog.chunkTextForNeuralMp3(cleanText, maxChars = 185, firstChunkMaxChars = 90)
+        if (chunks.isEmpty() || speechGeneration.get() != token) return false to null
 
         val voiceId = overrideVoiceId?.takeIf { it.isNotBlank() }
             ?: selectedLocalVoiceId.takeIf { it.isNotBlank() }
-            ?: "mp3:en-US"
+            ?: NeuralVoiceCatalog.DEFAULT_FREE_VOICE_ID
         val profile = NeuralVoiceCatalog.findProfile(voiceId)
         val langTag = overrideLangTag?.takeIf { it.isNotBlank() }
             ?: profile?.languageTag
-            ?: "en-US"
-        val engineLabel = profile?.displayName ?: "Cloud Neural MP3"
+            ?: "en-GB"
+        val engineLabel = profile?.displayName ?: "Edge Neural"
         val online = isNetworkConnected()
+        val pitchPercent = when (voiceTonePreset) {
+            VoiceTonePreset.DEEP_CINEMA -> -14
+            VoiceTonePreset.JARVIS_CALM -> -8
+            VoiceTonePreset.CRISP_EXEC -> -3
+            VoiceTonePreset.NATURAL -> 0
+            VoiceTonePreset.WARM_FRIEND -> 3
+            VoiceTonePreset.RAPID_BRIEF -> 0
+        }
 
-        val prefetch = ArrayDeque<Deferred<java.io.File?>>()
+        val prefetch = ArrayDeque<Deferred<NeuralSynthOutcome>>()
         val preload = minOf(chunks.size, 3)
         for (i in 0 until preload) {
             val part = chunks[i]
             prefetch.addLast(
                 engineScope.async(Dispatchers.IO) {
-                    neuralMp3.fetchChunkMp3File(part, voiceId, langTag, isOnline = online, speed = currentSpeed)
+                    neuralMp3.fetchChunkMp3Outcome(part, voiceId, langTag, isOnline = online, speed = currentSpeed, pitchPercent = pitchPercent)
                 }
             )
         }
 
         var playedAny = false
+        var lastError: String? = null
         try {
             requestAudioFocus()
             val effectiveSpeed = (currentSpeed * voiceTonePreset.rateMultiplier).coerceIn(0.82f, 1.35f)
             for (idx in chunks.indices) {
                 if (speechGeneration.get() != token) break
-                val mp3File = prefetch.removeFirstOrNull()?.await()
+                val outcome = prefetch.removeFirstOrNull()?.await()
                 val nextIdx = idx + preload
                 if (nextIdx < chunks.size && speechGeneration.get() == token) {
                     val nextPart = chunks[nextIdx]
                     prefetch.addLast(
                         engineScope.async(Dispatchers.IO) {
-                            neuralMp3.fetchChunkMp3File(nextPart, voiceId, langTag, isOnline = online, speed = currentSpeed)
+                            neuralMp3.fetchChunkMp3Outcome(nextPart, voiceId, langTag, isOnline = online, speed = currentSpeed, pitchPercent = pitchPercent)
                         }
                     )
                 }
-                if (mp3File == null || speechGeneration.get() != token) break
+                if (speechGeneration.get() != token) break
+                val mp3File = when (outcome) {
+                    is NeuralSynthOutcome.Success -> outcome.mp3File
+                    is NeuralSynthOutcome.Error -> {
+                        lastError = outcome.message
+                        null
+                    }
+                    null -> null
+                }
+                if (mp3File == null) break
                 _statusDetail.value = "Speaking ($engineLabel)"
                 val ok = neuralMp3.playMp3FileSuspend(
                     file = mp3File,
@@ -1135,7 +1134,7 @@ class JarvisVoiceEngine(
             prefetch.forEach { it.cancel() }
             prefetch.clear()
         }
-        return playedAny
+        return playedAny to lastError
     }
 
     private suspend fun synthesizeWithMagpieRetry(
@@ -1428,7 +1427,6 @@ class JarvisVoiceEngine(
             runCatching { track.release() }
         }
         neuralMp3.stopPlayback()
-        runCatching { localTts?.stop() }
     }
 
     fun suggestedOrbState(
@@ -1583,26 +1581,12 @@ class JarvisVoiceEngine(
                     val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                     val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                     val inStandby = _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY
-                    val text = if (inStandby && candidates.isNotEmpty()) {
-                        val (wakePicked, wakeEval) = ContextualWakeDetector.evaluateCandidates(candidates, inActiveConversation = false)
-                        if (wakeEval.intent == WakeIntent.DIRECT_WAKE && wakePicked.isNotBlank()) {
-                            SpeechHypothesisRanker.repairTranscript(wakePicked)
-                        } else {
-                            SpeechHypothesisRanker.pickBestCandidate(
-                                candidates = candidates,
-                                confidenceScores = confidences,
-                                installedAppNames = installedAppVocabulary,
-                                inStandby = true
-                            )
-                        }
-                    } else {
-                        SpeechHypothesisRanker.pickBestCandidate(
-                            candidates = candidates,
-                            confidenceScores = confidences,
-                            installedAppNames = installedAppVocabulary,
-                            inStandby = false
-                        )
-                    }.ifBlank { lastSessionPartialTranscript.trim() }
+                    val text = SpeechHypothesisRanker.pickBestCandidate(
+                        candidates = candidates,
+                        confidenceScores = confidences,
+                        installedAppNames = installedAppVocabulary,
+                        inStandby = inStandby
+                    ).ifBlank { lastSessionPartialTranscript.trim() }
                     lastSessionPartialTranscript = ""
                     handleRecognizedText(text, isFinal = true)
                 }
@@ -2438,10 +2422,6 @@ class JarvisVoiceEngine(
         stopAllListening()
         interruptSpeech()
         restoreSystemEarconIfMuted()
-        runCatching { localTts?.stop() }
-        runCatching { localTts?.shutdown() }
-        localTts = null
-        localTtsReady = false
         voskOfflineStt.release()
         engineScope.cancel()
     }

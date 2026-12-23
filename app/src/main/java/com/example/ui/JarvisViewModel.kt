@@ -640,7 +640,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     allowRoboticFallback = s.allowRoboticLocalTtsFallback,
                     localVoiceId = s.selectedLocalVoiceId,
                     tonePreset = VoiceTonePreset.fromId(s.voiceTonePresetId),
-                    preferLocalVoice = s.preferLocalNeuralVoice
+                    preferLocalVoice = s.preferLocalNeuralVoice,
+                    kokoroServerUrl = s.kokoroServerUrl
                 )
                 voiceEngine.setFluToleranceEnabled(s.voiceFluAdaptationEnabled)
                 com.example.voice.ContextualWakeDetector.setCustomNicknames(s.customNicknames)
@@ -1330,6 +1331,28 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         voiceEngine.refreshLocalVoices()
     }
 
+    fun saveKokoroServerUrl(url: String) = viewModelScope.launch {
+        val cleaned = url.trim().trimEnd('/')
+        prefsRepo.setKokoroServerUrl(cleaned)
+        _uiState.update {
+            it.copy(
+                snackbarMessage = if (cleaned.isBlank()) {
+                    "Kokoro-82M server URL cleared. Free Edge Neural voices stay active."
+                } else {
+                    "Saved Kokoro-82M server URL."
+                }
+            )
+        }
+    }
+
+    fun testKokoroServerUrl(url: String) = viewModelScope.launch {
+        val cleaned = url.trim().trimEnd('/')
+        _uiState.update { it.copy(snackbarMessage = "Testing Kokoro-82M server...") }
+        val (ok, message) = voiceEngine.testKokoroEndpoint(cleaned)
+        if (ok) prefsRepo.setKokoroServerUrl(cleaned)
+        _uiState.update { it.copy(snackbarMessage = message) }
+    }
+
     fun previewLocalVoice(voiceId: String) {
         if (voiceEngine.isMediaVolumeZero()) {
             _uiState.update { it.copy(snackbarMessage = "Your media volume is 0 — raise volume to hear voice preview.") }
@@ -1523,17 +1546,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             allowRoboticFallback = current.allowRoboticLocalTtsFallback,
             localVoiceId = current.selectedLocalVoiceId,
             tonePreset = VoiceTonePreset.fromId(current.voiceTonePresetId),
-            preferLocalVoice = current.preferLocalNeuralVoice
+            preferLocalVoice = current.preferLocalNeuralVoice,
+            kokoroServerUrl = current.kokoroServerUrl
         )
         if (voiceEngine.isMediaVolumeZero()) {
             _uiState.update { it.copy(snackbarMessage = "Your device media volume is at 0 — turn volume up to hear ZYRAX.") }
-        } else if (current.preferLocalNeuralVoice) {
-            voiceEngine.previewSpecificLocalVoice(current.selectedLocalVoiceId)
             return
-        } else if (!SecretsConfig.hasNvidiaNim && !current.allowRoboticLocalTtsFallback) {
-            _uiState.update {
-                it.copy(snackbarMessage = "Add an NVIDIA NIM key above to hear ${current.voicePersonality.label}, or enable On-Device Neural Voice below.")
+        }
+        if (current.preferLocalNeuralVoice || !SecretsConfig.hasNvidiaNim) {
+            val previewId = current.selectedLocalVoiceId.ifBlank {
+                com.example.voice.NeuralVoiceCatalog.DEFAULT_FREE_VOICE_ID
             }
+            voiceEngine.previewSpecificLocalVoice(previewId)
             return
         }
         voiceEngine.speak(

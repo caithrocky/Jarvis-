@@ -639,7 +639,8 @@ class JarvisCommandCoordinator(
                 allowRoboticFallback = currentSettings.allowRoboticLocalTtsFallback,
                 localVoiceId = currentSettings.selectedLocalVoiceId,
                 tonePreset = com.example.voice.VoiceTonePreset.fromId(currentSettings.voiceTonePresetId),
-                preferLocalVoice = currentSettings.preferLocalNeuralVoice
+                preferLocalVoice = currentSettings.preferLocalNeuralVoice,
+                kokoroServerUrl = currentSettings.kokoroServerUrl
             )
             runCatching {
                 val appNames = JarvisSystemAssistant.listInstalledLauncherApps(context).map { it.appName }

@@ -1,19 +1,11 @@
 package com.example.voice
 
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
-import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.RadialGradient
-import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
@@ -25,7 +17,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -45,12 +36,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.sin
 
 /**
- * Translucent glowing 3D J.A.R.V.I.S Companion Mini Orb floating over Android screens.
+ * Translucent midnight-blue Glass Core Orb floating over Android screens.
  * Purely voice-first oral companion sharing conversation context, voice engine,
  * and central task execution with the full JARVIS application.
  */
@@ -64,7 +53,7 @@ class JarvisFloatingOrbService : Service() {
     )
 
     private var rootContainer: LinearLayout? = null
-    private var orbView: DimensionalCompanionOrbView? = null
+    private var orbView: GlassCoreOrbView? = null
     private var bubbleCard: LinearLayout? = null
     private var statusTitleView: TextView? = null
     private var speakerPillView: TextView? = null
@@ -187,12 +176,10 @@ class JarvisFloatingOrbService : Service() {
             gravity = Gravity.START
         }
 
-        val orbW = dp(68)
-        val orbH = dp(76)
-        val orb = DimensionalCompanionOrbView(uiCtx).apply {
-            layoutParams = LinearLayout.LayoutParams(orbW, orbH)
-            alpha = 0.98f
-            contentDescription = "ZYRAX Floating Companion Orb"
+        val orbSize = dp(GlassOrbVisualSpec.CONTAINER_SIZE_DP.toInt())
+        val orb = GlassCoreOrbView(uiCtx).apply {
+            layoutParams = LinearLayout.LayoutParams(orbSize, orbSize)
+            contentDescription = "ZYRAX Glass Core Orb"
         }
 
         // Drag + oral tap gesture handler
@@ -679,298 +666,6 @@ class JarvisFloatingOrbService : Service() {
         val coordinator: CoordinatorSnapshot,
         val lifecycle: LifecycleSnapshot
     )
-
-    /**
-     * Smooth 3D porcelain-iridescent capsule-pod companion orb with dark curved glass visor
-     * and expressive glowing cyan eyes matching the user's visual reference.
-     */
-    private class DimensionalCompanionOrbView(context: Context) : View(context) {
-        private var state = MiniOrbVisualState.STANDBY
-        private var rms = 0f
-        private var taskFraction = 0f
-        private var animDeg = 0f
-
-        private val shellPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val visorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val eyePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val bodyRect = RectF()
-        private val visorRect = RectF()
-        private val arcRect = RectF()
-        private val wavePath = Path()
-        private var animator: ValueAnimator? = null
-
-        fun startAnim() {
-            animator?.cancel()
-            animator = ValueAnimator.ofFloat(0f, 360f).apply {
-                duration = 3800L
-                repeatCount = ValueAnimator.INFINITE
-                interpolator = LinearInterpolator()
-                addUpdateListener {
-                    animDeg = it.animatedValue as Float
-                    invalidate()
-                }
-                start()
-            }
-        }
-
-        fun stopAnim() {
-            animator?.cancel()
-            animator = null
-        }
-
-        fun updateCompanionVisuals(
-            visualState: MiniOrbVisualState,
-            rmsLevel: Float,
-            taskFraction: Float
-        ) {
-            this.state = visualState
-            this.rms = rmsLevel
-            this.taskFraction = taskFraction
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 8f || h <= 8f) return
-
-            val phaseRad = animDeg * PI / 180.0
-            val bobY = if (state == MiniOrbVisualState.MUTED) 0f else (sin(phaseRad * 2.0) * h * 0.025f).toFloat()
-            val cx = w / 2f
-            val cy = h / 2f + bobY
-
-            val podRx = w * 0.39f
-            val podRy = h * 0.43f
-
-            val eyeColor = when (state) {
-                MiniOrbVisualState.STANDBY -> Color.rgb(42, 232, 255)
-                MiniOrbVisualState.WAKE_DETECTED -> Color.rgb(140, 250, 255)
-                MiniOrbVisualState.LISTENING -> Color.rgb(0, 240, 255)
-                MiniOrbVisualState.UNDERSTANDING -> Color.rgb(165, 180, 252)
-                MiniOrbVisualState.SPEAKING -> Color.rgb(94, 242, 224)
-                MiniOrbVisualState.EXECUTING -> Color.rgb(56, 220, 255)
-                MiniOrbVisualState.SUCCESS -> Color.rgb(52, 211, 153)
-                MiniOrbVisualState.ERROR -> Color.rgb(251, 191, 36)
-                MiniOrbVisualState.MUTED -> Color.rgb(100, 116, 139)
-            }
-
-            // Soft atmospheric outer glow behind the 3D capsule pod
-            val haloAlpha = when (state) {
-                MiniOrbVisualState.MUTED -> 35
-                MiniOrbVisualState.WAKE_DETECTED, MiniOrbVisualState.LISTENING -> (130 + rms * 90).toInt().coerceIn(110, 220)
-                else -> 88
-            }
-            shellPaint.shader = RadialGradient(
-                cx, cy, podRy * 1.25f,
-                intArrayOf(
-                    Color.argb(haloAlpha, Color.red(eyeColor), Color.green(eyeColor), Color.blue(eyeColor)),
-                    Color.argb(haloAlpha / 3, 168, 128, 255),
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0.50f, 0.78f, 1.0f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, podRy * 1.18f, shellPaint)
-
-            // 3D Iridescent Lavender-White-Blue Capsule Pod Body
-            bodyRect.set(cx - podRx, cy - podRy, cx + podRx, cy + podRy)
-            shellPaint.shader = LinearGradient(
-                bodyRect.left, cy - podRy * 0.35f,
-                bodyRect.right, cy + podRy * 0.45f,
-                intArrayOf(
-                    Color.rgb(225, 152, 236), // soft violet-pink left highlight
-                    Color.rgb(236, 242, 255), // smooth porcelain crown center
-                    Color.rgb(98, 178, 255),  // cool cyan-cobalt right edge
-                    Color.rgb(24, 34, 68)     // deep shadow rim
-                ),
-                floatArrayOf(0.0f, 0.42f, 0.78f, 1.0f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawOval(bodyRect, shellPaint)
-
-            // Vertical glossy dome sheen + grounded lower shadow for spherical 3D volume
-            shellPaint.shader = LinearGradient(
-                cx, bodyRect.top,
-                cx, bodyRect.bottom,
-                intArrayOf(
-                    Color.argb(215, 255, 255, 255),
-                    Color.argb(25, 255, 255, 255),
-                    Color.argb(185, 8, 14, 34)
-                ),
-                floatArrayOf(0.0f, 0.46f, 1.0f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawOval(bodyRect, shellPaint)
-
-            // Subtle specular crescent at the very top of the pod
-            shellPaint.shader = null
-            shellPaint.color = Color.argb(135, 255, 255, 255)
-            canvas.drawOval(
-                cx - podRx * 0.44f,
-                bodyRect.top + podRy * 0.08f,
-                cx + podRx * 0.44f,
-                bodyRect.top + podRy * 0.24f,
-                shellPaint
-            )
-
-            // Dark recessed curved visor screen across upper face
-            val visorW = podRx * 1.48f
-            val visorH = podRy * 0.62f
-            val visorCy = cy - podRy * 0.14f
-            visorRect.set(
-                cx - visorW / 2f,
-                visorCy - visorH / 2f,
-                cx + visorW / 2f,
-                visorCy + visorH / 2f
-            )
-            visorPaint.shader = LinearGradient(
-                visorRect.left, visorRect.top,
-                visorRect.left, visorRect.bottom,
-                intArrayOf(
-                    Color.rgb(18, 28, 52),
-                    Color.rgb(7, 13, 28),
-                    Color.rgb(11, 20, 42)
-                ),
-                floatArrayOf(0.0f, 0.55f, 1.0f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawRoundRect(visorRect, visorH * 0.46f, visorH * 0.46f, visorPaint)
-
-            // Slim glossy rim around visor
-            visorPaint.shader = null
-            arcPaint.color = Color.argb(95, 165, 215, 255)
-            arcPaint.strokeWidth = w * 0.018f
-            canvas.drawRoundRect(visorRect, visorH * 0.46f, visorH * 0.46f, arcPaint)
-
-            // State-specific outer rim cue (only subtle halo for listening/executing)
-            if (state == MiniOrbVisualState.EXECUTING) {
-                arcRect.set(
-                    bodyRect.left - w * 0.05f,
-                    bodyRect.top - w * 0.05f,
-                    bodyRect.right + w * 0.05f,
-                    bodyRect.bottom + w * 0.05f
-                )
-                arcPaint.color = Color.argb(230, 45, 212, 191)
-                arcPaint.strokeWidth = w * 0.045f
-                canvas.drawArc(arcRect, -90f + animDeg * 1.4f, taskFraction.coerceIn(0.18f, 1f) * 300f, false, arcPaint)
-            } else if (state == MiniOrbVisualState.LISTENING) {
-                arcPaint.color = Color.argb((120 + rms * 115).toInt().coerceIn(100, 235), 42, 232, 255)
-                arcPaint.strokeWidth = w * 0.035f
-                val expand = w * (0.04f + rms * 0.07f)
-                arcRect.set(
-                    bodyRect.left - expand,
-                    bodyRect.top - expand,
-                    bodyRect.right + expand,
-                    bodyRect.bottom + expand
-                )
-                canvas.drawOval(arcRect, arcPaint)
-            }
-
-            // Glowing Companion Eyes / Audio Expression inside the dark visor
-            drawVisorExpression(canvas, visorRect, eyeColor, phaseRad)
-        }
-
-        private fun drawVisorExpression(
-            canvas: Canvas,
-            visor: RectF,
-            eyeColor: Int,
-            phaseRad: Double
-        ) {
-            val vCx = visor.centerX()
-            val vCy = visor.centerY()
-            val eyeSpacing = visor.width() * 0.23f
-            val blinkScale = if (state == MiniOrbVisualState.STANDBY && (animDeg % 360f) > 346f) 0.18f else 1f
-
-            when (state) {
-                MiniOrbVisualState.SPEAKING -> {
-                    // Audio-reactive glowing cyan wave bar inside visor
-                    wavePath.reset()
-                    val halfW = visor.width() * 0.34f
-                    val amp = visor.height() * (0.16f + rms * 0.26f)
-                    val steps = 16
-                    for (i in 0..steps) {
-                        val frac = i / steps.toFloat()
-                        val x = vCx - halfW + frac * (halfW * 2f)
-                        val env = sin(frac * PI).toFloat()
-                        val y = vCy + (sin(frac * PI * 3.0 + phaseRad * 4.5) * amp * env).toFloat()
-                        if (i == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
-                    }
-                    arcPaint.color = eyeColor
-                    arcPaint.strokeWidth = visor.height() * 0.16f
-                    canvas.drawPath(wavePath, arcPaint)
-                }
-
-                MiniOrbVisualState.MUTED -> {
-                    // Dimmed sleeping visor eyes + subtle slash
-                    eyePaint.shader = null
-                    eyePaint.color = Color.argb(135, 148, 163, 184)
-                    val lineW = visor.width() * 0.11f
-                    arcPaint.color = Color.argb(150, 148, 163, 184)
-                    arcPaint.strokeWidth = visor.height() * 0.11f
-                    canvas.drawLine(vCx - eyeSpacing - lineW, vCy, vCx - eyeSpacing + lineW, vCy, arcPaint)
-                    canvas.drawLine(vCx + eyeSpacing - lineW, vCy, vCx + eyeSpacing + lineW, vCy, arcPaint)
-                    arcPaint.color = Color.argb(215, 248, 113, 113)
-                    canvas.drawLine(
-                        visor.left + visor.width() * 0.24f, visor.bottom - visor.height() * 0.18f,
-                        visor.right - visor.width() * 0.24f, visor.top + visor.height() * 0.18f,
-                        arcPaint
-                    )
-                }
-
-                else -> {
-                    // Twin glowing cyan rounded companion eyes (with subtle vertical bounce on wake/listen)
-                    val lookShiftX = if (state == MiniOrbVisualState.UNDERSTANDING) {
-                        (sin(phaseRad * 2.0) * visor.width() * 0.05f).toFloat()
-                    } else 0f
-                    val pulseScale = when (state) {
-                        MiniOrbVisualState.LISTENING -> 1f + rms * 0.35f
-                        MiniOrbVisualState.WAKE_DETECTED -> 1.18f
-                        else -> 1f
-                    }
-                    val eyeRx = visor.width() * 0.115f
-                    val eyeRy = (visor.height() * 0.20f * blinkScale * pulseScale).coerceAtMost(visor.height() * 0.34f)
-
-                    listOf(vCx - eyeSpacing + lookShiftX, vCx + eyeSpacing + lookShiftX).forEach { ex ->
-                        // Soft cyan bloom halo around eye
-                        eyePaint.shader = RadialGradient(
-                            ex, vCy, eyeRx * 2.1f,
-                            intArrayOf(
-                                Color.argb(165, Color.red(eyeColor), Color.green(eyeColor), Color.blue(eyeColor)),
-                                Color.TRANSPARENT
-                            ),
-                            floatArrayOf(0.25f, 1.0f),
-                            Shader.TileMode.CLAMP
-                        )
-                        canvas.drawCircle(ex, vCy, eyeRx * 2.1f, eyePaint)
-
-                        // Crisp glowing rounded cyan eye
-                        eyePaint.shader = null
-                        eyePaint.color = eyeColor
-                        canvas.drawRoundRect(
-                            ex - eyeRx, vCy - eyeRy,
-                            ex + eyeRx, vCy + eyeRy,
-                            eyeRx * 0.65f, eyeRx * 0.65f,
-                            eyePaint
-                        )
-
-                        // Bright luminous center core
-                        eyePaint.color = Color.argb(220, 224, 253, 255)
-                        canvas.drawRoundRect(
-                            ex - eyeRx * 0.55f, vCy - eyeRy * 0.52f,
-                            ex + eyeRx * 0.55f, vCy + eyeRy * 0.52f,
-                            eyeRx * 0.4f, eyeRx * 0.4f,
-                            eyePaint
-                        )
-                    }
-                }
-            }
-        }
-    }
 
     companion object {
         const val ACTION_SHOW = "com.example.voice.FLOATING_ORB_SHOW"

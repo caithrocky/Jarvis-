@@ -41,150 +41,99 @@ enum class VoiceTonePreset(
  */
 object SpeechHypothesisRanker {
 
-    private val domainPhraseRepairs: List<Pair<Regex, String>> = listOf(
-        // App names frequently split or misheard by speech engines
-        Regex("""\b(?:what'?s\s+up|wat\s+sup|watsapp|whats\s+app)\b""", RegexOption.IGNORE_CASE) to "WhatsApp",
+    // Only unambiguous split-brand spellings, exact call mishearing, and leading filler sounds.
+    // Never rewrite slang, casual phrasing, or chop off user sentences.
+    private val safeBrandAndFillerFixes: List<Pair<Regex, String>> = listOf(
+        Regex("""^(?:um+|uh+|ah+|er+|hmm+)[,\s]+""", RegexOption.IGNORE_CASE) to "",
+        Regex("""\b(?:watsapp|whats\s+app)\b""", RegexOption.IGNORE_CASE) to "WhatsApp",
         Regex("""\byou\s+tube\b""", RegexOption.IGNORE_CASE) to "YouTube",
         Regex("""\btrading\s+view\b""", RegexOption.IGNORE_CASE) to "TradingView",
-        Regex("""\bthink\s+or\s+swim\b""", RegexOption.IGNORE_CASE) to "Thinkorswim",
-        Regex("""\btele\s+gram\b""", RegexOption.IGNORE_CASE) to "Telegram",
-        Regex("""\binsta\s+gram\b""", RegexOption.IGNORE_CASE) to "Instagram",
-        Regex("""\btik\s+tok\b""", RegexOption.IGNORE_CASE) to "TikTok",
-        Regex("""\bgit\s+hub\b""", RegexOption.IGNORE_CASE) to "GitHub",
-        Regex("""\beye\s+bee\s+kay\s+are\b""", RegexOption.IGNORE_CASE) to "IBKR",
-        Regex("""\bopen\s+a\s+eye\b""", RegexOption.IGNORE_CASE) to "OpenAI",
-        Regex("""\bchat\s+g\s*p\s*t\b""", RegexOption.IGNORE_CASE) to "ChatGPT",
-        Regex("""\bdeep\s+seek\b""", RegexOption.IGNORE_CASE) to "DeepSeek",
-        Regex("""\bpine\s+script\b""", RegexOption.IGNORE_CASE) to "Pine Script",
-        Regex("""\bgoogle\s+chrome\b""", RegexOption.IGNORE_CASE) to "Chrome",
-        Regex("""\bspot\s+if\s+i\b|\bspot\s+a\s+fly\b""", RegexOption.IGNORE_CASE) to "Spotify",
-        // Common currency pair STT fixes
-        Regex("""\beuro\s+(?:slash\s+)?(?:us\s+)?dollar\b""", RegexOption.IGNORE_CASE) to "EUR/USD",
-        Regex("""\beur\s+usd\b""", RegexOption.IGNORE_CASE) to "EUR/USD",
-        Regex("""\bgbp\s+usd\b""", RegexOption.IGNORE_CASE) to "GBP/USD",
-        Regex("""\busd\s+jpy\b""", RegexOption.IGNORE_CASE) to "USD/JPY",
-        Regex("""\bxau\s+usd\b""", RegexOption.IGNORE_CASE) to "XAU/USD",
-        Regex("""\bbitcoin\s+usdt\b|\bbtc\s+usdt\b""", RegexOption.IGNORE_CASE) to "BTC/USDT",
-        // Common call/action STT mishearings
-        Regex("""\bpick\s+up\s+the\s+cool\b|\banswer\s+the\s+cool\b""", RegexOption.IGNORE_CASE) to "answer the call",
-        Regex("""\bhung\s+up\b(?=\s*$)""", RegexOption.IGNORE_CASE) to "hang up",
-        Regex("""\bscreen\s+shot\b""", RegexOption.IGNORE_CASE) to "screenshot",
-        Regex("""\bflick\s+on\s+flashlight\b""", RegexOption.IGNORE_CASE) to "turn on flashlight",
-        Regex("""\bscan\s+my\s+models\b|\bscan\s+models\b""", RegexOption.IGNORE_CASE) to "scan available models",
-        // Leading accidental ASR filler words
-        Regex("""^(?:um+|uh+|ah+|er+|hmm+)[,\s]+""", RegexOption.IGNORE_CASE) to ""
-    )
-
-    private val actionBoostVerbs = setOf(
-        "open", "launch", "start", "close", "call", "answer", "pick", "decline", "reject",
-        "end", "hang", "text", "message", "send", "reply", "whatsapp", "telegram",
-        "search", "find", "check", "show", "read", "summarize", "translate", "explain",
-        "set", "alarm", "timer", "remind", "schedule", "play", "pause", "stop", "skip",
-        "next", "volume", "brightness", "wifi", "bluetooth", "flashlight", "torch",
-        "screenshot", "swipe", "scroll", "tap", "click", "press", "double", "triple",
-        "long", "drag", "drop", "pinch", "zoom", "rotate", "draw", "circle", "star",
-        "zigzag", "spiral", "diamond", "heart", "scan", "history", "repeat", "chrome",
-        "youtube", "tradingview", "spotify", "instagram", "tiktok", "github", "gmail"
+        Regex("""\bpick\s+up\s+the\s+cool\b|\banswer\s+the\s+cool\b""", RegexOption.IGNORE_CASE) to "answer the call"
     )
 
     private val properBrandPrefixes = listOf(
-        "WhatsApp", "YouTube", "TradingView", "Thinkorswim", "Telegram",
-        "Instagram", "TikTok", "GitHub", "IBKR", "OpenAI", "ChatGPT",
-        "DeepSeek", "Pine Script", "Chrome", "Spotify", "EUR/USD", "GBP/USD",
-        "USD/JPY", "XAU/USD", "BTC/USDT"
+        "WhatsApp", "YouTube", "TradingView"
     )
 
     fun repairTranscript(raw: String): String {
         var text = raw.trim().replace(Regex("\\s+"), " ")
         if (text.isBlank()) return ""
-        for ((pattern, replacement) in domainPhraseRepairs) {
-            // Only turn "what's up" into "WhatsApp" when used like an app command, not a casual greeting
-            if (replacement == "WhatsApp" &&
-                Regex("""^(?:hey|yo|hi)?\s*(?:zyrax\s*)?what'?s\s+up\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
-            ) {
-                continue
-            }
+        for ((pattern, replacement) in safeBrandAndFillerFixes) {
             text = text.replace(pattern, replacement)
         }
-        val originallyLowerLead = text.firstOrNull()?.isLowerCase() == true
-        val reliabilityRepaired = com.example.assistant.ZyraxReliabilityCore.repairVoiceCommand(text).repaired.ifBlank { text }
-        val expanded = com.example.assistant.ZyraxConversationBrain.expandCommandHeadOnly(reliabilityRepaired)
-            .trim()
-            .replace(Regex("\\s+"), " ")
+        val cleaned = text.trim().replace(Regex("\\s+"), " ")
+        // Preserve speaker's exact words; only match WhatsApp casing for explicit "open what's up"
+        val normalized = if (Regex("""\bopen\s+what'?s\s+up\b""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
+            cleaned.replace(Regex("""\bwhat'?s\s+up\b""", RegexOption.IGNORE_CASE), "WhatsApp")
+        } else {
+            cleaned
+        }
+        val originallyLowerLead = normalized.firstOrNull()?.isLowerCase() == true
         val keepUpper = !originallyLowerLead ||
-            expanded.startsWith("I ") ||
-            expanded.startsWith("I'") ||
-            (expanded.length >= 2 && expanded[0].isUpperCase() && expanded[1].isUpperCase()) ||
-            properBrandPrefixes.any { expanded.startsWith(it) }
-        return if (keepUpper) expanded else expanded.replaceFirstChar { it.lowercase(Locale.US) }
+            normalized.startsWith("I ") ||
+            normalized.startsWith("I'") ||
+            (normalized.length >= 2 && normalized[0].isUpperCase() && normalized[1].isUpperCase()) ||
+            properBrandPrefixes.any { normalized.startsWith(it) }
+        return if (keepUpper) normalized else normalized.replaceFirstChar { it.lowercase(Locale.US) }
     }
 
+    /**
+     * Strictly trusts the SpeechRecognizer's actual transcript & confidence scores.
+     * Never overrides a high-confidence sentence with a low-confidence app/command guess.
+     */
     fun pickBestCandidate(
         candidates: List<String>,
         confidenceScores: FloatArray? = null,
-        installedAppNames: Collection<String> = emptyList(),
+        @Suppress("UNUSED_PARAMETER") installedAppNames: Collection<String> = emptyList(),
         inStandby: Boolean = false
     ): String {
         val cleaned = candidates.map { it.trim() }.filter { it.isNotBlank() }
         if (cleaned.isEmpty()) return ""
 
-        val lowerApps = installedAppNames.map { it.lowercase(Locale.US).trim() }.filter { it.length >= 3 }.toSet()
-        var bestText = repairTranscript(cleaned.first())
-        var bestScore = Double.NEGATIVE_INFINITY
+        var bestIdx = 0
+        val scores = confidenceScores?.takeIf { it.isNotEmpty() && it[0] > 0f }
+        var bestConf = scores?.get(0) ?: -1f
 
-        cleaned.take(5).forEachIndexed { idx, raw ->
-            val repaired = repairTranscript(raw)
-            val lower = repaired.lowercase(Locale.US)
-            val tokens = lower.split(Regex("[^a-z0-9']+")).filter { it.isNotBlank() }
-
-            // Base recognizer confidence (or rank decay when OEM omits scores)
-            var score = when {
-                confidenceScores != null && idx < confidenceScores.size && confidenceScores[idx] > 0f ->
-                    confidenceScores[idx].toDouble() * 4.0
-                else -> (5 - idx) * 0.45
-            }
-
-            // Reward wake phrase precision
-            val wakeEval = ContextualWakeDetector.evaluate(repaired, inActiveConversation = !inStandby)
-            if (wakeEval.intent == WakeIntent.DIRECT_WAKE) {
-                score += if (inStandby) 3.8 else 1.2
-            }
-
-            // Reward candidates that contain real command verbs
-            val verbHits = tokens.count { it in actionBoostVerbs }
-            score += (verbHits.coerceAtMost(4) * 0.65)
-
-            // Reward candidates that match installed app names
-            if (lowerApps.isNotEmpty() && lowerApps.any { app -> app in lower }) {
-                score += 1.6
-            }
-
-            // Reward clean parseable commands over garbled homophones
-            val parsed = runCatching { JarvisSystemAssistant.parseCommands(repaired) }.getOrDefault(emptyList())
-            if (parsed.isNotEmpty()) {
-                score += 1.4
-            }
-
-            // Slight bonus for slightly richer complete sentences (avoid truncated 1-word misfires)
-            if (tokens.size in 2..18) {
-                score += 0.25
-            }
-
-            if (score > bestScore) {
-                bestScore = score
-                bestText = repaired
+        // 1. Honor strictly higher confidence reported by the recognizer (+0.05 margin)
+        if (scores != null) {
+            val top = minOf(cleaned.size, scores.size, 5)
+            for (i in 1 until top) {
+                val conf = scores[i]
+                if (conf > bestConf + 0.05f) {
+                    bestConf = conf
+                    bestIdx = i
+                }
             }
         }
 
-        return bestText
+        // 2. Only in standby wake-word mode, allow a direct wake match if its confidence is close to top
+        if (inStandby) {
+            val topLimit = minOf(cleaned.size, 5)
+            for (i in 0 until topLimit) {
+                val wakeEval = ContextualWakeDetector.evaluate(cleaned[i], inActiveConversation = false)
+                if (wakeEval.intent == WakeIntent.DIRECT_WAKE) {
+                    val closeEnough = if (scores != null && i < scores.size && scores[i] > 0f) {
+                        (bestConf - scores[i]) <= 0.12f
+                    } else {
+                        i <= 1
+                    }
+                    if (closeEnough) {
+                        bestIdx = i
+                        break
+                    }
+                }
+            }
+        }
+
+        return repairTranscript(cleaned[bestIdx])
     }
 }
 
 /**
  * Exposes ONLY 100% human neural voices:
  * - NVIDIA Magpie TTS (VoicePersonality)
- * - ALL 54 Kokoro-82M Studio free voices
- * - ALL 38 Instant Cloud Neural MP3 free voices
+ * - 44 free Microsoft Edge Neural voices (zero API key)
+ * - ALL 54 Kokoro-82M Studio free voices (uses your configured Kokoro-82M server URL)
  * Never returns robotic on-device Android TTS voices.
  */
 object VoiceEngineCatalog {

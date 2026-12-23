@@ -28,19 +28,17 @@ data class WakeEvalResult(
  * Context-aware + phonetically forgiving wake-word detector.
  * Activates reliably on all standard wake phrases ("Hey ZYRAX", "OK Assistant", "Hey Boss", "Wake up"),
  * bare name mentions, trailing mentions, AND common STT phonetic near-matches for ZYRAX
- * ("Zyrex", "Zirax", "Zerax", "Xerox", "Cyrus", "Zurich", "Sirex", "Sir Rex", etc.),
- * while ignoring casual third-person narrative mentions.
+ * while ignoring casual third-person narrative mentions and unrelated names/cities.
  */
 object ContextualWakeDetector {
 
     private val exactNameVariants = setOf(
         "zyrax", "zyrex", "zirax", "zayrax", "zyrox", "cyrax", "xirax", "zairax", "zyraxs",
-        "zerax", "zarax", "sirax", "syrax", "sorax", "sorex", "xirex", "xerox", "cyrus",
-        "cyrix", "cyril", "zara", "zahra", "zorax", "zorex", "thyrax", "tyrax", "drax",
-        "zacks", "zax", "zack", "rex", "rax", "raxxy", "raks", "virex", "kirex", "byrax",
-        "zurich", "sirius", "sirus", "zyras", "zyraks", "zeraks", "zirex", "zayrex",
-        "zirecks", "zyracks", "cyrex", "sirex", "tyrex", "zarox", "xeros", "zyra", "zira",
-        "zera", "zaris", "cyris", "sarax", "serax", "sairax", "zyrack", "zirack"
+        "zerax", "zarax", "sirax", "syrax", "xirex", "xerox", "cyrix", "zorax", "zorex",
+        "thyrax", "tyrax", "zax", "rax", "raxxy", "raks", "virex", "kirex", "byrax",
+        "zyras", "zyraks", "zeraks", "zirex", "zayrex", "zirecks", "zyracks", "cyrex",
+        "sirex", "tyrex", "zarox", "xeros", "zyra", "zaris", "cyris", "sarax", "serax",
+        "sairax", "zyrack", "zirack"
     )
 
     private val splitPhoneticPhrases = listOf(
@@ -57,7 +55,9 @@ object ContextualWakeDetector {
         "direct", "directs", "parks", "marks", "dark", "darks", "spark", "sparks",
         "star", "stars", "start", "starts", "sorry", "three", "tree", "trees",
         "price", "prices", "trade", "trades", "first", "third", "great", "right",
-        "write", "light", "night", "crash", "fresh", "press", "stress"
+        "write", "light", "night", "crash", "fresh", "press", "stress",
+        "zara", "zahra", "zach", "zack", "zacks", "cyrus", "cyril", "zurich",
+        "sirius", "sirus", "drax", "rex", "zira", "zera", "sorax", "sorex"
     )
 
     val defaultCustomNicknames = listOf("zy", "zee", "rax", "zax")
@@ -202,24 +202,20 @@ object ContextualWakeDetector {
         if (clean in allNicknames) return false
         if (clean in exactNameVariants) return true
         if (clean in nonZyraxStopwords) return false
-        if (clean.length !in 4..8) return false
+        if (clean.length !in 4..7) return false
 
-        val startsPlausible = clean[0] in charArrayOf('z', 's', 'c', 'x', 't', 'd', 'v', 'k')
+        val startsPlausible = clean[0] in charArrayOf('z', 's', 'c', 'x')
         if (!startsPlausible) return false
         val hasRSound = clean.contains('r')
         val hasTrailingFricative = clean.endsWith("x") ||
             clean.endsWith("xs") ||
             clean.endsWith("ks") ||
             clean.endsWith("cks") ||
-            clean.endsWith("ck") ||
-            clean.endsWith("us") ||
-            clean.endsWith("is") ||
-            clean.endsWith("ch") ||
-            clean.endsWith("s")
-        if (!hasRSound && !hasTrailingFricative) return false
+            clean.endsWith("ck")
+        if (!hasRSound || !hasTrailingFricative) return false
 
         val targets = arrayOf("zyrax", "zirax", "zyrex", "zerax")
-        return targets.any { editDistance(clean, it) <= 2 }
+        return targets.any { editDistance(clean, it) <= 1 }
     }
 
     private fun canonicalizeWakeSpans(rawText: String): String {

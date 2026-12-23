@@ -228,6 +228,53 @@ class AssistantModeBehaviorTest {
     }
 
     @Test
+    fun `glass core orb visual spec honors sizing, real rms reactivity, mute desaturation, and reduced motion`() {
+        val spec = com.example.voice.GlassOrbVisualSpec
+        assertTrue(spec.SPHERE_DIAMETER_DP in 52f..56f)
+        assertTrue(spec.CONTAINER_SIZE_DP >= 48f)
+
+        // Idle: slow barely noticeable breathing, disabled when reduced motion is enabled
+        val idleLow = spec.resolveTarget(MiniOrbVisualState.STANDBY, rawRms = 0f, breathPhaseRad = -Math.PI / 2.0, reducedMotion = false)
+        val idleHigh = spec.resolveTarget(MiniOrbVisualState.STANDBY, rawRms = 0f, breathPhaseRad = Math.PI / 2.0, reducedMotion = false)
+        assertTrue(idleHigh.coreIntensity > idleLow.coreIntensity)
+        assertTrue(idleHigh.sphereScale - idleLow.sphereScale <= 0.03f)
+        assertTrue(idleHigh.continuouslyAnimating)
+
+        val idleReduced = spec.resolveTarget(MiniOrbVisualState.STANDBY, rawRms = 0f, breathPhaseRad = Math.PI / 2.0, reducedMotion = true)
+        assertFalse(idleReduced.continuouslyAnimating)
+        assertEquals(1.0f, idleReduced.sphereScale, 0.0001f)
+
+        // Listening & Speaking: strictly react to real microphone/audio RMS, no pretend continuous animation
+        val listenQuiet = spec.resolveTarget(MiniOrbVisualState.LISTENING, rawRms = 0f, breathPhaseRad = 0.0, reducedMotion = false)
+        val listenLoud = spec.resolveTarget(MiniOrbVisualState.LISTENING, rawRms = 0.85f, breathPhaseRad = 0.0, reducedMotion = false)
+        assertFalse(listenQuiet.continuouslyAnimating)
+        assertTrue(listenLoud.coreIntensity > listenQuiet.coreIntensity + 0.2f)
+        assertTrue(listenLoud.rimIntensity > listenQuiet.rimIntensity + 0.15f)
+
+        val speakQuiet = spec.resolveTarget(MiniOrbVisualState.SPEAKING, rawRms = 0f, breathPhaseRad = 0.0, reducedMotion = false)
+        val speakLoud = spec.resolveTarget(MiniOrbVisualState.SPEAKING, rawRms = 0.9f, breathPhaseRad = 0.0, reducedMotion = false)
+        assertFalse(speakQuiet.continuouslyAnimating)
+        assertTrue(speakLoud.coreRadiusFactor > speakQuiet.coreRadiusFactor + 0.08f)
+
+        // Thinking: slow internal orbital movement disabled under reduced motion
+        val thinking = spec.resolveTarget(MiniOrbVisualState.UNDERSTANDING, rawRms = 0f, breathPhaseRad = 0.0, reducedMotion = false)
+        val thinkingReduced = spec.resolveTarget(MiniOrbVisualState.UNDERSTANDING, rawRms = 0f, breathPhaseRad = 0.0, reducedMotion = true)
+        assertTrue(thinking.orbitalMotionFactor > 0f)
+        assertEquals(0f, thinkingReduced.orbitalMotionFactor, 0.0001f)
+
+        // Muted: desaturated core, visible mute indicator, zero background animation
+        val muted = spec.resolveTarget(MiniOrbVisualState.MUTED, rawRms = 0.9f, breathPhaseRad = 1.2, reducedMotion = false)
+        assertEquals(1.0f, muted.desaturation, 0.0001f)
+        assertTrue(muted.showMuteIndicator)
+        assertFalse(muted.continuouslyAnimating)
+        assertEquals(spec.CORE_MUTED, muted.coreColor)
+
+        // Pure JVM blend helper stays deterministic
+        assertEquals(spec.CORE_IDLE, spec.blendArgb(spec.CORE_IDLE, spec.CORE_MUTED, 0f))
+        assertEquals(spec.CORE_MUTED, spec.blendArgb(spec.CORE_IDLE, spec.CORE_MUTED, 1f))
+    }
+
+    @Test
     fun `news research query builder targets Kenyan outlets and app discovery parses play packages cleanly`() {
         val newsEngine = NewsAndResearchEngine(WebKnowledgeClient(OkHttpClient()))
 

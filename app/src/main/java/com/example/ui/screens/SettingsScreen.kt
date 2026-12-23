@@ -25,9 +25,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -175,6 +179,8 @@ fun SettingsScreen(
     onRefreshInstalledVoices: () -> Unit = {},
     onSelectLocalVoice: (String) -> Unit = {},
     onPreviewLocalVoice: (String) -> Unit = {},
+    onSaveKokoroServerUrl: (String) -> Unit = {},
+    onTestKokoroServerUrl: (String) -> Unit = {},
     onSelectVoiceTonePreset: (String) -> Unit = {},
     onTogglePreferLocalNeuralVoice: (Boolean) -> Unit = {},
     onToggleAnnounceIncomingCalls: (Boolean) -> Unit = {},
@@ -812,7 +818,7 @@ fun SettingsScreen(
                 )
                 SettingToggleRow(
                     title = "Spoken Human Neural Responses",
-                    subtitle = "Uses only NVIDIA Magpie, Kokoro-82M Studio (54 free voices), and Instant Cloud Neural MP3 with sentence chunking",
+                    subtitle = "Uses only NVIDIA Magpie, 44 free Microsoft Edge Neural voices (no key), and 54 Kokoro-82M Studio voices via your Kokoro server URL",
                     checked = settings.voiceOutputEnabled,
                     onCheckedChange = onToggleVoiceOutput
                 )
@@ -843,13 +849,55 @@ fun SettingsScreen(
                     testTag = "toggle_auto_track_history"
                 )
                 SettingToggleRow(
-                    title = "Use Free Kokoro-82M / Cloud Neural MP3 Primary",
-                    subtitle = "Speaks with your chosen free human voice below (automated sentence chunking + offline MP3 cache; zero robotic TTS)",
+                    title = "Use Free Edge Neural / Kokoro-82M Voice Primary",
+                    subtitle = "Speaks with your chosen free human voice below (sentence chunking + offline MP3 cache; zero robotic TTS)",
                     checked = settings.preferLocalNeuralVoice,
                     onCheckedChange = onTogglePreferLocalNeuralVoice,
                     testTag = "toggle_prefer_local_neural_voice"
                 )
                 Spacer(Modifier.height(8.dp))
+                var kokoroUrlDraft by remember(settings.kokoroServerUrl) { mutableStateOf(settings.kokoroServerUrl) }
+                Text("Kokoro-82M Server URL (Optional)", style = MaterialTheme.typography.labelLarge, color = ArcCyan)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "All 44 Edge Neural voices work free with zero key. To use the 54 Kokoro-82M Studio voices, enter your OpenAI-compatible Kokoro server URL (e.g. http://192.168.1.50:8880).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = jc.mutedSlate
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = kokoroUrlDraft,
+                    onValueChange = { kokoroUrlDraft = it },
+                    label = { Text("Kokoro-82M Base URL") },
+                    placeholder = { Text("https://your-kokoro-server.example") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("kokoro_server_url_input")
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { onSaveKokoroServerUrl(kokoroUrlDraft) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("save_kokoro_url_btn")
+                    ) {
+                        Text("Save URL")
+                    }
+                    OutlinedButton(
+                        onClick = { onTestKokoroServerUrl(kokoroUrlDraft) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("test_kokoro_url_btn")
+                    ) {
+                        Text("Test Server")
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 Text("Voice Tone Preset", style = MaterialTheme.typography.labelLarge, color = ArcCyan)
                 Spacer(Modifier.height(4.dp))
                 FlowRow(
@@ -866,13 +914,36 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
+                var voiceEngineFilter by remember { mutableIntStateOf(0) } // 0=All, 1=Edge Neural, 2=Kokoro-82M
+                var voiceSearchQuery by remember { mutableStateOf("") }
+                val edgeCount = remember(uiState.availableLocalVoices) {
+                    uiState.availableLocalVoices.count { it.badge == "EDGE NEURAL" }
+                }
+                val kokoroCount = remember(uiState.availableLocalVoices) {
+                    uiState.availableLocalVoices.count { it.badge == "KOKORO-82M" }
+                }
+                val filteredVoices = remember(uiState.availableLocalVoices, voiceEngineFilter, voiceSearchQuery) {
+                    val q = voiceSearchQuery.trim().lowercase()
+                    uiState.availableLocalVoices.filter { v ->
+                        val engineMatch = when (voiceEngineFilter) {
+                            1 -> v.badge == "EDGE NEURAL"
+                            2 -> v.badge == "KOKORO-82M"
+                            else -> true
+                        }
+                        val queryMatch = q.isEmpty() ||
+                            v.displayName.lowercase().contains(q) ||
+                            v.localeTag.lowercase().contains(q) ||
+                            v.id.lowercase().contains(q)
+                        engineMatch && queryMatch
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "Kokoro-82M Studio (54) & Cloud Neural MP3 (${uiState.availableLocalVoices.size} Free Voices)",
+                        "Free Human Neural Voices (${uiState.availableLocalVoices.size} Total)",
                         style = MaterialTheme.typography.labelLarge,
                         color = ArcCyan
                     )
@@ -883,42 +954,94 @@ fun SettingsScreen(
                         Icon(Icons.Filled.Refresh, contentDescription = "Refresh free neural voices")
                     }
                 }
-                if (uiState.availableLocalVoices.isEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FilterChip(
+                        selected = voiceEngineFilter == 0,
+                        onClick = { voiceEngineFilter = 0 },
+                        label = { Text("All (${uiState.availableLocalVoices.size})") },
+                        modifier = Modifier.testTag("voice_filter_all")
+                    )
+                    FilterChip(
+                        selected = voiceEngineFilter == 1,
+                        onClick = { voiceEngineFilter = 1 },
+                        label = { Text("Edge Neural ($edgeCount)") },
+                        modifier = Modifier.testTag("voice_filter_edge")
+                    )
+                    FilterChip(
+                        selected = voiceEngineFilter == 2,
+                        onClick = { voiceEngineFilter = 2 },
+                        label = { Text("Kokoro-82M ($kokoroCount)") },
+                        modifier = Modifier.testTag("voice_filter_kokoro")
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = voiceSearchQuery,
+                    onValueChange = { voiceSearchQuery = it },
+                    label = { Text("Search voices or accents (e.g. Ryan, UK, KE, Swahili, Heart)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("voice_search_input")
+                )
+                Spacer(Modifier.height(6.dp))
+                if (filteredVoices.isEmpty()) {
                     Text(
-                        "Tap Refresh to load all 54 Kokoro-82M Studio & 38 Instant Cloud Neural MP3 free voices.",
+                        if (uiState.availableLocalVoices.isEmpty()) {
+                            "Tap Refresh to load all 44 Edge Neural & 54 Kokoro-82M Studio voices."
+                        } else {
+                            "No voices match \"$voiceSearchQuery\"."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = jc.mutedSlate
                     )
                 } else {
-                    uiState.availableLocalVoices.take(12).forEach { voiceOpt ->
-                        val isSelected = settings.selectedLocalVoiceId == voiceOpt.id
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(voiceOpt.displayName, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    "${voiceOpt.badge} • ${voiceOpt.localeTag}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (voiceOpt.qualityScore >= 700) ProfitEmerald else jc.mutedSlate
+                    Text(
+                        "Showing ${filteredVoices.size} of ${uiState.availableLocalVoices.size} voices — scroll to browse all",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = jc.mutedSlate
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        filteredVoices.forEach { voiceOpt ->
+                            val isSelected = settings.selectedLocalVoiceId == voiceOpt.id
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(voiceOpt.displayName, style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "${voiceOpt.badge} • ${voiceOpt.localeTag}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (voiceOpt.badge == "KOKORO-82M") ArcCyan else ProfitEmerald
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onPreviewLocalVoice(voiceOpt.id) },
+                                    modifier = Modifier.testTag("preview_local_voice_${voiceOpt.id.hashCode()}")
+                                ) {
+                                    Icon(Icons.Filled.VolumeUp, contentDescription = "Preview ${voiceOpt.displayName}")
+                                }
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = {
+                                        onSelectLocalVoice(voiceOpt.id)
+                                        onTogglePreferLocalNeuralVoice(true)
+                                    },
+                                    label = { Text(if (isSelected) "ACTIVE" else "USE") }
                                 )
                             }
-                            IconButton(
-                                onClick = { onPreviewLocalVoice(voiceOpt.id) },
-                                modifier = Modifier.testTag("preview_local_voice_${voiceOpt.id.hashCode()}")
-                            ) {
-                                Icon(Icons.Filled.VolumeUp, contentDescription = "Preview ${voiceOpt.displayName}")
-                            }
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = {
-                                    onSelectLocalVoice(voiceOpt.id)
-                                    onTogglePreferLocalNeuralVoice(true)
-                                },
-                                label = { Text(if (isSelected) "ACTIVE" else "USE") }
-                            )
                         }
                     }
                 }

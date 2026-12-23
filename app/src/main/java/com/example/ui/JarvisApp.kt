@@ -621,6 +621,8 @@ fun JarvisApp(viewModel: JarvisViewModel) {
                                             onRefreshInstalledVoices = viewModel::refreshInstalledVoices,
                                             onSelectLocalVoice = viewModel::selectLocalVoice,
                                             onPreviewLocalVoice = viewModel::previewLocalVoice,
+                                            onSaveKokoroServerUrl = viewModel::saveKokoroServerUrl,
+                                            onTestKokoroServerUrl = viewModel::testKokoroServerUrl,
                                             onSelectVoiceTonePreset = viewModel::selectVoiceTonePreset,
                                             onTogglePreferLocalNeuralVoice = viewModel::setPreferLocalNeuralVoice,
                                             onToggleAnnounceIncomingCalls = viewModel::setAnnounceIncomingCalls,

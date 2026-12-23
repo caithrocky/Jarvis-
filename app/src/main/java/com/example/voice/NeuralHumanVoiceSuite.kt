@@ -7,21 +7,31 @@ import com.example.domain.model.VoicePersonality
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.URLEncoder
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import java.util.UUID
 import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 
 enum class HumanNeuralEngine(val label: String) {
     NVIDIA_MAGPIE("NVIDIA Magpie TTS"),
-    KOKORO_82M_STUDIO("Kokoro-82M Studio"),
-    INSTANT_CLOUD_MP3("Instant Cloud Neural MP3")
+    EDGE_NEURAL("Edge Neural (Free)"),
+    KOKORO_82M_STUDIO("Kokoro-82M Studio")
 }
 
 data class NeuralVoiceProfile(
@@ -34,16 +44,20 @@ data class NeuralVoiceProfile(
     val isFree: Boolean = true
 )
 
+sealed class NeuralSynthOutcome {
+    data class Success(val mp3File: File) : NeuralSynthOutcome()
+    data class Error(val message: String) : NeuralSynthOutcome()
+}
+
 /**
- * 100% human-neural voice suite containing ONLY:
- * 1. NVIDIA Magpie TTS Multilingual voices (via VoicePersonality)
- * 2. ALL 54 official Kokoro-82M v1.0 Studio free voices (leave out none!)
- * 3. Instant Cloud Neural MP3 free voices across major languages & accents
- *
- * Includes automated sentence chunking (short opening chunk for low TTFB) and a
- * 30 MB LRU MP3 disk cache for instant offline replay — zero robotic Android TTS ever.
+ * 100% genuine human neural voice catalog — ZERO robotic Android TTS and ZERO disguised Google Translate voices:
+ * 1. NVIDIA Magpie TTS Multilingual voices (10 studio profiles, uses NVIDIA NIM key)
+ * 2. Microsoft Edge Read-Aloud Neural voices (44 genuinely distinct, 100% free, zero-key human voices)
+ * 3. ALL 54 official Kokoro-82M v1.0 Studio free voices (connects to real Kokoro-FastAPI server URL — never faked!)
  */
 object NeuralVoiceCatalog {
+
+    const val DEFAULT_FREE_VOICE_ID = "edge:en-GB-RyanNeural"
 
     /** All 54 official Kokoro-82M v1.0 Studio free voices. */
     val kokoro82mAllVoices: List<NeuralVoiceProfile> = listOf(
@@ -114,46 +128,57 @@ object NeuralVoiceCatalog {
         NeuralVoiceProfile("pm_santa", "Santa (PT • M)", HumanNeuralEngine.KOKORO_82M_STUDIO, "pt-BR", "M", "PT")
     )
 
-    /** Free Instant Cloud Neural MP3 voices across English accents & world languages. */
-    val instantCloudMp3AllVoices: List<NeuralVoiceProfile> = listOf(
-        NeuralVoiceProfile("mp3:en-US", "Cloud Neural US English", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-US", "N", "US"),
-        NeuralVoiceProfile("mp3:en-GB", "Cloud Neural UK English", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-GB", "N", "UK"),
-        NeuralVoiceProfile("mp3:en-AU", "Cloud Neural Australian", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-AU", "N", "AU"),
-        NeuralVoiceProfile("mp3:en-CA", "Cloud Neural Canadian", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-CA", "N", "CA"),
-        NeuralVoiceProfile("mp3:en-IN", "Cloud Neural Indian English", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-IN", "N", "IN"),
-        NeuralVoiceProfile("mp3:en-IE", "Cloud Neural Irish English", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-IE", "N", "IE"),
-        NeuralVoiceProfile("mp3:en-NZ", "Cloud Neural NZ English", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-NZ", "N", "NZ"),
-        NeuralVoiceProfile("mp3:en-ZA", "Cloud Neural South Africa", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-ZA", "N", "ZA"),
-        NeuralVoiceProfile("mp3:en-KE", "Cloud Neural Kenyan English", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-KE", "N", "KE"),
-        NeuralVoiceProfile("mp3:en-NG", "Cloud Neural Nigerian English", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-NG", "N", "NG"),
-        NeuralVoiceProfile("mp3:en-SG", "Cloud Neural Singaporean", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-SG", "N", "SG"),
-        NeuralVoiceProfile("mp3:en-PH", "Cloud Neural Philippine", HumanNeuralEngine.INSTANT_CLOUD_MP3, "en-PH", "N", "PH"),
-        NeuralVoiceProfile("mp3:sw", "Cloud Neural Swahili", HumanNeuralEngine.INSTANT_CLOUD_MP3, "sw", "N", "KE"),
-        NeuralVoiceProfile("mp3:es", "Cloud Neural Spanish", HumanNeuralEngine.INSTANT_CLOUD_MP3, "es", "N", "ES"),
-        NeuralVoiceProfile("mp3:es-MX", "Cloud Neural Mexican Spanish", HumanNeuralEngine.INSTANT_CLOUD_MP3, "es-MX", "N", "MX"),
-        NeuralVoiceProfile("mp3:fr", "Cloud Neural French", HumanNeuralEngine.INSTANT_CLOUD_MP3, "fr", "N", "FR"),
-        NeuralVoiceProfile("mp3:de", "Cloud Neural German", HumanNeuralEngine.INSTANT_CLOUD_MP3, "de", "N", "DE"),
-        NeuralVoiceProfile("mp3:it", "Cloud Neural Italian", HumanNeuralEngine.INSTANT_CLOUD_MP3, "it", "N", "IT"),
-        NeuralVoiceProfile("mp3:pt-BR", "Cloud Neural Portuguese (BR)", HumanNeuralEngine.INSTANT_CLOUD_MP3, "pt-BR", "N", "BR"),
-        NeuralVoiceProfile("mp3:pt-PT", "Cloud Neural Portuguese (PT)", HumanNeuralEngine.INSTANT_CLOUD_MP3, "pt-PT", "N", "PT"),
-        NeuralVoiceProfile("mp3:hi", "Cloud Neural Hindi", HumanNeuralEngine.INSTANT_CLOUD_MP3, "hi", "N", "IN"),
-        NeuralVoiceProfile("mp3:ar", "Cloud Neural Arabic", HumanNeuralEngine.INSTANT_CLOUD_MP3, "ar", "N", "AR"),
-        NeuralVoiceProfile("mp3:ja", "Cloud Neural Japanese", HumanNeuralEngine.INSTANT_CLOUD_MP3, "ja", "N", "JP"),
-        NeuralVoiceProfile("mp3:ko", "Cloud Neural Korean", HumanNeuralEngine.INSTANT_CLOUD_MP3, "ko", "N", "KR"),
-        NeuralVoiceProfile("mp3:zh-CN", "Cloud Neural Mandarin (CN)", HumanNeuralEngine.INSTANT_CLOUD_MP3, "zh-CN", "N", "CN"),
-        NeuralVoiceProfile("mp3:zh-TW", "Cloud Neural Mandarin (TW)", HumanNeuralEngine.INSTANT_CLOUD_MP3, "zh-TW", "N", "TW"),
-        NeuralVoiceProfile("mp3:ru", "Cloud Neural Russian", HumanNeuralEngine.INSTANT_CLOUD_MP3, "ru", "N", "RU"),
-        NeuralVoiceProfile("mp3:tr", "Cloud Neural Turkish", HumanNeuralEngine.INSTANT_CLOUD_MP3, "tr", "N", "TR"),
-        NeuralVoiceProfile("mp3:nl", "Cloud Neural Dutch", HumanNeuralEngine.INSTANT_CLOUD_MP3, "nl", "N", "NL"),
-        NeuralVoiceProfile("mp3:pl", "Cloud Neural Polish", HumanNeuralEngine.INSTANT_CLOUD_MP3, "pl", "N", "PL"),
-        NeuralVoiceProfile("mp3:vi", "Cloud Neural Vietnamese", HumanNeuralEngine.INSTANT_CLOUD_MP3, "vi", "N", "VN"),
-        NeuralVoiceProfile("mp3:id", "Cloud Neural Indonesian", HumanNeuralEngine.INSTANT_CLOUD_MP3, "id", "N", "ID"),
-        NeuralVoiceProfile("mp3:th", "Cloud Neural Thai", HumanNeuralEngine.INSTANT_CLOUD_MP3, "th", "N", "TH"),
-        NeuralVoiceProfile("mp3:uk", "Cloud Neural Ukrainian", HumanNeuralEngine.INSTANT_CLOUD_MP3, "uk", "N", "UA"),
-        NeuralVoiceProfile("mp3:sv", "Cloud Neural Swedish", HumanNeuralEngine.INSTANT_CLOUD_MP3, "sv", "N", "SE"),
-        NeuralVoiceProfile("mp3:no", "Cloud Neural Norwegian", HumanNeuralEngine.INSTANT_CLOUD_MP3, "no", "N", "NO"),
-        NeuralVoiceProfile("mp3:da", "Cloud Neural Danish", HumanNeuralEngine.INSTANT_CLOUD_MP3, "da", "N", "DK"),
-        NeuralVoiceProfile("mp3:fi", "Cloud Neural Finnish", HumanNeuralEngine.INSTANT_CLOUD_MP3, "fi", "N", "FI")
+    /** 44 genuinely distinct, 100% free, zero-key Microsoft Edge Neural voices (real studio prosody). */
+    val edgeNeuralAllVoices: List<NeuralVoiceProfile> = listOf(
+        // British English (Jarvis-style & studio)
+        NeuralVoiceProfile("edge:en-GB-RyanNeural", "Ryan (UK • M • Jarvis)", HumanNeuralEngine.EDGE_NEURAL, "en-GB", "M", "UK"),
+        NeuralVoiceProfile("edge:en-GB-ThomasNeural", "Thomas (UK • M • Calm)", HumanNeuralEngine.EDGE_NEURAL, "en-GB", "M", "UK"),
+        NeuralVoiceProfile("edge:en-GB-SoniaNeural", "Sonia (UK • F • Studio)", HumanNeuralEngine.EDGE_NEURAL, "en-GB", "F", "UK"),
+        NeuralVoiceProfile("edge:en-GB-LibbyNeural", "Libby (UK • F • Warm)", HumanNeuralEngine.EDGE_NEURAL, "en-GB", "F", "UK"),
+        NeuralVoiceProfile("edge:en-GB-MaisieNeural", "Maisie (UK • F • Bright)", HumanNeuralEngine.EDGE_NEURAL, "en-GB", "F", "UK"),
+        // American English (Multilingual HD & classic neural)
+        NeuralVoiceProfile("edge:en-US-AndrewMultilingualNeural", "Andrew HD (US • M • Natural)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "M", "US"),
+        NeuralVoiceProfile("edge:en-US-AvaMultilingualNeural", "Ava HD (US • F • Warm)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "F", "US"),
+        NeuralVoiceProfile("edge:en-US-BrianMultilingualNeural", "Brian HD (US • M • Deep)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "M", "US"),
+        NeuralVoiceProfile("edge:en-US-EmmaMultilingualNeural", "Emma HD (US • F • Crisp)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "F", "US"),
+        NeuralVoiceProfile("edge:en-US-AriaNeural", "Aria (US • F • Expressive)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "F", "US"),
+        NeuralVoiceProfile("edge:en-US-GuyNeural", "Guy (US • M • Confident)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "M", "US"),
+        NeuralVoiceProfile("edge:en-US-ChristopherNeural", "Christopher (US • M • Exec)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "M", "US"),
+        NeuralVoiceProfile("edge:en-US-JennyNeural", "Jenny (US • F • Assistant)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "F", "US"),
+        NeuralVoiceProfile("edge:en-US-EricNeural", "Eric (US • M • Smooth)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "M", "US"),
+        NeuralVoiceProfile("edge:en-US-MichelleNeural", "Michelle (US • F • Soft)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "F", "US"),
+        NeuralVoiceProfile("edge:en-US-RogerNeural", "Roger (US • M • Rich)", HumanNeuralEngine.EDGE_NEURAL, "en-US", "M", "US"),
+        // African English & Swahili
+        NeuralVoiceProfile("edge:en-KE-AsiliaNeural", "Asilia (KE • F)", HumanNeuralEngine.EDGE_NEURAL, "en-KE", "F", "KE"),
+        NeuralVoiceProfile("edge:en-KE-ChilembaNeural", "Chilemba (KE • M)", HumanNeuralEngine.EDGE_NEURAL, "en-KE", "M", "KE"),
+        NeuralVoiceProfile("edge:sw-KE-ZuriNeural", "Zuri (Swahili • F)", HumanNeuralEngine.EDGE_NEURAL, "sw-KE", "F", "KE"),
+        NeuralVoiceProfile("edge:sw-KE-RafikiNeural", "Rafiki (Swahili • M)", HumanNeuralEngine.EDGE_NEURAL, "sw-KE", "M", "KE"),
+        NeuralVoiceProfile("edge:en-NG-EzinneNeural", "Ezinne (NG • F)", HumanNeuralEngine.EDGE_NEURAL, "en-NG", "F", "NG"),
+        NeuralVoiceProfile("edge:en-NG-AbeoNeural", "Abeo (NG • M)", HumanNeuralEngine.EDGE_NEURAL, "en-NG", "M", "NG"),
+        NeuralVoiceProfile("edge:en-ZA-LeahNeural", "Leah (ZA • F)", HumanNeuralEngine.EDGE_NEURAL, "en-ZA", "F", "ZA"),
+        NeuralVoiceProfile("edge:en-ZA-LukeNeural", "Luke (ZA • M)", HumanNeuralEngine.EDGE_NEURAL, "en-ZA", "M", "ZA"),
+        // Global English
+        NeuralVoiceProfile("edge:en-AU-NatashaNeural", "Natasha (AU • F)", HumanNeuralEngine.EDGE_NEURAL, "en-AU", "F", "AU"),
+        NeuralVoiceProfile("edge:en-AU-WilliamNeural", "William (AU • M)", HumanNeuralEngine.EDGE_NEURAL, "en-AU", "M", "AU"),
+        NeuralVoiceProfile("edge:en-CA-ClaraNeural", "Clara (CA • F)", HumanNeuralEngine.EDGE_NEURAL, "en-CA", "F", "CA"),
+        NeuralVoiceProfile("edge:en-CA-LiamNeural", "Liam (CA • M)", HumanNeuralEngine.EDGE_NEURAL, "en-CA", "M", "CA"),
+        NeuralVoiceProfile("edge:en-IE-EmilyNeural", "Emily (IE • F)", HumanNeuralEngine.EDGE_NEURAL, "en-IE", "F", "IE"),
+        NeuralVoiceProfile("edge:en-IE-ConnorNeural", "Connor (IE • M)", HumanNeuralEngine.EDGE_NEURAL, "en-IE", "M", "IE"),
+        NeuralVoiceProfile("edge:en-IN-NeerjaNeural", "Neerja (IN • F)", HumanNeuralEngine.EDGE_NEURAL, "en-IN", "F", "IN"),
+        NeuralVoiceProfile("edge:en-IN-PrabhatNeural", "Prabhat (IN • M)", HumanNeuralEngine.EDGE_NEURAL, "en-IN", "M", "IN"),
+        // World languages
+        NeuralVoiceProfile("edge:es-ES-ElviraNeural", "Elvira (ES • F)", HumanNeuralEngine.EDGE_NEURAL, "es-ES", "F", "ES"),
+        NeuralVoiceProfile("edge:es-MX-DaliaNeural", "Dalia (ES-MX • F)", HumanNeuralEngine.EDGE_NEURAL, "es-MX", "F", "MX"),
+        NeuralVoiceProfile("edge:fr-FR-DeniseNeural", "Denise (FR • F)", HumanNeuralEngine.EDGE_NEURAL, "fr-FR", "F", "FR"),
+        NeuralVoiceProfile("edge:de-DE-KatjaNeural", "Katja (DE • F)", HumanNeuralEngine.EDGE_NEURAL, "de-DE", "F", "DE"),
+        NeuralVoiceProfile("edge:it-IT-ElsaNeural", "Elsa (IT • F)", HumanNeuralEngine.EDGE_NEURAL, "it-IT", "F", "IT"),
+        NeuralVoiceProfile("edge:pt-BR-FranciscaNeural", "Francisca (PT-BR • F)", HumanNeuralEngine.EDGE_NEURAL, "pt-BR", "F", "BR"),
+        NeuralVoiceProfile("edge:hi-IN-SwaraNeural", "Swara (HI • F)", HumanNeuralEngine.EDGE_NEURAL, "hi-IN", "F", "IN"),
+        NeuralVoiceProfile("edge:ar-EG-SalmaNeural", "Salma (AR • F)", HumanNeuralEngine.EDGE_NEURAL, "ar-EG", "F", "AR"),
+        NeuralVoiceProfile("edge:ja-JP-NanamiNeural", "Nanami (JP • F)", HumanNeuralEngine.EDGE_NEURAL, "ja-JP", "F", "JP"),
+        NeuralVoiceProfile("edge:ko-KR-SunHiNeural", "SunHi (KR • F)", HumanNeuralEngine.EDGE_NEURAL, "ko-KR", "F", "KR"),
+        NeuralVoiceProfile("edge:zh-CN-XiaoxiaoNeural", "Xiaoxiao (ZH • F)", HumanNeuralEngine.EDGE_NEURAL, "zh-CN", "F", "CN"),
+        NeuralVoiceProfile("edge:ru-RU-SvetlanaNeural", "Svetlana (RU • F)", HumanNeuralEngine.EDGE_NEURAL, "ru-RU", "F", "RU")
     )
 
     val magpieProfiles: List<NeuralVoiceProfile> = VoicePersonality.entries.map { vp ->
@@ -168,7 +193,7 @@ object NeuralVoiceCatalog {
     }
 
     val allFreeHumanVoices: List<NeuralVoiceProfile> =
-        magpieProfiles + kokoro82mAllVoices + instantCloudMp3AllVoices
+        magpieProfiles + edgeNeuralAllVoices + kokoro82mAllVoices
 
     fun findProfile(voiceId: String?): NeuralVoiceProfile? {
         if (voiceId.isNullOrBlank()) return null
@@ -178,41 +203,63 @@ object NeuralVoiceCatalog {
     fun isKokoroVoice(voiceId: String?): Boolean =
         kokoro82mAllVoices.any { it.id.equals(voiceId, ignoreCase = true) }
 
-    fun isCloudMp3Voice(voiceId: String?): Boolean =
-        !voiceId.isNullOrBlank() && voiceId.startsWith("mp3:", ignoreCase = true)
+    fun isEdgeVoice(voiceId: String?): Boolean =
+        !voiceId.isNullOrBlank() && voiceId.startsWith("edge:", ignoreCase = true)
+
+    fun edgeShortName(voiceId: String?, fallbackLocaleTag: String = "en-GB"): String {
+        if (!voiceId.isNullOrBlank() && voiceId.startsWith("edge:", ignoreCase = true)) {
+            return voiceId.substring(5).trim()
+        }
+        val tag = fallbackLocaleTag.lowercase(Locale.US)
+        val match = edgeNeuralAllVoices.firstOrNull { it.languageTag.equals(tag, ignoreCase = true) }
+            ?: edgeNeuralAllVoices.firstOrNull { tag.startsWith(it.languageTag.substringBefore("-").lowercase(Locale.US)) }
+        return match?.id?.removePrefix("edge:") ?: "en-GB-RyanNeural"
+    }
 
     fun toInstalledVoiceOptions(): List<InstalledVoiceOption> =
-        (kokoro82mAllVoices + instantCloudMp3AllVoices).map { vp ->
+        (edgeNeuralAllVoices + kokoro82mAllVoices).map { vp ->
             InstalledVoiceOption(
                 id = vp.id,
                 displayName = vp.displayName,
                 localeTag = vp.languageTag,
                 isNetwork = true,
-                qualityScore = if (vp.engine == HumanNeuralEngine.KOKORO_82M_STUDIO) 980 else 900,
-                badge = if (vp.engine == HumanNeuralEngine.KOKORO_82M_STUDIO) "KOKORO-82M" else "NEURAL MP3"
+                qualityScore = if (vp.engine == HumanNeuralEngine.EDGE_NEURAL) 960 else 980,
+                badge = if (vp.engine == HumanNeuralEngine.EDGE_NEURAL) "EDGE NEURAL" else "KOKORO-82M"
             )
         }
 
-    fun resolveCloudMp3Lang(voiceId: String?, fallbackLocaleTag: String = "en-US"): String {
+    fun resolveVoiceLocale(voiceId: String?, fallbackLocaleTag: String = "en-GB"): String {
         val profile = findProfile(voiceId)
-        if (profile != null) {
-            return profile.languageTag.ifBlank { fallbackLocaleTag }
-        }
-        return if (!voiceId.isNullOrBlank() && voiceId.startsWith("mp3:")) {
-            voiceId.removePrefix("mp3:").ifBlank { fallbackLocaleTag }
-        } else {
-            fallbackLocaleTag
-        }
+        return profile?.languageTag?.ifBlank { fallbackLocaleTag } ?: fallbackLocaleTag
     }
 
     /**
-     * Automated sentence chunker for Instant Cloud Neural MP3 & Kokoro-82M.
-     * Keeps the first chunk compact (<= 90 chars) for rapid time-to-first-audio,
-     * and every subsequent chunk <= [maxChars] without ever chopping mid-word.
+     * Generates Microsoft Edge Read-Aloud Sec-MS-GEC token (SHA-256 of rounded 5-min Windows epoch ticks + token).
+     */
+    fun generateSecMsGec(unixSeconds: Long = System.currentTimeMillis() / 1000L): String {
+        val winEpochOffset = 11644473600L
+        var ticksSeconds = unixSeconds + winEpochOffset
+        ticksSeconds -= (ticksSeconds % 300L)
+        val ticks100ns = ticksSeconds * 10_000_000L
+        val payload = "${ticks100ns}$EDGE_TRUSTED_CLIENT_TOKEN"
+        return MessageDigest.getInstance("SHA-256")
+            .digest(payload.toByteArray(Charsets.US_ASCII))
+            .joinToString("") { "%02X".format(it) }
+    }
+
+    fun escapeSsmlText(text: String): String = text
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+
+    /**
+     * Automated sentence chunker for fast time-to-first-audio across Edge Neural & Kokoro-82M.
      */
     fun chunkTextForNeuralMp3(
         text: String,
-        maxChars: Int = 175,
+        maxChars: Int = 185,
         firstChunkMaxChars: Int = 90
     ): List<String> {
         val cleaned = text.replace(Regex("\\s+"), " ").trim()
@@ -256,12 +303,17 @@ object NeuralVoiceCatalog {
         }
         return out
     }
+
+    const val EDGE_TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
+    const val EDGE_CHROMIUM_FULL_VERSION = "143.0.3650.75"
+    const val EDGE_SEC_MS_GEC_VERSION = "1-$EDGE_CHROMIUM_FULL_VERSION"
 }
 
 /**
- * Zero-robotic-voice synthesizer & disk-cached MP3 player for:
- * - Kokoro-82M Studio (OpenAI-compatible /v1/audio/speech endpoint when configured/reachable)
- * - Instant Cloud Neural MP3 (free automated chunked MP3 backup + offline LRU cache)
+ * Genuine human neural TTS synthesizer & 30 MB LRU MP3 disk cache.
+ * Supports:
+ * - Microsoft Edge Read-Aloud Neural TTS (WebSocket, 100% free, zero API key, 44 distinct voices)
+ * - Kokoro-82M Studio (real OpenAI-compatible /v1/audio/speech endpoint — NEVER faked with a robotic fallback!)
  */
 class NeuralMp3Synthesizer(
     context: Context,
@@ -284,51 +336,76 @@ class NeuralMp3Synthesizer(
         }
     }
 
-    /**
-     * Synthesizes a single sentence chunk using Kokoro-82M Studio (if selected & endpoint configured),
-     * otherwise Instant Cloud Neural MP3 (100% free, zero API key). Always checks local LRU disk cache
-     * first so repeated & offline clips play instantaneously.
-     */
-    suspend fun fetchChunkMp3File(
+    suspend fun testKokoroServer(endpointUrl: String, voiceId: String = "af_heart"): Pair<Boolean, String> =
+        withContext(Dispatchers.IO) {
+            val cleanUrl = endpointUrl.trim().trimEnd('/')
+            if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+                return@withContext false to "Enter a valid http:// or https:// Kokoro-82M server URL."
+            }
+            val bytes = downloadKokoroMp3("Systems online.", voiceId, 1.0f, cleanUrl)
+            if (bytes != null && bytes.size > 256) {
+                true to "Kokoro-82M connected! Real audio received (${bytes.size / 1024} KB)."
+            } else {
+                false to "Could not reach Kokoro-82M /v1/audio/speech at $cleanUrl"
+            }
+        }
+
+    suspend fun fetchChunkMp3Outcome(
         chunkText: String,
         voiceId: String,
         languageTag: String,
         isOnline: Boolean,
-        speed: Float = 1.0f
-    ): File? = withContext(Dispatchers.IO) {
+        speed: Float = 1.0f,
+        pitchPercent: Int = 0
+    ): NeuralSynthOutcome = withContext(Dispatchers.IO) {
         val clean = chunkText.trim()
-        if (clean.isBlank()) return@withContext null
+        if (clean.isBlank()) return@withContext NeuralSynthOutcome.Error("Nothing to speak.")
 
-        val normalizedLang = NeuralVoiceCatalog.resolveCloudMp3Lang(voiceId, languageTag)
-        val cacheFile = cacheFileFor(voiceId, normalizedLang, clean)
+        val resolvedVoiceId = voiceId.ifBlank { NeuralVoiceCatalog.DEFAULT_FREE_VOICE_ID }
+        val normalizedLang = NeuralVoiceCatalog.resolveVoiceLocale(resolvedVoiceId, languageTag)
+        val cacheKeyVoice = if (NeuralVoiceCatalog.isKokoroVoice(resolvedVoiceId)) {
+            "$resolvedVoiceId@${kokoroEndpointUrl.trim()}"
+        } else {
+            resolvedVoiceId
+        }
+        val cacheFile = cacheFileFor(cacheKeyVoice, normalizedLang, clean)
         if (cacheFile.exists() && cacheFile.length() > 256L) {
             runCatching { cacheFile.setLastModified(System.currentTimeMillis()) }
-            return@withContext cacheFile
-        }
-        if (!isOnline) {
-            // Check language-only cached fallback for offline replay
-            val genericFallback = cacheFileFor("mp3:$normalizedLang", normalizedLang, clean)
-            return@withContext genericFallback.takeIf { it.exists() && it.length() > 256L }
+            return@withContext NeuralSynthOutcome.Success(cacheFile)
         }
 
-        // 1. Try Kokoro-82M Studio endpoint if user selected a Kokoro voice and endpoint is set
-        if (NeuralVoiceCatalog.isKokoroVoice(voiceId) && kokoroEndpointUrl.isNotBlank()) {
-            val kokoroBytes = downloadKokoroMp3(clean, voiceId, speed)
-            if (kokoroBytes != null && kokoroBytes.size > 256) {
-                return@withContext writeCacheFile(cacheFile, kokoroBytes)
+        if (!isOnline) {
+            return@withContext NeuralSynthOutcome.Error("Offline — phrase not cached yet.")
+        }
+
+        // 1. Kokoro-82M Studio: ONLY call the real Kokoro server — NEVER disguise a robotic fallback as Kokoro!
+        if (NeuralVoiceCatalog.isKokoroVoice(resolvedVoiceId)) {
+            val server = kokoroEndpointUrl.trim()
+            if (server.isBlank()) {
+                return@withContext NeuralSynthOutcome.Error(
+                    "Set your Kokoro-82M server URL in Settings, or pick a free Edge Neural voice."
+                )
+            }
+            val kokoroBytes = downloadKokoroMp3(clean, resolvedVoiceId, speed, server)
+            return@withContext if (kokoroBytes != null && kokoroBytes.size > 256) {
+                NeuralSynthOutcome.Success(writeCacheFile(cacheFile, kokoroBytes))
+            } else {
+                NeuralSynthOutcome.Error("Kokoro-82M server unreachable at $server")
             }
         }
 
-        // 2. Instant Cloud Neural MP3 backup (100% free, zero key, chunked <= 180 chars)
-        val mp3Bytes = downloadInstantCloudMp3(clean, normalizedLang)
-        if (mp3Bytes != null && mp3Bytes.size > 256) {
-            return@withContext writeCacheFile(cacheFile, mp3Bytes)
+        // 2. Microsoft Edge Read-Aloud Neural TTS (real human neural voices, zero key, zero Google Translate robot)
+        val shortName = NeuralVoiceCatalog.edgeShortName(resolvedVoiceId, normalizedLang)
+        val edgeBytes = synthesizeEdgeNeuralMp3(clean, shortName, speed, pitchPercent)
+        return@withContext if (edgeBytes != null && edgeBytes.size > 256) {
+            NeuralSynthOutcome.Success(writeCacheFile(cacheFile, edgeBytes))
+        } else {
+            NeuralSynthOutcome.Error("Free Edge Neural voice unavailable right now — check internet or try again.")
         }
-        null
     }
 
-    private fun downloadKokoroMp3(text: String, voiceId: String, speed: Float): ByteArray? {
-        val baseUrl = kokoroEndpointUrl.trim().trimEnd('/')
+    private fun downloadKokoroMp3(text: String, voiceId: String, speed: Float, baseEndpoint: String): ByteArray? {
+        val baseUrl = baseEndpoint.trim().trimEnd('/')
         if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) return null
         val endpoint = if (baseUrl.endsWith("/audio/speech")) baseUrl else "$baseUrl/v1/audio/speech"
         val json = JSONObject().apply {
@@ -349,25 +426,112 @@ class NeuralMp3Synthesizer(
         }.getOrNull()
     }
 
-    private fun downloadInstantCloudMp3(text: String, langTag: String): ByteArray? {
-        val encoded = runCatching { URLEncoder.encode(text.take(195), "UTF-8") }.getOrNull() ?: return null
-        val tl = langTag.trim().ifBlank { "en-US" }
-        val url = "https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=$tl&q=$encoded"
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-            .get()
-            .build()
-        return runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                val ct = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
-                if (!resp.isSuccessful || (ct.isNotBlank() && !ct.contains("audio") && !ct.contains("octet-stream"))) {
-                    null
-                } else {
-                    resp.body?.bytes()
-                }
+    private suspend fun synthesizeEdgeNeuralMp3(
+        text: String,
+        voiceShortName: String,
+        speed: Float,
+        pitchPercent: Int
+    ): ByteArray? = withTimeoutOrNull(9_000L) {
+        suspendCancellableCoroutine { cont ->
+            val connId = UUID.randomUUID().toString().replace("-", "")
+            val reqId = UUID.randomUUID().toString().replace("-", "")
+            val gec = NeuralVoiceCatalog.generateSecMsGec()
+            val wssUrl = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
+                "?TrustedClientToken=${NeuralVoiceCatalog.EDGE_TRUSTED_CLIENT_TOKEN}" +
+                "&Sec-MS-GEC=$gec" +
+                "&Sec-MS-GEC-Version=${NeuralVoiceCatalog.EDGE_SEC_MS_GEC_VERSION}" +
+                "&ConnectionId=$connId"
+
+            val request = Request.Builder()
+                .url(wssUrl)
+                .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/${NeuralVoiceCatalog.EDGE_CHROMIUM_FULL_VERSION} " +
+                        "Safari/537.36 Edg/${NeuralVoiceCatalog.EDGE_CHROMIUM_FULL_VERSION}"
+                )
+                .header("Pragma", "no-cache")
+                .header("Cache-Control", "no-cache")
+                .build()
+
+            val audioOut = ByteArrayOutputStream()
+            var finished = false
+            var socketRef: WebSocket? = null
+
+            fun finish(bytes: ByteArray?) {
+                if (finished) return
+                finished = true
+                runCatching { socketRef?.close(1000, "done") }
+                if (cont.isActive) cont.resume(bytes)
             }
-        }.getOrNull()
+
+            cont.invokeOnCancellation {
+                finished = true
+                runCatching { socketRef?.cancel() }
+            }
+
+            val ratePct = ((speed.coerceIn(0.65f, 1.55f) - 1.0f) * 100f).roundToInt()
+            val rateAttr = if (ratePct >= 0) "+$ratePct%" else "$ratePct%"
+            val pitchAttr = if (pitchPercent >= 0) "+${pitchPercent}Hz" else "${pitchPercent}Hz"
+            val timestamp = SimpleDateFormat("EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'", Locale.US)
+                .apply { timeZone = TimeZone.getTimeZone("UTC") }
+                .format(Date())
+            val lang = voiceShortName.split("-").take(2).joinToString("-").ifBlank { "en-GB" }
+            val escaped = NeuralVoiceCatalog.escapeSsmlText(text)
+
+            val configFrame = "X-Timestamp:$timestamp\r\n" +
+                "Content-Type:application/json; charset=utf-8\r\n" +
+                "Path:speech.config\r\n\r\n" +
+                """{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}"""
+
+            val ssmlBody = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='$lang'>" +
+                "<voice name='$voiceShortName'>" +
+                "<prosody pitch='$pitchAttr' rate='$rateAttr' volume='+0%'>$escaped</prosody>" +
+                "</voice></speak>"
+
+            val ssmlFrame = "X-RequestId:$reqId\r\n" +
+                "Content-Type:application/ssml+xml\r\n" +
+                "X-Timestamp:${timestamp}Z\r\n" +
+                "Path:ssml\r\n\r\n$ssmlBody"
+
+            val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send(configFrame)
+                    webSocket.send(ssmlFrame)
+                }
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    val arr = bytes.toByteArray()
+                    if (arr.size < 2) return
+                    val headerLen = ((arr[0].toInt() and 0xFF) shl 8) or (arr[1].toInt() and 0xFF)
+                    val audioStart = 2 + headerLen
+                    if (audioStart < arr.size) {
+                        val headerText = String(arr, 2, headerLen, Charsets.UTF_8)
+                        if (headerText.contains("Path:audio")) {
+                            audioOut.write(arr, audioStart, arr.size - audioStart)
+                        }
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (text.contains("Path:turn.end")) {
+                        val collected = audioOut.toByteArray()
+                        finish(collected.takeIf { it.size > 256 })
+                    }
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    finish(null)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    val collected = audioOut.toByteArray()
+                    finish(collected.takeIf { it.size > 256 })
+                }
+            })
+            socketRef = ws
+        }
     }
 
     suspend fun playMp3FileSuspend(

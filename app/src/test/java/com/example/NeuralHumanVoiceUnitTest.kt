@@ -39,17 +39,29 @@ class NeuralHumanVoiceUnitTest {
     }
 
     @Test
-    fun magpieAndInstantCloudMp3Catalogs_areCompleteAndUnique() {
+    fun magpieAndEdgeNeuralCatalogs_areCompleteAndUnique() {
         assertEquals(VoicePersonality.entries.size, NeuralVoiceCatalog.magpieProfiles.size)
-        assertTrue(NeuralVoiceCatalog.instantCloudMp3AllVoices.size >= 38)
-        assertTrue(NeuralVoiceCatalog.instantCloudMp3AllVoices.all { it.isFree && it.id.startsWith("mp3:") })
+        assertEquals(44, NeuralVoiceCatalog.edgeNeuralAllVoices.size)
+        assertTrue(NeuralVoiceCatalog.edgeNeuralAllVoices.all { it.isFree && it.id.startsWith("edge:") && it.engine == HumanNeuralEngine.EDGE_NEURAL })
+        assertEquals(44, NeuralVoiceCatalog.edgeNeuralAllVoices.map { it.id }.toSet().size)
 
         val discovered = VoiceEngineCatalog.discoverBestLocalVoices(null)
         assertEquals(
-            NeuralVoiceCatalog.kokoro82mAllVoices.size + NeuralVoiceCatalog.instantCloudMp3AllVoices.size,
+            NeuralVoiceCatalog.edgeNeuralAllVoices.size + NeuralVoiceCatalog.kokoro82mAllVoices.size,
             discovered.size
         )
-        assertTrue(discovered.all { it.badge == "KOKORO-82M" || it.badge == "NEURAL MP3" })
+        assertTrue(discovered.all { it.badge == "KOKORO-82M" || it.badge == "EDGE NEURAL" })
+
+        val gec = NeuralVoiceCatalog.generateSecMsGec(unixSeconds = 1700000000L)
+        assertEquals(64, gec.length)
+        assertTrue(gec.all { it in '0'..'9' || it in 'A'..'F' })
+
+        assertEquals(
+            "A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;",
+            NeuralVoiceCatalog.escapeSsmlText("A & B <C> \"D\" 'E'")
+        )
+        assertEquals("en-GB-RyanNeural", NeuralVoiceCatalog.edgeShortName("edge:en-GB-RyanNeural"))
+        assertEquals("sw-KE-ZuriNeural", NeuralVoiceCatalog.edgeShortName(null, "sw-KE"))
     }
 
     @Test
@@ -68,20 +80,36 @@ class NeuralHumanVoiceUnitTest {
     }
 
     @Test
-    fun speechHypothesisRanker_repairsHomophonesSlangAndPicksBestCommand() {
-        val best = SpeechHypothesisRanker.pickBestCandidate(
-            candidates = listOf("what's app open", "open what's up and text jen no wait jane"),
-            confidenceScores = floatArrayOf(0.55f, 0.72f),
+    fun speechHypothesisRanker_preservesVerbatimHighConfidenceSpeech() {
+        // High-confidence natural sentence MUST NOT be overridden by a low-confidence app-name guess
+        val verbatim = SpeechHypothesisRanker.pickBestCandidate(
+            candidates = listOf("open the window please", "open whatsapp please"),
+            confidenceScores = floatArrayOf(0.94f, 0.15f),
             installedAppNames = listOf("WhatsApp", "Chrome"),
             inStandby = false
         )
-        assertTrue(best.contains("WhatsApp"))
-        assertTrue(best.contains("jane", ignoreCase = true))
-        assertFalse(best.contains("jen", ignoreCase = true))
+        assertEquals("open the window please", verbatim)
 
-        val alarm = SpeechHypothesisRanker.repairTranscript("sit alrm at ate pm")
-        assertTrue(alarm.lowercase().contains("set alarm"))
-        assertTrue(alarm.lowercase().contains("8 pm"))
+        // Sentences containing "I mean" must NEVER have the first half chopped off
+        val keptFull = SpeechHypothesisRanker.repairTranscript("Wait for me, I mean we could go later")
+        assertEquals("Wait for me, I mean we could go later", keptFull)
+
+        // Casual "what's up" greeting stays "what's up", not "WhatsApp"
+        assertEquals("hey what's up friend", SpeechHypothesisRanker.repairTranscript("hey what's up friend"))
+
+        // Unambiguous split app names and leading filler still clean up cleanly
+        assertEquals("open WhatsApp", SpeechHypothesisRanker.repairTranscript("open what's up"))
+        assertEquals("answer the call", SpeechHypothesisRanker.repairTranscript("um pick up the cool"))
+
+        // Unrelated everyday names/cities must NOT trigger wake detection
+        assertEquals(
+            com.example.voice.WakeIntent.NONE,
+            com.example.voice.ContextualWakeDetector.evaluate("Hey Zara call Zach in Zurich").intent
+        )
+        assertEquals(
+            com.example.voice.WakeIntent.NONE,
+            com.example.voice.ContextualWakeDetector.evaluate("Hey Cyrus ask Rex about Sirius").intent
+        )
     }
 
     @Test
