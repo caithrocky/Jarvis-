@@ -626,6 +626,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         viewModelScope.launch {
+            voiceEngine.voicePlaybackError.collect { errMsg ->
+                _uiState.update { it.copy(snackbarMessage = errMsg) }
+            }
+        }
+
+        viewModelScope.launch {
             localRepo.latestConversationSummary.collect { summaryEntity ->
                 _uiState.update { it.copy(rollingSummary = summaryEntity?.summary.orEmpty()) }
             }

@@ -3,6 +3,8 @@ package com.example.voice
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.os.Handler
+import android.os.Looper
 import com.example.domain.model.VoicePersonality
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -25,6 +27,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
@@ -306,8 +310,67 @@ object NeuralVoiceCatalog {
 
     const val EDGE_TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
     const val EDGE_CHROMIUM_FULL_VERSION = "143.0.3650.75"
-    const val EDGE_SEC_MS_GEC_VERSION = "1-$EDGE_CHROMIUM_FULL_VERSION"
+    val EDGE_CHROMIUM_MAJOR_VERSION: String = EDGE_CHROMIUM_FULL_VERSION.substringBefore(".")
+    const val EDGE_SEC_MS_GEC_VERSION = "2-$EDGE_CHROMIUM_FULL_VERSION"
+    const val EDGE_SEC_MS_GEC_VERSION_FALLBACK = "1-$EDGE_CHROMIUM_FULL_VERSION"
+
+    /**
+     * Exact timestamp format expected by Microsoft Edge Read-Aloud WebSocket frames (no trailing 'Z').
+     */
+    fun formatEdgeTimestamp(date: Date = Date()): String =
+        SimpleDateFormat("EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'", Locale.US)
+            .apply { timeZone = TimeZone.getTimeZone("UTC") }
+            .format(date)
+
+    fun buildEdgeConfigFrame(timestamp: String): String =
+        "X-Timestamp:$timestamp\r\n" +
+            "Content-Type:application/json; charset=utf-8\r\n" +
+            "Path:speech.config\r\n\r\n" +
+            """{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}"""
+
+    fun buildEdgeSsmlFrame(
+        reqId: String,
+        timestamp: String,
+        voiceShortName: String,
+        rateAttr: String,
+        pitchAttr: String,
+        escapedText: String
+    ): String {
+        val lang = voiceShortName.split("-").take(2).joinToString("-").ifBlank { "en-GB" }
+        val ssmlBody = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='$lang'>" +
+            "<voice name='$voiceShortName'>" +
+            "<prosody pitch='$pitchAttr' rate='$rateAttr' volume='+0%'>$escapedText</prosody>" +
+            "</voice></speak>"
+        return "X-RequestId:$reqId\r\n" +
+            "Content-Type:application/ssml+xml\r\n" +
+            "X-Timestamp:$timestamp\r\n" +
+            "Path:ssml\r\n\r\n$ssmlBody"
+    }
+
+    fun parseHttpDateEpochSeconds(dateHeader: String?): Long? {
+        val raw = dateHeader?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val patterns = listOf(
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        )
+        for (pattern in patterns) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US)
+                    .apply { timeZone = TimeZone.getTimeZone("GMT") }
+                    .parse(raw)
+            }.getOrNull()
+            if (parsed != null) return parsed.time / 1000L
+        }
+        return null
+    }
 }
+
+private data class EdgeSynthResult(
+    val bytes: ByteArray?,
+    val httpCode: Int? = null,
+    val dateHeader: String? = null,
+    val error: String? = null
+)
 
 /**
  * Genuine human neural TTS synthesizer & 30 MB LRU MP3 disk cache.
@@ -320,6 +383,16 @@ class NeuralMp3Synthesizer(
     private val httpClient: OkHttpClient
 ) {
     private val cacheDir: File = File(context.cacheDir, "zyrax_neural_mp3_cache").apply { mkdirs() }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val wsClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(0L, TimeUnit.MILLISECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var clockSkewSeconds: Long = 0L
 
     @Volatile
     var kokoroEndpointUrl: String = ""
@@ -327,12 +400,22 @@ class NeuralMp3Synthesizer(
     @Volatile
     private var activeMediaPlayer: MediaPlayer? = null
 
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     fun stopPlayback() {
-        val mp = activeMediaPlayer
-        activeMediaPlayer = null
-        if (mp != null) {
-            runCatching { if (mp.isPlaying) mp.stop() }
-            runCatching { mp.release() }
+        runOnMain {
+            val mp = activeMediaPlayer
+            activeMediaPlayer = null
+            if (mp != null) {
+                runCatching { if (mp.isPlaying) mp.stop() }
+                runCatching { mp.release() }
+            }
         }
     }
 
@@ -396,11 +479,48 @@ class NeuralMp3Synthesizer(
 
         // 2. Microsoft Edge Read-Aloud Neural TTS (real human neural voices, zero key, zero Google Translate robot)
         val shortName = NeuralVoiceCatalog.edgeShortName(resolvedVoiceId, normalizedLang)
-        val edgeBytes = synthesizeEdgeNeuralMp3(clean, shortName, speed, pitchPercent)
+        var result = synthesizeEdgeNeuralMp3(
+            text = clean,
+            voiceShortName = shortName,
+            speed = speed,
+            pitchPercent = pitchPercent,
+            gecVersion = NeuralVoiceCatalog.EDGE_SEC_MS_GEC_VERSION
+        )
+        if (result.bytes == null && result.httpCode == 403) {
+            val serverEpoch = NeuralVoiceCatalog.parseHttpDateEpochSeconds(result.dateHeader)
+            if (serverEpoch != null) {
+                val localEpoch = System.currentTimeMillis() / 1000L
+                val newSkew = serverEpoch - localEpoch
+                if (kotlin.math.abs(newSkew - clockSkewSeconds) >= 30L) {
+                    clockSkewSeconds = newSkew
+                    result = synthesizeEdgeNeuralMp3(
+                        text = clean,
+                        voiceShortName = shortName,
+                        speed = speed,
+                        pitchPercent = pitchPercent,
+                        gecVersion = NeuralVoiceCatalog.EDGE_SEC_MS_GEC_VERSION
+                    )
+                }
+            }
+            if (result.bytes == null && result.httpCode == 403) {
+                result = synthesizeEdgeNeuralMp3(
+                    text = clean,
+                    voiceShortName = shortName,
+                    speed = speed,
+                    pitchPercent = pitchPercent,
+                    gecVersion = NeuralVoiceCatalog.EDGE_SEC_MS_GEC_VERSION_FALLBACK
+                )
+            }
+        }
+
+        val edgeBytes = result.bytes
         return@withContext if (edgeBytes != null && edgeBytes.size > 256) {
             NeuralSynthOutcome.Success(writeCacheFile(cacheFile, edgeBytes))
         } else {
-            NeuralSynthOutcome.Error("Free Edge Neural voice unavailable right now — check internet or try again.")
+            val reason = result.error
+                ?: result.httpCode?.let { "Edge Neural error (HTTP $it)" }
+                ?: "Edge Neural voice unavailable right now — check internet or try again."
+            NeuralSynthOutcome.Error(reason)
         }
     }
 
@@ -430,108 +550,129 @@ class NeuralMp3Synthesizer(
         text: String,
         voiceShortName: String,
         speed: Float,
-        pitchPercent: Int
-    ): ByteArray? = withTimeoutOrNull(9_000L) {
-        suspendCancellableCoroutine { cont ->
-            val connId = UUID.randomUUID().toString().replace("-", "")
-            val reqId = UUID.randomUUID().toString().replace("-", "")
-            val gec = NeuralVoiceCatalog.generateSecMsGec()
-            val wssUrl = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
-                "?TrustedClientToken=${NeuralVoiceCatalog.EDGE_TRUSTED_CLIENT_TOKEN}" +
-                "&Sec-MS-GEC=$gec" +
-                "&Sec-MS-GEC-Version=${NeuralVoiceCatalog.EDGE_SEC_MS_GEC_VERSION}" +
-                "&ConnectionId=$connId"
+        pitchPercent: Int,
+        gecVersion: String
+    ): EdgeSynthResult {
+        val result = withTimeoutOrNull(14_000L) {
+            suspendCancellableCoroutine { cont ->
+                val connId = UUID.randomUUID().toString().replace("-", "")
+                val reqId = UUID.randomUUID().toString().replace("-", "")
+                val muid = UUID.randomUUID().toString().replace("-", "").uppercase(Locale.US)
+                val adjustedEpoch = (System.currentTimeMillis() / 1000L) + clockSkewSeconds
+                val gec = NeuralVoiceCatalog.generateSecMsGec(unixSeconds = adjustedEpoch)
+                val wssUrl = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
+                    "?TrustedClientToken=${NeuralVoiceCatalog.EDGE_TRUSTED_CLIENT_TOKEN}" +
+                    "&Sec-MS-GEC=$gec" +
+                    "&Sec-MS-GEC-Version=$gecVersion" +
+                    "&ConnectionId=$connId"
 
-            val request = Request.Builder()
-                .url(wssUrl)
-                .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                        "(KHTML, like Gecko) Chrome/${NeuralVoiceCatalog.EDGE_CHROMIUM_FULL_VERSION} " +
-                        "Safari/537.36 Edg/${NeuralVoiceCatalog.EDGE_CHROMIUM_FULL_VERSION}"
-                )
-                .header("Pragma", "no-cache")
-                .header("Cache-Control", "no-cache")
-                .build()
+                val major = NeuralVoiceCatalog.EDGE_CHROMIUM_MAJOR_VERSION
+                val request = Request.Builder()
+                    .url(wssUrl)
+                    .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                            "(KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36 Edg/$major.0.0.0"
+                    )
+                    .header("Cookie", "muid=$muid")
+                    .header("Accept-Encoding", "gzip, deflate, br")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .header("Pragma", "no-cache")
+                    .header("Cache-Control", "no-cache")
+                    .build()
 
-            val audioOut = ByteArrayOutputStream()
-            var finished = false
-            var socketRef: WebSocket? = null
+                val audioOut = ByteArrayOutputStream()
+                val finished = AtomicBoolean(false)
+                var socketRef: WebSocket? = null
 
-            fun finish(bytes: ByteArray?) {
-                if (finished) return
-                finished = true
-                runCatching { socketRef?.close(1000, "done") }
-                if (cont.isActive) cont.resume(bytes)
-            }
-
-            cont.invokeOnCancellation {
-                finished = true
-                runCatching { socketRef?.cancel() }
-            }
-
-            val ratePct = ((speed.coerceIn(0.65f, 1.55f) - 1.0f) * 100f).roundToInt()
-            val rateAttr = if (ratePct >= 0) "+$ratePct%" else "$ratePct%"
-            val pitchAttr = if (pitchPercent >= 0) "+${pitchPercent}Hz" else "${pitchPercent}Hz"
-            val timestamp = SimpleDateFormat("EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'", Locale.US)
-                .apply { timeZone = TimeZone.getTimeZone("UTC") }
-                .format(Date())
-            val lang = voiceShortName.split("-").take(2).joinToString("-").ifBlank { "en-GB" }
-            val escaped = NeuralVoiceCatalog.escapeSsmlText(text)
-
-            val configFrame = "X-Timestamp:$timestamp\r\n" +
-                "Content-Type:application/json; charset=utf-8\r\n" +
-                "Path:speech.config\r\n\r\n" +
-                """{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}"""
-
-            val ssmlBody = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='$lang'>" +
-                "<voice name='$voiceShortName'>" +
-                "<prosody pitch='$pitchAttr' rate='$rateAttr' volume='+0%'>$escaped</prosody>" +
-                "</voice></speak>"
-
-            val ssmlFrame = "X-RequestId:$reqId\r\n" +
-                "Content-Type:application/ssml+xml\r\n" +
-                "X-Timestamp:${timestamp}Z\r\n" +
-                "Path:ssml\r\n\r\n$ssmlBody"
-
-            val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    webSocket.send(configFrame)
-                    webSocket.send(ssmlFrame)
+                fun finish(outcome: EdgeSynthResult) {
+                    if (!finished.compareAndSet(false, true)) return
+                    runCatching { socketRef?.close(1000, "done") }
+                    if (cont.isActive) cont.resume(outcome)
                 }
 
-                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    val arr = bytes.toByteArray()
-                    if (arr.size < 2) return
-                    val headerLen = ((arr[0].toInt() and 0xFF) shl 8) or (arr[1].toInt() and 0xFF)
-                    val audioStart = 2 + headerLen
-                    if (audioStart < arr.size) {
-                        val headerText = String(arr, 2, headerLen, Charsets.UTF_8)
-                        if (headerText.contains("Path:audio")) {
-                            audioOut.write(arr, audioStart, arr.size - audioStart)
+                cont.invokeOnCancellation {
+                    finished.set(true)
+                    runCatching { socketRef?.cancel() }
+                }
+
+                val ratePct = ((speed.coerceIn(0.65f, 1.55f) - 1.0f) * 100f).roundToInt()
+                val rateAttr = if (ratePct >= 0) "+$ratePct%" else "$ratePct%"
+                val pitchAttr = if (pitchPercent >= 0) "+${pitchPercent}Hz" else "${pitchPercent}Hz"
+                val timestamp = NeuralVoiceCatalog.formatEdgeTimestamp(Date(adjustedEpoch * 1000L))
+                val escaped = NeuralVoiceCatalog.escapeSsmlText(text)
+                val configFrame = NeuralVoiceCatalog.buildEdgeConfigFrame(timestamp)
+                val ssmlFrame = NeuralVoiceCatalog.buildEdgeSsmlFrame(
+                    reqId = reqId,
+                    timestamp = timestamp,
+                    voiceShortName = voiceShortName,
+                    rateAttr = rateAttr,
+                    pitchAttr = pitchAttr,
+                    escapedText = escaped
+                )
+
+                val ws = wsClient.newWebSocket(request, object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        val sentConfig = webSocket.send(configFrame)
+                        val sentSsml = webSocket.send(ssmlFrame)
+                        if (!sentConfig || !sentSsml) {
+                            finish(EdgeSynthResult(bytes = null, error = "Edge Neural failed to send speech request."))
                         }
                     }
-                }
 
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (text.contains("Path:turn.end")) {
-                        val collected = audioOut.toByteArray()
-                        finish(collected.takeIf { it.size > 256 })
+                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                        val arr = bytes.toByteArray()
+                        if (arr.size < 2) return
+                        val headerLen = ((arr[0].toInt() and 0xFF) shl 8) or (arr[1].toInt() and 0xFF)
+                        val audioStart = 2 + headerLen
+                        if (audioStart < arr.size) {
+                            val headerText = String(arr, 2, headerLen, Charsets.UTF_8)
+                            if (headerText.contains("Path:audio")) {
+                                synchronized(audioOut) {
+                                    audioOut.write(arr, audioStart, arr.size - audioStart)
+                                }
+                            }
+                        }
                     }
-                }
 
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    finish(null)
-                }
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        if (text.contains("Path:turn.end")) {
+                            val collected = synchronized(audioOut) { audioOut.toByteArray() }
+                            if (collected.size > 256) {
+                                finish(EdgeSynthResult(bytes = collected))
+                            } else {
+                                finish(EdgeSynthResult(bytes = null, error = "Edge Neural returned empty audio."))
+                            }
+                        }
+                    }
 
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    val collected = audioOut.toByteArray()
-                    finish(collected.takeIf { it.size > 256 })
-                }
-            })
-            socketRef = ws
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        val code = response?.code
+                        val dateHeader = response?.header("Date")
+                        val detail = when {
+                            code == 403 -> "Edge Neural rejected request (HTTP 403)"
+                            code != null -> "Edge Neural error (HTTP $code)"
+                            !t.message.isNullOrBlank() -> "Edge Neural error: ${t.message?.take(80)}"
+                            else -> "Edge Neural connection failed."
+                        }
+                        finish(EdgeSynthResult(bytes = null, httpCode = code, dateHeader = dateHeader, error = detail))
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        val collected = synchronized(audioOut) { audioOut.toByteArray() }
+                        if (collected.size > 256) {
+                            finish(EdgeSynthResult(bytes = collected))
+                        } else {
+                            val suffix = if (reason.isNotBlank()) ": $reason" else ""
+                            finish(EdgeSynthResult(bytes = null, error = "Edge Neural closed stream (code $code)$suffix"))
+                        }
+                    }
+                })
+                socketRef = ws
+            }
         }
+        return result ?: EdgeSynthResult(bytes = null, error = "Edge Neural timeout — check internet connection.")
     }
 
     suspend fun playMp3FileSuspend(
@@ -544,48 +685,74 @@ class NeuralMp3Synthesizer(
             cont.resume(false)
             return@suspendCancellableCoroutine
         }
-        val mp = MediaPlayer()
-        activeMediaPlayer = mp
-        var finished = false
-        fun finish(ok: Boolean) {
-            if (finished) return
-            finished = true
-            if (activeMediaPlayer === mp) activeMediaPlayer = null
-            runCatching { mp.release() }
+        val finished = AtomicBoolean(false)
+        var playerRef: MediaPlayer? = null
+
+        fun finish(ok: Boolean, deleteCorruptFile: Boolean = false) {
+            if (!finished.compareAndSet(false, true)) return
+            if (deleteCorruptFile) {
+                runCatching { file.delete() }
+            }
+            runOnMain {
+                val mp = playerRef
+                playerRef = null
+                if (mp != null) {
+                    if (activeMediaPlayer === mp) activeMediaPlayer = null
+                    runCatching { mp.release() }
+                }
+            }
             if (cont.isActive) cont.resume(ok)
         }
+
         cont.invokeOnCancellation {
-            runCatching { if (mp.isPlaying) mp.stop() }
-            finish(false)
+            runOnMain {
+                val mp = playerRef
+                if (mp != null) {
+                    runCatching { if (mp.isPlaying) mp.stop() }
+                }
+                finish(ok = false)
+            }
         }
-        runCatching {
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            mp.setDataSource(file.absolutePath)
-            mp.setOnPreparedListener { player ->
-                if (!isStillValid()) {
-                    finish(false)
-                    return@setOnPreparedListener
-                }
-                runCatching {
-                    val params = player.playbackParams
-                    params.speed = playbackRate.coerceIn(0.75f, 1.45f)
-                    player.playbackParams = params
-                }
-                onStart()
-                runCatching { player.start() }.onFailure { finish(false) }
+
+        runOnMain {
+            if (finished.get() || !isStillValid()) {
+                finish(ok = false)
+                return@runOnMain
             }
-            mp.setOnCompletionListener { finish(true) }
-            mp.setOnErrorListener { _, _, _ ->
-                finish(false)
-                true
-            }
-            mp.prepareAsync()
-        }.onFailure { finish(false) }
+            runCatching {
+                val mp = MediaPlayer()
+                playerRef = mp
+                activeMediaPlayer = mp
+                mp.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                mp.setDataSource(file.absolutePath)
+                mp.setOnPreparedListener { player ->
+                    if (finished.get() || !isStillValid()) {
+                        finish(ok = false)
+                        return@setOnPreparedListener
+                    }
+                    runCatching {
+                        val params = player.playbackParams
+                        params.speed = playbackRate.coerceIn(0.75f, 1.45f)
+                        player.playbackParams = params
+                    }
+                    runCatching {
+                        player.start()
+                        onStart()
+                    }.onFailure { finish(ok = false) }
+                }
+                mp.setOnCompletionListener { finish(ok = true) }
+                mp.setOnErrorListener { _, _, _ ->
+                    finish(ok = false, deleteCorruptFile = true)
+                    true
+                }
+                mp.prepareAsync()
+            }.onFailure { finish(ok = false, deleteCorruptFile = true) }
+        }
     }
 
     private fun cacheFileFor(voiceId: String, lang: String, text: String): File {

@@ -42,8 +42,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -186,6 +189,9 @@ class JarvisVoiceEngine(
 
     private val _statusDetail = MutableStateFlow("Always listening for \"Hey ZYRAX\"")
     val statusDetail: StateFlow<String> = _statusDetail.asStateFlow()
+
+    private val _voicePlaybackError = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val voicePlaybackError: SharedFlow<String> = _voicePlaybackError.asSharedFlow()
 
     @Volatile
     private var fluToleranceEnabled = true
@@ -367,8 +373,20 @@ class JarvisVoiceEngine(
         val profile = NeuralVoiceCatalog.findProfile(voiceId)
         _statusDetail.value = "Previewing ${profile?.displayName ?: voiceId}..."
         activeNeuralJob = engineScope.launch {
+            var previewSucceeded = false
+            var previewError: String? = null
             try {
-                speakWithNeuralMp3ChunksSuspend(sampleText, token, overrideVoiceId = voiceId)
+                val (spoke, errMsg) = speakWithNeuralMp3ChunksSuspend(sampleText, token, overrideVoiceId = voiceId)
+                previewSucceeded = spoke
+                if (!spoke && speechGeneration.get() == token) {
+                    val msg = errMsg ?: if (!isNetworkConnected()) {
+                        "Offline — preview not cached yet."
+                    } else {
+                        "Voice preview failed — check connection or pick another voice."
+                    }
+                    previewError = msg
+                    _voicePlaybackError.tryEmit(msg)
+                }
             } finally {
                 if (speechGeneration.get() == token) {
                     _rmsLevel.value = 0f
@@ -377,7 +395,11 @@ class JarvisVoiceEngine(
                     } else {
                         VoicePipelinePhase.STOPPED
                     }
-                    _statusDetail.value = "Voice preview finished"
+                    _statusDetail.value = if (previewSucceeded) {
+                        "Voice preview finished"
+                    } else {
+                        previewError ?: "Voice preview failed"
+                    }
                 }
             }
         }
@@ -392,6 +414,7 @@ class JarvisVoiceEngine(
         _phase.value = VoicePipelinePhase.SPEAKING_RESPONSE
         _statusDetail.value = "Speaking translation ($localeTag)..."
         activeNeuralJob = engineScope.launch {
+            var speechError: String? = null
             try {
                 val (spoke, errMsg) = speakWithNeuralMp3ChunksSuspend(
                     cleanText = clean,
@@ -399,13 +422,16 @@ class JarvisVoiceEngine(
                     overrideVoiceId = "edge:${NeuralVoiceCatalog.edgeShortName(null, localeTag)}",
                     overrideLangTag = localeTag
                 )
-                if (!spoke && speechGeneration.get() == token && !errMsg.isNullOrBlank()) {
-                    _statusDetail.value = errMsg
+                if (!spoke && speechGeneration.get() == token) {
+                    val msg = errMsg ?: "Voice unavailable — translation shown on screen."
+                    speechError = msg
+                    _statusDetail.value = msg
+                    _voicePlaybackError.tryEmit(msg)
                 }
             } finally {
                 withContext(NonCancellable) {
                     if (speechGeneration.get() == token) {
-                        onSpeechCompleted(followUpListen = false)
+                        onSpeechCompleted(followUpListen = false, errorMessage = speechError)
                     }
                 }
             }
@@ -788,6 +814,7 @@ class JarvisVoiceEngine(
 
         activeNeuralJob = engineScope.launch {
             var followUpAfterStream = false
+            var speechError: String? = null
             val sessionPlayer = SessionAudioPlayer(token)
             try {
                 // Allow any short pre-search effect ("Let me check that...") to finish while chunks prefetch in parallel
@@ -823,15 +850,25 @@ class JarvisVoiceEngine(
                                 // Seamless backup to Edge Neural / Kokoro-82M Studio (ZERO robotic TTS)
                                 sessionPlayer.drainAndClose()
                                 val (spokeBackup, errMsg) = speakWithNeuralMp3ChunksSuspend(cleanSentence, token)
-                                if (!spokeBackup && speechGeneration.get() == token && !errMsg.isNullOrBlank()) {
-                                    _statusDetail.value = errMsg
+                                if (!spokeBackup && speechGeneration.get() == token) {
+                                    val msg = errMsg ?: "Neural voice unavailable — reply shown on screen."
+                                    if (speechError == null) {
+                                        speechError = msg
+                                        _voicePlaybackError.tryEmit(msg)
+                                    }
+                                    _statusDetail.value = msg
                                 }
                             }
                         } else {
                             chunk.synthDeferred?.cancel()
                             val (spoke, errMsg) = speakWithNeuralMp3ChunksSuspend(cleanSentence, token)
-                            if (!spoke && speechGeneration.get() == token && !errMsg.isNullOrBlank()) {
-                                _statusDetail.value = errMsg
+                            if (!spoke && speechGeneration.get() == token) {
+                                val msg = errMsg ?: "Neural voice unavailable — reply shown on screen."
+                                if (speechError == null) {
+                                    speechError = msg
+                                    _voicePlaybackError.tryEmit(msg)
+                                }
+                                _statusDetail.value = msg
                             }
                         }
                     }
@@ -849,7 +886,7 @@ class JarvisVoiceEngine(
                 }
                 withContext(NonCancellable) {
                     if (speechGeneration.get() == token) {
-                        onSpeechCompleted(followUpAfterStream)
+                        onSpeechCompleted(followUpAfterStream, errorMessage = speechError)
                     }
                 }
             }
@@ -861,7 +898,8 @@ class JarvisVoiceEngine(
         if (speechGeneration.get() != sessionToken || streamingSpeechToken != sessionToken) return
         val clean = sanitizeSpeechInput(sentence)
         if (clean.isBlank()) return
-        val canUseMagpie = useNeuralNimTts &&
+        val canUseMagpie = !preferLocalNeuralVoice &&
+            useNeuralNimTts &&
             magpieTtsClient != null &&
             SecretsConfig.hasNvidiaNim &&
             isNetworkConnected()
@@ -922,19 +960,23 @@ class JarvisVoiceEngine(
 
         if (!canUseMagpie) {
             activeNeuralJob = engineScope.launch {
+                var speechError: String? = null
                 try {
                     val (spoke, errMsg) = speakWithNeuralMp3ChunksSuspend(clean, token)
                     if (!spoke && speechGeneration.get() == token) {
-                        _statusDetail.value = errMsg ?: if (!isNetworkConnected()) {
+                        val msg = errMsg ?: if (!isNetworkConnected()) {
                             "Offline (uncached phrase) — reply shown on screen"
                         } else {
                             "Neural voice unavailable — reply shown on screen"
                         }
+                        speechError = msg
+                        _statusDetail.value = msg
+                        _voicePlaybackError.tryEmit(msg)
                     }
                 } finally {
                     withContext(NonCancellable) {
                         if (speechGeneration.get() == token) {
-                            onSpeechCompleted(followUpListen)
+                            onSpeechCompleted(followUpListen, errorMessage = speechError)
                         }
                     }
                 }
@@ -944,6 +986,7 @@ class JarvisVoiceEngine(
 
         val chunks = splitIntoSpeechSentences(clean)
         activeNeuralJob = engineScope.launch {
+            var speechError: String? = null
             // Sliding 4-ahead prefetch window so chunks synthesize concurrently with zero inter-sentence stall
             val prefetchQueue = ArrayDeque<Deferred<SynthesizedAudio?>?>()
             val preloadCount = minOf(chunks.size, 4)
@@ -980,7 +1023,10 @@ class JarvisVoiceEngine(
                             val remaining = chunks.drop(idx).joinToString(" ")
                             val (spokeBackup, errMsg) = speakWithNeuralMp3ChunksSuspend(remaining, token)
                             if (!spokeBackup && speechGeneration.get() == token) {
-                                _statusDetail.value = errMsg ?: "Neural voices unreachable — reply shown on screen"
+                                val msg = errMsg ?: "Neural voices unreachable — reply shown on screen"
+                                speechError = msg
+                                _statusDetail.value = msg
+                                _voicePlaybackError.tryEmit(msg)
                             }
                             break
                         }
@@ -997,7 +1043,7 @@ class JarvisVoiceEngine(
                 prefetchQueue.clear()
                 withContext(NonCancellable) {
                     if (speechGeneration.get() == token) {
-                        onSpeechCompleted(followUpListen)
+                        onSpeechCompleted(followUpListen, errorMessage = speechError)
                     }
                 }
             }
@@ -1127,7 +1173,14 @@ class JarvisVoiceEngine(
                     onStart = { _rmsLevel.value = 0.56f },
                     isStillValid = { speechGeneration.get() == token }
                 )
-                if (ok) playedAny = true else break
+                if (ok) {
+                    playedAny = true
+                } else {
+                    if (speechGeneration.get() == token && lastError == null) {
+                        lastError = "Audio playback failed on device (MP3 decoder error)."
+                    }
+                    break
+                }
             }
         } finally {
             _rmsLevel.value = 0f
@@ -1361,21 +1414,22 @@ class JarvisVoiceEngine(
         return (rms * 3.4f).coerceIn(0.14f, 1.0f)
     }
 
-    private fun onSpeechCompleted(followUpListen: Boolean) {
+    private fun onSpeechCompleted(followUpListen: Boolean, errorMessage: String? = null) {
         vad.stopBargeInMonitor()
         _rmsLevel.value = 0f
         mainHandler.post {
             abandonAudioFocus()
             followUpDirectTryActive = false
+            val preservedError = errorMessage?.takeIf { it.isNotBlank() }
             if (_isMuted.value) {
                 _phase.value = VoicePipelinePhase.STOPPED
-                _statusDetail.value = "Microphone muted"
+                _statusDetail.value = preservedError ?: "Microphone muted"
             } else if (alwaysOnEnabled) {
                 // Always stay inside silent AudioRecord standby with zero mic chime
                 continuousSession = followUpListen
                 followUpExpiresAtMs = if (followUpListen) System.currentTimeMillis() + 20_000L else 0L
                 _phase.value = VoicePipelinePhase.WAKE_WORD_STANDBY
-                _statusDetail.value = if (followUpListen) {
+                _statusDetail.value = preservedError ?: if (followUpListen) {
                     "Listening for follow-up, Sir..."
                 } else {
                     "Always listening for \"Hey ZYRAX\""
@@ -1385,7 +1439,7 @@ class JarvisVoiceEngine(
                 continuousSession = false
                 followUpExpiresAtMs = 0L
                 _phase.value = VoicePipelinePhase.STOPPED
-                _statusDetail.value = "Voice standby"
+                _statusDetail.value = preservedError ?: "Voice standby"
             }
         }
     }

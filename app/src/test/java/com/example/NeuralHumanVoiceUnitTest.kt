@@ -62,6 +62,30 @@ class NeuralHumanVoiceUnitTest {
         )
         assertEquals("en-GB-RyanNeural", NeuralVoiceCatalog.edgeShortName("edge:en-GB-RyanNeural"))
         assertEquals("sw-KE-ZuriNeural", NeuralVoiceCatalog.edgeShortName(null, "sw-KE"))
+
+        // Edge Read-Aloud protocol regression guards
+        assertTrue(NeuralVoiceCatalog.EDGE_SEC_MS_GEC_VERSION.startsWith("2-"))
+        assertTrue(NeuralVoiceCatalog.EDGE_SEC_MS_GEC_VERSION_FALLBACK.startsWith("1-"))
+        assertEquals("143", NeuralVoiceCatalog.EDGE_CHROMIUM_MAJOR_VERSION)
+
+        val formattedTs = NeuralVoiceCatalog.formatEdgeTimestamp(java.util.Date(1700000000_000L))
+        assertTrue(formattedTs.contains("GMT+0000 (Coordinated Universal Time)"))
+        assertFalse(formattedTs.endsWith("Z"))
+
+        val ssmlFrame = NeuralVoiceCatalog.buildEdgeSsmlFrame(
+            reqId = "abc123",
+            timestamp = formattedTs,
+            voiceShortName = "en-GB-RyanNeural",
+            rateAttr = "+0%",
+            pitchAttr = "+0Hz",
+            escapedText = "Hello"
+        )
+        assertTrue(ssmlFrame.contains("X-Timestamp:$formattedTs\r\n"))
+        assertFalse(ssmlFrame.contains(")Z\r\n"))
+        assertEquals(
+            1700000000L,
+            NeuralVoiceCatalog.parseHttpDateEpochSeconds("Tue, 14 Nov 2023 22:13:20 GMT")
+        )
     }
 
     @Test
