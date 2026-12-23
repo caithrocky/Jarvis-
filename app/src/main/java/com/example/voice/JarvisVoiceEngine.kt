@@ -1,6 +1,7 @@
 package com.example.voice
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,6 +13,8 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -20,6 +23,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
@@ -1568,12 +1572,11 @@ class JarvisVoiceEngine(
                         return
                     }
 
-                    // Recover spoken partial transcript if recognizer ended on timeout/no-match after hearing words
-                    if (partialCandidate.isNotBlank() &&
-                        (error == SpeechRecognizer.ERROR_NO_MATCH ||
-                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
-                            error == SpeechRecognizer.ERROR_AUDIO ||
-                            error == SpeechRecognizer.ERROR_CLIENT)
+                    // Only recover a partial transcript on explicit speech timeout during active command capture.
+                    // Never promote unstable partial guesses on NO_MATCH / AUDIO / CLIENT errors (causes phantom words).
+                    if (_phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE &&
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
+                        partialCandidate.length >= 3
                     ) {
                         handleRecognizedText(partialCandidate, isFinal = true)
                         return
@@ -1640,7 +1643,7 @@ class JarvisVoiceEngine(
                         confidenceScores = confidences,
                         installedAppNames = installedAppVocabulary,
                         inStandby = inStandby
-                    ).ifBlank { lastSessionPartialTranscript.trim() }
+                    )
                     lastSessionPartialTranscript = ""
                     handleRecognizedText(text, isFinal = true)
                 }
@@ -1738,8 +1741,15 @@ class JarvisVoiceEngine(
             }
 
             activeStandbyAudioRecord = recorder
-            // 960ms circular pre-roll ring buffer (16000 Hz * 2 bytes * 0.96s = 30720 bytes)
-            val preRollCapacity = 30_720
+            // Attach hardware noise suppression & echo cancellation when supported for cleaner wake/pipe SNR
+            val ns = runCatching {
+                if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true } else null
+            }.getOrNull()
+            val aec = runCatching {
+                if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true } else null
+            }.getOrNull()
+            // Trim pre-roll to 320ms (16000 Hz * 2 bytes * 0.32s = 10240 bytes) so stale ambient noise doesn't confuse STT
+            val preRollCapacity = 10_240
             val ringBuffer = ByteArray(preRollCapacity)
             var ringWritePos = 0
             var ringFilled = 0
@@ -1811,14 +1821,14 @@ class JarvisVoiceEngine(
                         }.getOrDefault(false)
 
                         val now = System.currentTimeMillis()
-                        if (vad.isSpeechOverThreshold(rawRms, peak) || peak >= 750) {
+                        if (vad.isStandbyWakeOverThreshold(rawRms, peak) || peak >= 400) {
                             pipeLastVoiceMs = now
                         }
                         val elapsed = now - pipeUtteranceStartedAtMs
                         val silenceGap = now - pipeLastVoiceMs
                         val shouldFinishUtterance = !writtenOk ||
                             !isPipeSessionActive ||
-                            (elapsed >= 450L && silenceGap >= 1500L) ||
+                            (elapsed >= 900L && silenceGap >= 2200L) ||
                             elapsed >= 25_000L
 
                         if (shouldFinishUtterance) {
@@ -1837,13 +1847,20 @@ class JarvisVoiceEngine(
 
                     vad.updateAmbientRms(rawRms)
 
-                    // Local Vosk standby works both offline and online (always-on private hotword detection without Google background throttling)
-                    val voskDir = offlineModelManager?.getVoskModelDirIfReady()
+                    // Only use small offline Vosk for full transcription when genuinely offline,
+                    // or strictly for closed-app/background hotword standby — NEVER hijack active online commands!
+                    val nowLoopMs = System.currentTimeMillis()
+                    val activeOnlineConversation = hasInternetTransport() && (
+                        _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE ||
+                            userFacingActive ||
+                            (continuousSession && nowLoopMs <= followUpExpiresAtMs)
+                        )
+                    val voskDir = if (activeOnlineConversation) null else offlineModelManager?.getVoskModelDirIfReady()
                     if (voskDir != null) {
                         if (!voskStandbyPrepared) {
                             voskStandbyPrepared = voskOfflineStt.prepareSession(voskDir)
                             if (voskStandbyPrepared && _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY) {
-                                _statusDetail.value = if (isNetworkConnected()) {
+                                _statusDetail.value = if (hasInternetTransport()) {
                                     "Local Hotword (Vosk) • Listening for \"Hey ZYRAX\""
                                 } else {
                                     "Offline Voice (Vosk) • Listening for \"Hey ZYRAX\""
@@ -1867,7 +1884,7 @@ class JarvisVoiceEngine(
                                 }
                             }
                             var finalUtterance = if (step.didFinalize) step.finalizedText else ""
-                            if (finalUtterance.isBlank() && voskSawSpeech && (nowMs - voskLastSpeechMs > 1_000L)) {
+                            if (finalUtterance.isBlank() && voskSawSpeech && (nowMs - voskLastSpeechMs > 1_500L)) {
                                 finalUtterance = voskOfflineStt.flushFinalResult()
                                 voskSawSpeech = false
                             }
@@ -1875,19 +1892,29 @@ class JarvisVoiceEngine(
                                 voskSawSpeech = false
                                 _partialTranscript.value = ""
                                 voskOfflineStt.resetSession()
-                                val activeFollowUp = continuousSession && nowMs <= followUpExpiresAtMs
                                 val eval = ContextualWakeDetector.evaluate(
                                     finalUtterance,
-                                    inActiveConversation = _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE || userFacingActive || activeFollowUp
+                                    inActiveConversation = !hasInternetTransport() && _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE
                                 )
-                                val shouldExitStandbyLoop = eval.intent == WakeIntent.DIRECT_WAKE ||
-                                    _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE ||
-                                    userFacingActive ||
-                                    activeFollowUp
-                                val captured = finalUtterance
-                                mainHandler.post { handleRecognizedText(captured, isFinal = true) }
-                                if (shouldExitStandbyLoop) {
-                                    break
+                                val isOnlineNow = hasInternetTransport()
+                                if (isOnlineNow) {
+                                    // Online standby Vosk is strictly for wake-word spotting — ignore non-wake chatter
+                                    if (eval.intent == WakeIntent.DIRECT_WAKE) {
+                                        val captured = finalUtterance
+                                        mainHandler.post { handleRecognizedText(captured, isFinal = true) }
+                                        break
+                                    }
+                                } else {
+                                    val activeFollowUp = continuousSession && nowMs <= followUpExpiresAtMs
+                                    val shouldExitStandbyLoop = eval.intent == WakeIntent.DIRECT_WAKE ||
+                                        _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE ||
+                                        userFacingActive ||
+                                        activeFollowUp
+                                    val captured = finalUtterance
+                                    mainHandler.post { handleRecognizedText(captured, isFinal = true) }
+                                    if (shouldExitStandbyLoop) {
+                                        break
+                                    }
                                 }
                             }
                             continue
@@ -1910,7 +1937,12 @@ class JarvisVoiceEngine(
                         hotFrames++
                         if (hotFrames >= 2) {
                             hotFrames = 0
-                            if (pipeAudioSupported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            // For active in-app listening or follow-up, always give the recognizer direct mic access
+                            // for hardware AEC/NS/AGC and full acoustic fidelity.
+                            val preferDirectMic = _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE ||
+                                userFacingActive ||
+                                (continuousSession && System.currentTimeMillis() <= followUpExpiresAtMs)
+                            if (!preferDirectMic && pipeAudioSupported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                 val pipeStarted = runCatching {
                                     val pipe = ParcelFileDescriptor.createPipe()
                                     val readFd = pipe[0]
@@ -1957,6 +1989,8 @@ class JarvisVoiceEngine(
                 if (activeStandbyAudioRecord === recorder) {
                     activeStandbyAudioRecord = null
                 }
+                runCatching { ns?.release() }
+                runCatching { aec?.release() }
                 runCatching { recorder.stop() }
                 runCatching { recorder.release() }
             }
@@ -1972,16 +2006,23 @@ class JarvisVoiceEngine(
     }
 
     private fun shouldUseVoskOfflineStt(): Boolean =
-        !isNetworkConnected() && offlineModelManager?.isVoskModelInstalled() == true
+        !hasInternetTransport() && offlineModelManager?.isVoskModelInstalled() == true
 
     private fun isNetworkConnected(): Boolean = OfflineAssistantEngine.isNetworkConnected(context)
 
+    private fun hasInternetTransport(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
     private fun buildRecognizerIntent(readFd: ParcelFileDescriptor? = null): Intent {
-        val useOfflineOnly = !isNetworkConnected()
-        // Respect an English device locale (including en-KE where supported).
+        val useOfflineOnly = !hasInternetTransport()
+        // Respect an English device locale (including en-KE / en-GB where supported).
         // If the provider previously rejected that locale, fall back to US English.
         val speechLocale = if (!forceStandardRecognizer) {
-            Locale.getDefault().takeIf { it.language.equals("en", ignoreCase = true) } ?: Locale.UK
+            Locale.getDefault().takeIf { it.language.equals("en", ignoreCase = true) } ?: Locale.US
         } else {
             Locale.US
         }
@@ -1994,17 +2035,28 @@ class JarvisVoiceEngine(
             if (useOfflineOnly) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
-            // Snappy end-of-speech silence windows reduce answer delay dramatically
+            // Give natural pauses room so sentences aren't truncated mid-thought
             val inStandby = _phase.value == VoicePipelinePhase.WAKE_WORD_STANDBY
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, if (inStandby) 1400L else 2000L)
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                if (inStandby) 700L else 950L
+                if (inStandby) 1200L else 1800L
             )
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                if (inStandby) 1050L else 1450L
+                if (inStandby) 1600L else 2200L
             )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
+                putExtra(RecognizerIntent.EXTRA_MASK_OFFENSIVE_WORDS, false)
+                val biasList = ArrayList<String>(
+                    (listOf("ZYRAX", "Hey ZYRAX", "Rocky", "WhatsApp", "YouTube", "TradingView") +
+                        installedAppVocabulary.take(24))
+                        .distinct()
+                        .take(32)
+                )
+                putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, biasList)
+            }
             if (readFd != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
@@ -2108,7 +2160,7 @@ class JarvisVoiceEngine(
         currentRecognizerIsPipe = false
         lastSessionPartialTranscript = ""
 
-        val voskDir = if (!isNetworkConnected()) offlineModelManager?.getVoskModelDirIfReady() else null
+        val voskDir = if (!hasInternetTransport()) offlineModelManager?.getVoskModelDirIfReady() else null
         if (voskDir != null) {
             startVoskDirectCommandSession(voskDir)
             return
@@ -2247,18 +2299,40 @@ class JarvisVoiceEngine(
     }
 
     private fun createBestSpeechRecognizer(): SpeechRecognizer {
-        // Prefer the device's normal recognition provider while online: it can use
-        // the provider's fuller language model. Use on-device recognition as an
-        // offline fallback instead of silently preferring it on every Android 12+ phone.
-        return if (!forceStandardRecognizer &&
-            !isNetworkConnected() &&
+        // Explicitly bind to Google's full Speech Services when installed (avoiding our own
+        // ZyraxRecognitionService hop or weaker OEM recognizers), and only use on-device mode when truly offline.
+        if (!forceStandardRecognizer &&
+            !hasInternetTransport() &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
         ) {
-            SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-        } else {
-            SpeechRecognizer.createSpeechRecognizer(context)
+            return SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
         }
+        val preferred = findBestExternalRecognizerComponent()
+        if (preferred != null) {
+            val bound = runCatching { SpeechRecognizer.createSpeechRecognizer(context, preferred) }.getOrNull()
+            if (bound != null) return bound
+        }
+        return SpeechRecognizer.createSpeechRecognizer(context)
+    }
+
+    private fun findBestExternalRecognizerComponent(): ComponentName? {
+        val matches = runCatching {
+            context.packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
+        }.getOrNull().orEmpty()
+            .mapNotNull { it.serviceInfo }
+            .filter { it.packageName != context.packageName }
+        if (matches.isEmpty()) return null
+        val preferredPackages = listOf(
+            "com.google.android.tts",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.as"
+        )
+        for (pkg in preferredPackages) {
+            val hit = matches.firstOrNull { it.packageName == pkg }
+            if (hit != null) return ComponentName(hit.packageName, hit.name)
+        }
+        return matches.first().let { ComponentName(it.packageName, it.name) }
     }
 
     private fun mapRecognizerError(error: Int): String = when (error) {
@@ -2411,7 +2485,7 @@ class JarvisVoiceEngine(
                     }
                 }
                 val stalledRecognizer = isRecognizerListening &&
-                    (now - lastRecognizerActivityMs > 8_500L)
+                    (now - lastRecognizerActivityMs > 16_000L)
                 val stuckActivePhase = _phase.value == VoicePipelinePhase.ACTIVE_COMMAND_CAPTURE &&
                     !isRecognizerListening &&
                     !isPipeSessionActive &&

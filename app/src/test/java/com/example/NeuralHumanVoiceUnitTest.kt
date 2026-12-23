@@ -114,6 +114,15 @@ class NeuralHumanVoiceUnitTest {
         )
         assertEquals("open the window please", verbatim)
 
+        // When candidate 0 reports unknown (0f/-1f) confidence, still pick a strongly scored candidate
+        val scoredFallback = SpeechHypothesisRanker.pickBestCandidate(
+            candidates = listOf("open the batter", "open the weather"),
+            confidenceScores = floatArrayOf(0f, 0.92f),
+            installedAppNames = emptyList(),
+            inStandby = false
+        )
+        assertEquals("open the weather", scoredFallback)
+
         // Sentences containing "I mean" must NEVER have the first half chopped off
         val keptFull = SpeechHypothesisRanker.repairTranscript("Wait for me, I mean we could go later")
         assertEquals("Wait for me, I mean we could go later", keptFull)

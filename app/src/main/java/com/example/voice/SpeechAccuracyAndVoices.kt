@@ -91,15 +91,16 @@ object SpeechHypothesisRanker {
         if (cleaned.isEmpty()) return ""
 
         var bestIdx = 0
-        val scores = confidenceScores?.takeIf { it.isNotEmpty() && it[0] > 0f }
-        var bestConf = scores?.get(0) ?: -1f
+        val scores = confidenceScores?.takeIf { arr -> arr.any { it > 0f } }
+        var bestConf = scores?.getOrNull(0)?.takeIf { it > 0f } ?: -1f
 
         // 1. Honor strictly higher confidence reported by the recognizer (+0.05 margin)
         if (scores != null) {
             val top = minOf(cleaned.size, scores.size, 5)
             for (i in 1 until top) {
                 val conf = scores[i]
-                if (conf > bestConf + 0.05f) {
+                if (conf <= 0f) continue
+                if (bestConf < 0f || conf > bestConf + 0.05f) {
                     bestConf = conf
                     bestIdx = i
                 }
@@ -112,8 +113,8 @@ object SpeechHypothesisRanker {
             for (i in 0 until topLimit) {
                 val wakeEval = ContextualWakeDetector.evaluate(cleaned[i], inActiveConversation = false)
                 if (wakeEval.intent == WakeIntent.DIRECT_WAKE) {
-                    val closeEnough = if (scores != null && i < scores.size && scores[i] > 0f) {
-                        (bestConf - scores[i]) <= 0.12f
+                    val closeEnough = if (scores != null && i < scores.size && scores[i] > 0f && bestConf > 0f) {
+                        (bestConf - scores[i]) <= 0.10f
                     } else {
                         i <= 1
                     }
